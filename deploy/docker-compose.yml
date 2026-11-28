@@ -107,7 +107,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     # Docker's default /dev/shm is 64MB. Production runs with
     # shared_buffers=512MB and parallel workers, both of which spill
     # into shm — the default is undersized and crashes show up as
