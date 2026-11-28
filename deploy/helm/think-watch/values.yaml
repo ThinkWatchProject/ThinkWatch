@@ -73,7 +73,7 @@ metrics:
 
 postgres:
   bundled: true
-  image: postgres:18-alpine
+  image: postgres:19-alpine
   user: thinkwatch
   database: think_watch
   # Used only when bundled=false; e.g. postgres://user:pass@host:5432/db.
