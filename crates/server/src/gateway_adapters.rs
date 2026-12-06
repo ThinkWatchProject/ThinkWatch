@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use think_watch_gateway::protocol::UpstreamProtocol;
 use think_watch_gateway::proxy::transport::{Credential, Shape, Signer, Upstream};
 
 use think_watch_common::models::Provider;
@@ -19,6 +20,8 @@ pub(crate) struct ProviderMaterials {
     pub(crate) base_url: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) api_version: Option<String>,
+    pub(crate) protocol: Option<UpstreamProtocol>,
+    pub(crate) preset: Option<String>,
     /// What a Bedrock provider signs with: its access keys, the instance
     /// role (IMDSv2), or keys that cannot be used. A provider with a
     /// Bedrock API key (an `Authorization` header) has no keys and is
@@ -56,23 +59,29 @@ impl ProviderMaterials {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let secret_key = provider
-            .config_json
-            .get("aws_secret_access_key")
-            .map(|v| crate::handlers::providers::decrypt_secret_from_json(v, encryption_key))
-            .transpose();
-        // No access key id: the instance role signs (IMDSv2)
-        let aws = match secret_key {
-            Ok(secret) => Credential::from_keys(access_key, secret.unwrap_or_default()),
+        let read_secret = |field| {
+            provider
+                .config_json
+                .get(field)
+                .map(|value| {
+                    crate::handlers::providers::decrypt_secret_from_json(value, encryption_key)
+                })
+                .transpose()
+        };
+        let credentials = read_secret("aws_secret_access_key")
+            .and_then(|secret| read_secret("aws_session_token").map(|token| (secret, token)));
+        let aws = match credentials {
+            Ok((secret, token)) => Credential::from_keys_with_token(
+                access_key,
+                secret.unwrap_or_default(),
+                token.filter(|value| !value.is_empty()),
+            ),
             Err(e) if !access_key.is_empty() => {
                 tracing::error!(
                     provider = %provider.name,
-                    "Failed to decrypt aws_secret_access_key — requests are refused until the keys are saved again: {e}"
+                    "Failed to decrypt a Bedrock credential: {e}"
                 );
-                Credential::Unusable(
-                    "the stored secret access key could not be decrypted; save the provider's keys again"
-                        .into(),
-                )
+                Credential::Unusable("The stored Bedrock credential could not be decrypted".into())
             }
             Err(_) => Credential::InstanceRole,
         };
@@ -87,6 +96,16 @@ impl ProviderMaterials {
                 .get("api_version")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            protocol: provider
+                .config_json
+                .get("upstream_protocol")
+                .and_then(serde_json::Value::as_str)
+                .and_then(UpstreamProtocol::from_provider_config),
+            preset: provider
+                .config_json
+                .get("preset")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
             aws,
             min_speed: think_watch_gateway::proxy::min_speed::MinSpeed::from_row(
                 provider.min_speed_tokens_per_sec,
@@ -108,6 +127,10 @@ impl ProviderMaterials {
                 Credential::Keys {
                     secret_access_key, ..
                 } => Some(secret_access_key),
+                _ => None,
+            },
+            aws_session_token: match &self.aws {
+                Credential::Keys { session_token, .. } => session_token.as_deref(),
                 _ => None,
             },
         }
@@ -193,6 +216,7 @@ mod tests {
             Credential::Keys {
                 access_key_id: "AKIA".into(),
                 secret_access_key: "s3cret".into(),
+                session_token: None,
             }
         );
 

@@ -58,12 +58,63 @@ function renderEdit(provider: Provider) {
 }
 
 describe('CreateProviderDialog', () => {
+  it('uses the shared provider presets and saves an Azure v1 connection', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await user.click(screen.getByLabelText('Provider Type'))
+    expect(screen.getAllByRole('option')).toHaveLength(12)
+    expect(screen.queryByRole('option', { name: 'Ollama' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('option', { name: 'Azure OpenAI' }))
+
+    await user.type(screen.getByLabelText('Name'), 'azure-prod')
+    await user.type(screen.getByLabelText('Azure Endpoint'), 'https://example.openai.azure.com/openai/v1')
+    await user.type(screen.getByLabelText('API Key'), 'test-key')
+    await user.click(screen.getByRole('button', { name: 'Create Provider' }))
+
+    expect(apiPost).toHaveBeenCalledWith('/api/admin/providers', expect.objectContaining({
+      provider_type: 'azure_v1',
+      base_url: 'https://example.openai.azure.com/openai/v1',
+      headers: [{ key: 'api-key', value: 'test-key' }],
+      config: { preset: 'azure', upstream_protocol: 'openai-responses' },
+    }))
+  })
+
+  it('finds providers by search aliases and selects the result with Enter', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+    const picker = screen.getByLabelText('Provider Type')
+    await user.click(picker)
+    await user.clear(picker)
+    await user.type(picker, 'foundry')
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+    await user.keyboard('{Enter}')
+    expect(picker).toHaveValue('Azure OpenAI')
+    expect(screen.getByLabelText('Azure Endpoint')).toBeInTheDocument()
+  })
+
+  it('switches the Z.ai preset to the BigModel endpoint', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await pick(user, 'Provider Type', 'Z.ai / BigModel')
+    await pick(user, 'Site', 'BigModel')
+    await user.type(screen.getByLabelText('API Key'), 'test-key')
+    await user.click(screen.getByRole('button', { name: 'Test Connection' }))
+
+    expect(apiPost).toHaveBeenCalledWith('/api/admin/providers/test', expect.objectContaining({
+      provider_type: 'anthropic',
+      base_url: 'https://open.bigmodel.cn/api/anthropic',
+      config: { preset: 'zai', upstream_protocol: 'anthropic' },
+    }))
+  })
+
   it('creates a Bedrock provider that authenticates with an API key', async () => {
     const user = userEvent.setup()
     renderCreate()
 
     await user.type(screen.getByLabelText('Name'), 'bedrock-prod')
-    await pick(user, 'Provider Type', 'AWS Bedrock')
+    await pick(user, 'Provider Type', 'Amazon Bedrock')
     await pick(user, 'Authentication Mode', 'Bedrock API Key')
     // Without the key the test would be signed with the instance role.
     expect(screen.getByRole('button', { name: 'Test Connection' })).toBeDisabled()
@@ -88,6 +139,8 @@ describe('CreateProviderDialog', () => {
     renderCreate()
 
     await user.type(screen.getByLabelText('Name'), 'local-vllm')
+    await pick(user, 'Provider Type', 'Custom')
+    await user.type(screen.getByLabelText('Base URL'), 'https://api.example.com')
     const rate = screen.getByLabelText('Generation speed (tokens/s)')
     const window = screen.getByLabelText('Window (seconds)')
     expect(rate).toHaveValue('')
@@ -117,7 +170,7 @@ describe('CreateProviderDialog', () => {
     const user = userEvent.setup()
     renderCreate()
 
-    await pick(user, 'Provider Type', 'AWS Bedrock')
+    await pick(user, 'Provider Type', 'Amazon Bedrock')
     const test = screen.getByRole('button', { name: 'Test Connection' })
     await user.type(screen.getByLabelText('Access Key ID'), 'AKIA-test')
     expect(test).toBeDisabled()
@@ -136,7 +189,7 @@ describe('CreateProviderDialog', () => {
     const user = userEvent.setup()
     renderCreate()
 
-    await pick(user, 'Provider Type', 'AWS Bedrock')
+    await pick(user, 'Provider Type', 'Amazon Bedrock')
     await pick(user, 'Authentication Mode', 'EC2 Instance Role (IMDSv2)')
     await user.click(screen.getByRole('button', { name: 'Test Connection' }))
 
@@ -154,7 +207,7 @@ describe('CreateProviderDialog', () => {
     renderCreate()
 
     await user.type(screen.getByLabelText('Name'), 'bedrock-prod')
-    await pick(user, 'Provider Type', 'AWS Bedrock')
+    await pick(user, 'Provider Type', 'Amazon Bedrock')
     await pick(user, 'Authentication Mode', 'Bedrock API Key')
     await user.type(screen.getByLabelText('API Key'), 'ABSK-test')
     await pick(user, 'Authentication Mode', 'Access Key / Secret Key')

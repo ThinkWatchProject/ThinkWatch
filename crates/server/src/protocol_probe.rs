@@ -215,7 +215,10 @@ enum Probe {
 
 /// Probe one model across its candidate dialects, first answer wins.
 async fn probe_one(materials: &ProviderMaterials, upstream_model: &str) -> Probe {
-    let candidates = UpstreamProtocol::candidates_for(&materials.provider_type, upstream_model);
+    let candidates = match materials.protocol {
+        Some(protocol) => vec![protocol],
+        None => UpstreamProtocol::candidates_for(&materials.provider_type, upstream_model),
+    };
     // Every refusal, not just the last one. The verdict is "no dialect
     // works", and reporting a single attempt's wording invites the
     // reader to conclude the other dialects were never tried — which is

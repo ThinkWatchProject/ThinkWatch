@@ -1,3 +1,4 @@
+import { ComboboxInput } from '@/components/combobox-input';
 import { useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
@@ -21,13 +22,15 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { toast } from 'sonner';
 import type { Provider, TestResult } from './provider-types';
+import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
 
 const defaultHeadersForType = (type: string): [string, string][] => {
   switch (type) {
-    case 'openai': return [['Authorization', 'Bearer ']];
+    case 'openai': return [];
     case 'anthropic': return [['x-api-key', ''], ['anthropic-version', '2023-06-01']];
     case 'google': return [['x-goog-api-key', '']];
+    case 'azure_v1':
     case 'azure_openai': return [['api-key', '']];
     case 'bedrock': return [];
     default: return [];
@@ -39,8 +42,9 @@ const authHeaderKey: Record<string, string | null> = {
   anthropic: 'x-api-key',
   google: 'x-goog-api-key',
   azure_openai: 'api-key',
+  azure_v1: 'api-key',
   bedrock: null,
-  custom: null,
+  custom: 'x-api-key',
 };
 
 type BedrockAuthMode = 'aksk' | 'apikey' | 'imdsv2';
@@ -62,17 +66,28 @@ const wrapAuthValue = (header: string, token: string) =>
 const unwrapAuthValue = (header: string, value: string) =>
   header === 'Authorization' ? value.replace(/^Bearer\s*/i, '') : value;
 
-const defaultBaseUrl: Record<string, string> = {
-  openai: 'https://api.openai.com',
-  anthropic: 'https://api.anthropic.com',
-  google: 'https://generativelanguage.googleapis.com',
-  bedrock: 'us-east-1',
-};
-
 const baseUrlLabel = (t: (key: string) => string, type: string) =>
   type === 'bedrock' ? t('providers.awsRegion') :
-  type === 'azure_openai' ? t('providers.azureEndpoint') :
+  type === 'azure_openai' || type === 'azure_v1' ? t('providers.azureEndpoint') :
   t('providers.baseUrl');
+
+const protocolLabels: Record<Exclude<ProviderProtocol, ''>, string> = {
+  'openai-chat': 'OpenAI Chat Completions',
+  'openai-responses': 'OpenAI Responses',
+  anthropic: 'Anthropic Messages',
+  gemini: 'Google Gemini',
+  bedrock: 'Amazon Bedrock',
+};
+
+type ProviderConnectionConfig = {
+  preset?: ProviderPreset['id'];
+  upstream_protocol?: ProviderProtocol;
+  aws_access_key_id?: string;
+  aws_secret_access_key?: string;
+  aws_session_token?: string;
+};
+
+const openAiPreset = PROVIDER_PRESETS.find((preset) => preset.id === 'openai')!;
 
 function TestResultPanel({ testResult }: { testResult: TestResult | null }) {
   const { t } = useTranslation();
@@ -140,7 +155,7 @@ interface TestRequest {
   base_url: string;
   headers: [string, string][];
   /** Bedrock access keys, as the create request carries them. */
-  config?: { aws_access_key_id: string; aws_secret_access_key: string };
+  config?: ProviderConnectionConfig;
   /**
    * Set when testing an already-saved provider: the server fills any
    * blank header value, and access keys the request has none of, from
@@ -237,12 +252,15 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
 
   const [name, setName] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [providerType, setProviderType] = useState('openai');
+  const [preset, setPreset] = useState<ProviderPreset>(openAiPreset);
+  const [protocol, setProtocol] = useState<ProviderProtocol>(openAiPreset.protocol);
+  const [zaiSite, setZaiSite] = useState<'zai' | 'bigmodel'>('zai');
   const [baseUrl, setBaseUrl] = useState('');
   const [headers, setHeaders] = useState<[string, string][]>(defaultHeadersForType('openai'));
   const [bedrockAuthMode, setBedrockAuthMode] = useState<BedrockAuthMode>('aksk');
   const [awsAccessKeyId, setAwsAccessKeyId] = useState('');
   const [awsSecretKey, setAwsSecretKey] = useState('');
+  const [awsSessionToken, setAwsSessionToken] = useState('');
   const [minSpeedRate, setMinSpeedRate] = useState('');
   const [minSpeedWindow, setMinSpeedWindow] = useState(String(DEFAULT_MIN_SPEED_WINDOW_SECS));
   const [formError, setFormError] = useState('');
@@ -250,19 +268,56 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
-  const apiKeyHeader = apiKeyHeaderFor(providerType, bedrockAuthMode === 'apikey');
-  const effectiveBaseUrl = baseUrl || defaultBaseUrl[providerType] || '';
+  const providerType = providerTypeFor(preset, protocol);
+  const apiKeyHeader = 'keyHeader' in preset ? preset.keyHeader : apiKeyHeaderFor(providerType, bedrockAuthMode === 'apikey');
+  const defaultAddress = 'defaultRegion' in preset ? preset.defaultRegion
+    : 'sites' in preset ? preset.sites[zaiSite]
+    : preset.baseUrl;
+  const effectiveBaseUrl = baseUrl.trim() || defaultAddress;
+  const effectiveName = name.trim() || preset.name || nameFromAddress(effectiveBaseUrl);
+  const presetLabel = (entry: ProviderPreset) => entry.id === 'custom' ? t('providers.customPreset') : entry.label;
+  const protocolOptions = protocolsFor(preset);
+
+  const changeProtocol = (next: ProviderProtocol) => {
+    const nextType = providerTypeFor(preset, next);
+    if (nextType !== providerType) setHeaders(defaultHeadersForType(nextType));
+    setProtocol(next);
+    setTestResult(null);
+  };
+
+  const changePreset = (next: ProviderPreset) => {
+    setPreset(next);
+    setProtocol(next.protocol);
+    setZaiSite('zai');
+    setBaseUrl('');
+    setBedrockAuthMode('aksk');
+    setHeaders(defaultHeadersForType(providerTypeFor(next, next.protocol)));
+    setTestResult(null);
+  };
+
   const awsKeys = providerType === 'bedrock' && bedrockAuthMode === 'aksk'
-    ? { aws_access_key_id: awsAccessKeyId, aws_secret_access_key: awsSecretKey }
+    ? {
+      aws_access_key_id: awsAccessKeyId,
+      aws_secret_access_key: awsSecretKey,
+      ...(awsSessionToken.trim() ? { aws_session_token: awsSessionToken.trim() } : {}),
+    }
     : undefined;
+  const config: ProviderConnectionConfig = {
+    ...awsKeys,
+    ...(preset.id !== 'openai' && preset.id !== 'bedrock' ? { preset: preset.id } : {}),
+    ...(protocol && (protocolOptions.length > 0 || preset.id === 'deepseek' || preset.id === 'zai')
+      ? { upstream_protocol: protocol }
+      : {}),
+  };
+  const connectionConfig = Object.keys(config).length > 0 ? config : undefined;
   // Until the chosen credential is filled in, a Bedrock test would be
   // signed with the instance role, and fail over something this form
   // never asked for.
-  const credentialMissing = providerType === 'bedrock' && (
-    bedrockAuthMode === 'apikey' ? !headers.some(([k, v]) => k === 'Authorization' && v) :
-    bedrockAuthMode === 'aksk' ? !awsAccessKeyId || !awsSecretKey :
-    false
-  );
+  const keyRequired = apiKeyHeader !== null && preset.key === 'required';
+  const keyValue = apiKeyHeader ? unwrapAuthValue(apiKeyHeader, headers.find(([k]) => k === apiKeyHeader)?.[1] ?? '') : '';
+  const credentialMissing = (keyRequired && !keyValue.trim())
+    || (providerType === 'bedrock' && bedrockAuthMode === 'aksk' && (!awsAccessKeyId || !awsSecretKey));
+
 
   const changeBedrockAuthMode = (mode: BedrockAuthMode) => {
     setBedrockAuthMode(mode);
@@ -274,12 +329,15 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   const resetForm = () => {
     setName('');
     setDisplayName('');
-    setProviderType('openai');
+    setPreset(openAiPreset);
+    setProtocol(openAiPreset.protocol);
+    setZaiSite('zai');
     setBaseUrl('');
     setHeaders(defaultHeadersForType('openai'));
     setBedrockAuthMode('aksk');
     setAwsAccessKeyId('');
     setAwsSecretKey('');
+    setAwsSessionToken('');
     setMinSpeedRate('');
     setMinSpeedWindow(String(DEFAULT_MIN_SPEED_WINDOW_SECS));
     setFormError('');
@@ -290,17 +348,17 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!minSpeed) return;
+    if (!minSpeed || !effectiveName || !effectiveBaseUrl || credentialMissing) return;
     setFormError('');
     setSubmitting(true);
     try {
       await apiPost('/api/admin/providers', {
-        name,
+        name: effectiveName,
         display_name: displayName,
         provider_type: providerType,
         base_url: effectiveBaseUrl,
         headers: headers.filter(([k]) => k.trim()).map(([k, v]) => ({ key: k, value: v })),
-        ...(awsKeys ? { config: awsKeys } : {}),
+        ...(connectionConfig ? { config: connectionConfig } : {}),
         ...minSpeed,
       });
       onOpenChange(false);
@@ -329,7 +387,7 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
         <form onSubmit={handleCreate} className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="prov-name">{t('common.name')}</Label>
-            <Input id="prov-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="my-openai" required />
+            <Input id="prov-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={effectiveName || "my-provider"} />
           </div>
           <div className="space-y-2">
             <Label htmlFor="prov-display">{t('providers.displayName')}</Label>
@@ -337,28 +395,62 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
           </div>
           <div className="space-y-2">
             <Label htmlFor="prov-type">{t('providers.providerType')}</Label>
-            <Select value={providerType} onValueChange={(v) => { setProviderType(v ?? 'openai'); setHeaders(defaultHeadersForType(v ?? 'openai')); }}>
-              <SelectTrigger id="prov-type"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="openai">OpenAI</SelectItem>
-                <SelectItem value="anthropic">Anthropic</SelectItem>
-                <SelectItem value="google">Google Gemini</SelectItem>
-                <SelectItem value="azure_openai">Azure OpenAI</SelectItem>
-                <SelectItem value="bedrock">AWS Bedrock</SelectItem>
-                <SelectItem value="custom">Custom (OpenAI-compatible)</SelectItem>
-              </SelectContent>
-            </Select>
+            <ComboboxInput
+              id="prov-type"
+              value={presetLabel(preset)}
+              options={PROVIDER_PRESETS.map(presetLabel)}
+              groups={new Map(PROVIDER_PRESETS.map((entry) => [
+                presetLabel(entry),
+                entry.group === 'vendor' ? t('providers.presetGroups.vendor')
+                  : entry.group === 'platform' ? t('providers.presetGroups.platform')
+                    : t('providers.presetGroups.local'),
+              ]))}
+              searchTerms={new Map(PROVIDER_PRESETS.map((entry) => [presetLabel(entry), entry.keywords.join(' ')]))}
+              selectOnly
+              noResultsText={t('common.noResults')}
+              onChange={(label) => {
+                const next = PROVIDER_PRESETS.find((entry) => presetLabel(entry) === label);
+                if (next) changePreset(next);
+              }}
+            />
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="prov-url">{baseUrlLabel(t, providerType)}</Label>
-            <Input id="prov-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={
-              providerType === 'azure_openai' ? 'https://your-resource.openai.azure.com' :
-              providerType === 'bedrock' ? 'us-east-1' :
-              providerType === 'anthropic' ? 'https://api.anthropic.com' :
-              providerType === 'google' ? 'https://generativelanguage.googleapis.com' :
-              'https://api.openai.com'
-            } />
-          </div>
+          {protocolOptions.length > 0 && (
+            <div className="space-y-2">
+              <Label htmlFor="prov-protocol">{t('providers.protocol')}</Label>
+              <Select value={protocol || 'auto'} onValueChange={(value) => changeProtocol(value === 'auto' ? '' : value as ProviderProtocol)}>
+                <SelectTrigger id="prov-protocol"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {protocolOptions.map((option) => (
+                    <SelectItem key={option || 'auto'} value={option || 'auto'}>
+                      {option ? protocolLabels[option] : t('providers.protocolAuto')}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {preset.id === 'zai' ? (
+            <div className="space-y-2">
+              <Label htmlFor="prov-zai-site">{t('providers.site')}</Label>
+              <Select value={zaiSite} onValueChange={(value) => {
+                setZaiSite(value === 'bigmodel' ? 'bigmodel' : 'zai');
+                setTestResult(null);
+              }}>
+                <SelectTrigger id="prov-zai-site"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="zai">Z.ai</SelectItem>
+                  <SelectItem value="bigmodel">BigModel</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <Label htmlFor="prov-url">{baseUrlLabel(t, providerType)}</Label>
+              <Input id="prov-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={
+                defaultAddress || ('urlPlaceholder' in preset ? preset.urlPlaceholder : 'https://api.example.com')
+              } />
+            </div>
+          )}
           {providerType === 'bedrock' && (
             <>
               <div className="space-y-2">
@@ -382,6 +474,10 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
                     <Label htmlFor="prov-sk">Secret Access Key</Label>
                     <Input id="prov-sk" value={awsSecretKey} onChange={(e) => setAwsSecretKey(e.target.value)} placeholder="wJalr..." required />
                   </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-session-token">{t('providers.awsSessionToken')}</Label>
+                    <Input id="prov-session-token" type="password" autoComplete="off" value={awsSessionToken} onChange={(e) => setAwsSessionToken(e.target.value)} />
+                  </div>
                 </>
               )}
               {bedrockAuthMode === 'imdsv2' && (
@@ -396,8 +492,8 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
                 id="prov-apikey"
                 type="password"
                 autoComplete="off"
-                required={providerType === 'bedrock'}
-                value={unwrapAuthValue(apiKeyHeader, headers.find(([k]) => k === apiKeyHeader)?.[1] ?? '')}
+                required={keyRequired}
+                value={keyValue}
                 onChange={(e) => {
                   const wrapped = wrapAuthValue(apiKeyHeader, e.target.value);
                   const exists = headers.some(([k]) => k === apiKeyHeader);
@@ -422,8 +518,8 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
             <Label>{t('providers.headers')}</Label>
             <p className="text-xs text-muted-foreground">{t('providers.headersDesc')}</p>
             <HeaderEditor
-              headers={headers}
-              onChange={setHeaders}
+              headers={headers.filter(([key]) => key !== apiKeyHeader)}
+              onChange={(extra) => setHeaders([...headers.filter(([key]) => key === apiKeyHeader), ...extra])}
               presets={headerPresets(t)}
             />
           </div>
@@ -446,12 +542,12 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
               testing={testing}
               disabled={testing || !effectiveBaseUrl || credentialMissing}
               onClick={() => handleTestConnection(
-                { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: awsKeys },
+                { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig },
                 setTesting,
                 setTestResult,
               )}
             />
-            <Button type="submit" disabled={submitting || !minSpeed}>
+            <Button type="submit" disabled={submitting || !minSpeed || !effectiveName || !effectiveBaseUrl || credentialMissing}>
               {submitting ? (
                 <><Loader2 className="mr-1 h-4 w-4 animate-spin" />{t('providers.creating')}</>
               ) : t('providers.createProvider')}
@@ -479,6 +575,7 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
 
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editBaseUrl, setEditBaseUrl] = useState('');
+  const [editProtocol, setEditProtocol] = useState('');
   const [editHeaders, setEditHeaders] = useState<[string, string][]>([]);
   /**
    * Header keys the server holds a secret for. Their values come back
@@ -502,6 +599,7 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
     if (provider) {
       setEditDisplayName(provider.display_name);
       setEditBaseUrl(provider.base_url);
+      setEditProtocol(provider.config_json?.upstream_protocol ?? '');
       setMinSpeedRate(provider.min_speed_tokens_per_sec?.toString() ?? '');
       setMinSpeedWindow(String(provider.min_speed_window_secs ?? DEFAULT_MIN_SPEED_WINDOW_SECS));
       setEditError('');
@@ -530,6 +628,9 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
       await apiPatch(`/api/admin/providers/${provider.id}`, {
         display_name: editDisplayName,
         base_url: editBaseUrl,
+        ...(editProtocol !== (provider.config_json?.upstream_protocol ?? '')
+          ? { upstream_protocol: editProtocol || null }
+          : {}),
         headers: editHeaders.filter(([k]) => k.trim()).map(([k, v]) => ({ key: k, value: v })),
         ...minSpeed,
       });
@@ -562,6 +663,19 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
             <Label htmlFor="edit-prov-url">{baseUrlLabel(t, type)}</Label>
             <Input id="edit-prov-url" value={editBaseUrl} onChange={(e) => setEditBaseUrl(e.target.value)} />
           </div>
+          {(type === 'azure_v1' || type === 'openai') && (
+            <div className="space-y-2">
+              <Label htmlFor="edit-prov-protocol">{t('providers.protocol')}</Label>
+              <Select value={editProtocol || 'auto'} onValueChange={(value) => setEditProtocol(value === 'auto' ? '' : value)}>
+                <SelectTrigger id="edit-prov-protocol"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">{t('providers.protocolAuto')}</SelectItem>
+                  <SelectItem value="openai-chat">{protocolLabels['openai-chat']}</SelectItem>
+                  <SelectItem value="openai-responses">{protocolLabels['openai-responses']}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           {apiKeyHeader && (
             <div className="space-y-2">
               <Label htmlFor="edit-prov-apikey">{t('providers.apiKey')}</Label>

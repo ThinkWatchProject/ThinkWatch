@@ -1405,10 +1405,13 @@ async fn load_providers_into_router(
             // written by a newer build, or hand-edited — both fall back
             // to the provider type's dialect, which is what this route
             // used before protocols became per-route.
-            let protocol = row
-                .upstream_protocol
-                .as_deref()
-                .and_then(UpstreamProtocol::parse)
+            let protocol = materials
+                .protocol
+                .or_else(|| {
+                    row.upstream_protocol
+                        .as_deref()
+                        .and_then(UpstreamProtocol::parse)
+                })
                 .unwrap_or_else(|| {
                     UpstreamProtocol::default_for_provider_type(&materials.provider_type)
                 });
@@ -1418,11 +1421,15 @@ async fn load_providers_into_router(
                 .clone();
             // The dialects this route can fall back to when the upstream
             // rejects the configured one.
-            let alternates: Vec<UpstreamProtocol> =
-                UpstreamProtocol::candidates_for(&materials.provider_type, &row.upstream_model)
-                    .into_iter()
-                    .filter(|p| *p != protocol)
-                    .collect();
+            let alternates = match materials.protocol {
+                Some(_) => Vec::new(),
+                None => {
+                    UpstreamProtocol::candidates_for(&materials.provider_type, &row.upstream_model)
+                        .into_iter()
+                        .filter(|p| *p != protocol)
+                        .collect()
+                }
+            };
             let provider_name = &materials.name;
             router.register_route(
                 &row.model_id,
@@ -1456,7 +1463,9 @@ async fn load_providers_into_router(
         if !providers_with_routes.contains(provider_id) {
             let provider_type = &materials.provider_type;
             let provider_name = &materials.name;
-            let protocol = UpstreamProtocol::default_for_provider_type(provider_type);
+            let protocol = materials
+                .protocol
+                .unwrap_or_else(|| UpstreamProtocol::default_for_provider_type(provider_type));
             let upstream = upstreams
                 .entry(*provider_id)
                 .or_insert_with(|| build_upstream(materials))

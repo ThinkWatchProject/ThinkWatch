@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::extract::{Path, State};
+use think_watch_gateway::protocol::UpstreamProtocol;
 use uuid::Uuid;
 
 use think_watch_common::dto::{CreateProviderRequest, ProviderHeader};
@@ -158,10 +159,10 @@ fn redact_provider_secrets(provider: &mut Provider) {
     let Some(obj) = provider.config_json.as_object_mut() else {
         return;
     };
-    if let Some(secret) = obj.get_mut("aws_secret_access_key")
-        && JsonSecret::json_is_encrypted(secret)
-    {
-        *secret = serde_json::Value::String(String::new());
+    for field in ["aws_secret_access_key", "aws_session_token"] {
+        if let Some(secret) = obj.get_mut(field) {
+            *secret = serde_json::Value::String(String::new());
+        }
     }
     let Some(headers) = obj.get_mut("headers").and_then(|h| h.as_array_mut()) else {
         return;
@@ -188,20 +189,15 @@ fn encrypt_aws_secret_in_config(
     let Some(obj) = config.as_object_mut() else {
         return Ok(());
     };
-    let Some(raw) = obj.get("aws_secret_access_key") else {
-        return Ok(());
-    };
-    if JsonSecret::json_is_encrypted(raw) {
-        return Ok(());
+    for field in ["aws_secret_access_key", "aws_session_token"] {
+        if let Some(raw) = obj.get(field)
+            && !JsonSecret::json_is_encrypted(raw)
+            && let Some(secret) = raw.as_str().filter(|value| !value.is_empty())
+        {
+            let enc = encrypt_secret_to_json(secret, encryption_key)?;
+            obj.insert(field.to_string(), enc);
+        }
     }
-    let Some(s) = raw.as_str() else {
-        return Ok(());
-    };
-    if s.is_empty() {
-        return Ok(());
-    }
-    let enc = encrypt_secret_to_json(s, encryption_key)?;
-    obj.insert("aws_secret_access_key".to_string(), enc);
     Ok(())
 }
 
@@ -215,10 +211,25 @@ fn validate_base_url(
     validate_url: &think_watch_common::validation::UrlValidator,
 ) -> Result<(), AppError> {
     if provider_type == "bedrock" {
-        think_watch_common::validation::validate_aws_region(base_url)
-    } else {
-        validate_url(base_url)
+        return think_watch_common::validation::validate_aws_region(base_url);
     }
+    if provider_type == "azure_v1" {
+        let azure_v1 = url::Url::parse(base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.path().trim_end_matches('/') == "/openai/v1"
+                && url.host_str().is_some_and(|host| {
+                    host.ends_with(".openai.azure.com") || host.ends_with(".services.ai.azure.com")
+                })
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        if !azure_v1 {
+            return Err(AppError::BadRequest(
+                "Use the Azure OpenAI HTTPS resource endpoint ending in /openai/v1".into(),
+            ));
+        }
+    }
+    validate_url(base_url)
 }
 
 #[utoipa::path(
@@ -277,6 +288,14 @@ pub async fn create_provider(
     // value at rest. AWS bedrock secrets (when nested in `config`) get
     // the same wrapper.
     let mut config = req.config.unwrap_or(serde_json::json!({}));
+    if !config.is_object() {
+        return Err(AppError::BadRequest(
+            "Provider config must be an object".into(),
+        ));
+    }
+    if let Some(protocol) = config.get("upstream_protocol") {
+        validate_provider_protocol(&req.provider_type, protocol.as_str().unwrap_or_default())?;
+    }
     encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
     config["headers"] = encrypt_headers_for_storage(&req.headers, &state.config.encryption_key)?;
 
@@ -311,6 +330,21 @@ pub async fn create_provider(
     Ok(Json(provider))
 }
 
+fn validate_provider_protocol(provider_type: &str, value: &str) -> Result<(), AppError> {
+    use UpstreamProtocol::*;
+    match (provider_type, UpstreamProtocol::from_provider_config(value)) {
+        ("bedrock", Some(BedrockNative))
+        | ("anthropic", Some(AnthropicMessages))
+        | ("google", Some(GoogleGenerate))
+        | ("openai" | "azure_v1" | "azure_openai" | "custom", Some(OpenAiChat | OpenAiResponses)) => {
+            Ok(())
+        }
+        _ => Err(AppError::BadRequest(
+            "Invalid protocol for this provider".into(),
+        )),
+    }
+}
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct UpdateProviderRequest {
     pub display_name: Option<String>,
@@ -318,6 +352,12 @@ pub struct UpdateProviderRequest {
     pub base_url: Option<String>,
     /// Unified request headers (auth + custom + identity templates).
     pub headers: Option<Vec<ProviderHeader>>,
+    /// A selected Core protocol. An explicit null restores auto selection.
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::serde_util::deserialize_some"
+    )]
+    pub upstream_protocol: Option<Option<String>>,
     /// PATCH-clearable slowest generation, in tokens per second. Absent
     /// = unchanged, JSON `null` = off, number (1 to 1000) = cut a stream
     /// that averages fewer over `min_speed_window_secs`.
@@ -410,20 +450,27 @@ pub async fn update_provider(
     // blank (the read path redacts them, so blank = "unchanged"); if any
     // AWS secret rode along in config_json we re-wrap it too (handles
     // admins editing plaintext legacy rows).
-    let config_json = if let Some(ref headers) = req.headers {
-        let mut config = existing.config_json.clone();
-        encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
-        config["headers"] = merge_headers_for_storage(
+    let mut config_json = if existing.config_json.is_object() {
+        existing.config_json.clone()
+    } else {
+        serde_json::json!({})
+    };
+    encrypt_aws_secret_in_config(&mut config_json, &state.config.encryption_key)?;
+    if let Some(ref headers) = req.headers {
+        config_json["headers"] = merge_headers_for_storage(
             headers,
             &existing.config_json,
             &state.config.encryption_key,
         )?;
-        config
-    } else {
-        let mut config = existing.config_json.clone();
-        encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
-        config
-    };
+    }
+    if let Some(protocol) = &req.upstream_protocol {
+        if let Some(value) = protocol {
+            validate_provider_protocol(&existing.provider_type, value)?;
+            config_json["upstream_protocol"] = serde_json::Value::String(value.clone());
+        } else if let Some(config) = config_json.as_object_mut() {
+            config.remove("upstream_protocol");
+        }
+    }
 
     let min_speed = min_speed(
         match req.min_speed_tokens_per_sec {
@@ -449,7 +496,7 @@ pub async fn update_provider(
     // is now a guess about a host that may no longer be there. Clear
     // them and let the runtime relearn on first use — stale beats
     // wrong, and the relearn is invisible to the caller.
-    if req.base_url.is_some() || req.headers.is_some() {
+    if req.base_url.is_some() || req.headers.is_some() || req.upstream_protocol.is_some() {
         let cleared = repo::clear_learned_protocols(&state.db, id).await?;
         // Same reasoning for the probe cache: "this upstream refuses
         // model X" described the old endpoint. Dropping it is also the
@@ -585,9 +632,14 @@ pub struct TestProviderRequest {
 #[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
 pub struct TestProviderConfig {
     #[serde(default)]
+    pub preset: Option<String>,
+
+    #[serde(default)]
     pub aws_access_key_id: String,
     #[serde(default)]
     pub aws_secret_access_key: String,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
@@ -676,10 +728,21 @@ fn test_materials(
         })
         .collect();
     // No access key id means no keys, as for a saved provider
+    let preset = req
+        .config
+        .as_ref()
+        .and_then(|c| c.preset.clone())
+        .or_else(|| stored.and_then(|s| s.preset.clone()));
     let aws = req
         .config
         .filter(|c| !c.aws_access_key_id.is_empty())
-        .map(|c| Credential::from_keys(c.aws_access_key_id, c.aws_secret_access_key))
+        .map(|c| {
+            Credential::from_keys_with_token(
+                c.aws_access_key_id,
+                c.aws_secret_access_key,
+                c.aws_session_token,
+            )
+        })
         .or_else(|| stored.map(|s| s.aws.clone()))
         .unwrap_or(Credential::InstanceRole);
 
@@ -689,6 +752,8 @@ fn test_materials(
         base_url: req.base_url,
         headers,
         api_version: stored.and_then(|s| s.api_version.clone()),
+        protocol: stored.and_then(|s| s.protocol),
+        preset,
         aws,
         // A connection test lists models; it streams nothing.
         min_speed: None,
@@ -718,6 +783,73 @@ pub(crate) async fn run_provider_test(
     // `redirect::Policy::none()` SSRF defense and the
     // `perf.http_client_secs` timeout knob, which a fresh client built
     // here would bypass.
+    if m.preset.is_some() && !matches!(m.provider_type.as_str(), "bedrock" | "google") {
+        validate_base_url(&m.provider_type, &m.base_url, validate)?;
+        let protocol = match m.provider_type.as_str() {
+            "anthropic" => tw_config::Protocol::Anthropic,
+            "azure_v1" => tw_config::Protocol::OpenaiResponses,
+            _ => tw_config::Protocol::OpenaiChat,
+        };
+        let result = tw_gateway::probe(&client, &m.base_url, &m.headers, Some(protocol)).await;
+        let latency_ms = result.latency_ms;
+        let response = if !result.ok {
+            let status = result
+                .error
+                .as_ref()
+                .and_then(|e| e.arg("status").parse::<u16>().ok());
+            let message = result
+                .error
+                .map_or_else(|| "Provider connection failed".to_owned(), |e| e.text);
+            status
+                .map_or_else(
+                    || Listing::Failed(message.clone()),
+                    |status| Listing::Refused {
+                        status,
+                        message: message.clone(),
+                    },
+                )
+                .into_response(latency_ms)
+        } else {
+            use tw_gateway::ModelList;
+            match result.models {
+                ModelList::Listed { models, .. } => Listing::Listed {
+                    status: 200,
+                    models: Some(models),
+                }
+                .into_response(latency_ms),
+                ModelList::Empty => Listing::Listed {
+                    status: 200,
+                    models: Some(vec![]),
+                }
+                .into_response(latency_ms),
+                ModelList::Unrecognized { .. } => TestProviderResponse {
+                    success: true,
+                    message: "Connected, but the model list format was not recognized".into(),
+                    status_code: Some(200),
+                    latency_ms,
+                    model_count: None,
+                    models: None,
+                },
+                ModelList::NotImplemented {
+                    status: status @ (404 | 405 | 501),
+                } => TestProviderResponse {
+                    success: true,
+                    message: "The upstream answered but did not provide a model list".into(),
+                    status_code: Some(status),
+                    latency_ms,
+                    model_count: None,
+                    models: None,
+                },
+                ModelList::NotImplemented { status } => Listing::Refused {
+                    status,
+                    message: "The upstream did not return its model list".into(),
+                }
+                .into_response(latency_ms),
+            }
+        };
+        return Ok(Json(response));
+    }
+
     let started;
     let listing = if m.provider_type == "bedrock" {
         // Bedrock is authenticated as the gateway authenticates it: an API
@@ -860,7 +992,7 @@ fn probe_url(
     base_url: &str,
     validate: &think_watch_common::validation::UrlValidator,
 ) -> Result<String, AppError> {
-    validate(base_url)?;
+    validate_base_url(provider_type, base_url, validate)?;
     Ok(match provider_type {
         "google" => tw_dialect::url::upstream_url(base_url, "/v1beta/models", None),
         // anthropic / openai / azure / custom — all answer /v1/models
@@ -1045,6 +1177,8 @@ mod tests {
             base_url: "us-east-1".into(),
             headers: vec![("Authorization".into(), "Bearer ABSK-saved".into())],
             api_version: None,
+            protocol: None,
+            preset: None,
             aws: keys("AKIA-saved", "secret-saved"),
             min_speed: None,
         }
@@ -1064,6 +1198,7 @@ mod tests {
             config: keys.map(|(ak, sk)| TestProviderConfig {
                 aws_access_key_id: ak.into(),
                 aws_secret_access_key: sk.into(),
+                ..Default::default()
             }),
             provider_id: None,
         }
@@ -1077,6 +1212,7 @@ mod tests {
         Credential::Keys {
             access_key_id: id.into(),
             secret_access_key: secret.into(),
+            session_token: None,
         }
     }
 

@@ -425,6 +425,31 @@ mod tests {
         Upstream::new(base, vec![], shape, "test")
     }
 
+    #[tokio::test]
+    async fn azure_v1_uses_the_shared_openai_path_and_key_header() {
+        let upstream = Upstream::new(
+            "https://resource.openai.azure.com/openai/v1/",
+            vec![("api-key".to_string(), "azure-test-key".to_string())],
+            Shape::Standard,
+            "azure",
+        );
+        let request = upstream
+            .request(
+                br#"{"model":"example-deployment","input":"hello"}"#.to_vec(),
+                "/v1/responses",
+                None,
+                tw_dialect::ir::Dialect::Responses,
+                &[],
+                &CallCtx::default(),
+            )
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.url().path(), "/openai/v1/responses");
+        assert_eq!(request.headers()["api-key"], "azure-test-key");
+    }
+
     #[test]
     fn a_standard_upstream_takes_the_path_the_dialect_produced() {
         let u = up("https://api.openai.com/", Shape::Standard);

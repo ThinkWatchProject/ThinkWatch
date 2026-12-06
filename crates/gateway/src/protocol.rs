@@ -56,6 +56,18 @@ impl UpstreamProtocol {
         }
     }
 
+    /// A protocol selected in the shared Core provider form.
+    pub fn from_provider_config(protocol: &str) -> Option<Self> {
+        match protocol {
+            "openai-chat" => Some(Self::OpenAiChat),
+            "openai-responses" => Some(Self::OpenAiResponses),
+            "anthropic" => Some(Self::AnthropicMessages),
+            "gemini" => Some(Self::GoogleGenerate),
+            "bedrock" => Some(Self::BedrockNative),
+            _ => None,
+        }
+    }
+
     /// What a provider of this type speaks unless a route says
     /// otherwise. Preserves the pre-per-route-protocol behaviour, so an
     /// un-probed route behaves exactly as it did before.
@@ -64,6 +76,7 @@ impl UpstreamProtocol {
             "anthropic" => Self::AnthropicMessages,
             "google" => Self::GoogleGenerate,
             "bedrock" => Self::BedrockNative,
+            "azure_v1" => Self::OpenAiResponses,
             // openai, azure_openai, custom, and anything unknown.
             _ => Self::OpenAiChat,
         }
@@ -80,6 +93,9 @@ impl UpstreamProtocol {
     /// single candidate: there is no second dialect to fall back to on
     /// the same host, so probing them would just burn a request.
     pub fn candidates_for(provider_type: &str, upstream_model: &str) -> Vec<Self> {
+        if provider_type == "azure_v1" {
+            return vec![Self::OpenAiResponses, Self::OpenAiChat];
+        }
         let default = Self::default_for_provider_type(provider_type);
         if matches!(default, Self::BedrockNative | Self::GoogleGenerate) {
             return vec![default];
