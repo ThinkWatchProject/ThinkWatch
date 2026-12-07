@@ -600,6 +600,21 @@
       "month": "Monthly"
     },
     "outboundProxy": "Outbound proxy",
+    "proxies": {
+      "add": "Add proxy",
+      "edit": "Edit proxy",
+      "editNamed": "Edit proxy {{name}}",
+      "deleteNamed": "Delete proxy {{name}}",
+      "deleteConfirm": "Remove this proxy from any providers using it before deleting it.",
+      "empty": "No custom outbound proxies configured.",
+      "deployment": "Deployment configuration",
+      "assignedProviders": "Providers using it",
+      "address": "Proxy address",
+      "editorHint": "Enter the host and port as reachable from the gateway.",
+      "authenticate": "Use username and password",
+      "username": "Proxy username",
+      "keepPassword": "Leave blank to keep the current password"
+    },
     "defaultProxy": "Deployment default",
     "directProxy": "Direct",
     "systemProxy": "System proxy",
