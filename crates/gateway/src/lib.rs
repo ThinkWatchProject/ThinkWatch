@@ -12,6 +12,7 @@ pub mod metrics_labels;
 pub mod model_mapping;
 pub mod protocol;
 pub mod proxy;
+pub mod chatgpt_account;
 pub mod redaction;
 pub mod route_caps;
 pub mod router;

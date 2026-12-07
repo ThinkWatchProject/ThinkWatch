@@ -375,7 +375,7 @@ pub(crate) async fn resolve(
         return out;
     }
 
-    let materials = ProviderMaterials::from_provider(provider, encryption_key);
+    let materials = ProviderMaterials::from_provider(provider, encryption_key, Some(db));
     let materials = &materials;
     let probed: Vec<(String, Probe)> = stream::iter(to_probe)
         .map(move |model| async move {

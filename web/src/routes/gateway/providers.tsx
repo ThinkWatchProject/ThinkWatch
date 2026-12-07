@@ -157,7 +157,8 @@ export function ProvidersPage() {
                     <TableCell className="font-medium">{p.display_name || p.name}</TableCell>
                     <TableCell>
                       {
-                        PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
+                        p.provider_type === 'chatgpt' ? t('providers.chatgptAccount')
+                          : PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
                         ?? <ProviderTypeBadge type={p.provider_type} />
                       }
                     </TableCell>

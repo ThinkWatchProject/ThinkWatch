@@ -762,6 +762,18 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::providers::list_providers).post(handlers::providers::create_provider),
         )
         .route(
+            "/api/admin/providers/account-login",
+            post(handlers::providers::account::start),
+        )
+        .route(
+            "/api/admin/providers/account-login/{id}",
+            get(handlers::providers::account::status).delete(handlers::providers::account::cancel),
+        )
+        .route(
+            "/api/admin/providers/{id}/balance",
+            get(handlers::providers::read_balance),
+        )
+        .route(
             "/api/admin/providers/test",
             post(handlers::providers::test_provider),
         )
@@ -1291,7 +1303,11 @@ async fn load_providers_into_router(
     for provider in &providers {
         provider_map.insert(
             provider.id,
-            ProviderMaterials::from_provider(provider, &state.config.encryption_key),
+            ProviderMaterials::from_provider(
+                provider,
+                &state.config.encryption_key,
+                Some(&state.db),
+            ),
         );
         tracing::info!(
             provider = %provider.name,

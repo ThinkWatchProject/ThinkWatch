@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub use crate::bedrock::sigv4::{Credential, Signer};
 use crate::call_ctx::CallCtx;
+use crate::chatgpt_account::Account;
 use crate::error::GatewayError;
 
 /// The HTTP client every upstream call goes through.
@@ -29,29 +30,63 @@ use crate::error::GatewayError;
 /// would otherwise walk gateway traffic into the instance metadata
 /// service.
 pub fn client() -> reqwest::Client {
+    client_builder()
+        .build()
+        .expect("reqwest client builder cannot fail on stable inputs")
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("reqwest client builder cannot fail on stable inputs")
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderProxy {
+    #[default]
+    System,
+    Direct,
+}
+
+impl ProviderProxy {
+    pub fn client(self) -> Result<reqwest::Client, GatewayError> {
+        let provider = tw_config::Provider {
+            proxy: match self {
+                Self::System => tw_config::SYSTEM,
+                Self::Direct => tw_config::DIRECT,
+            }
+            .into(),
+            ..Default::default()
+        };
+        tw_gateway::with_provider_proxy(client_builder(), &tw_config::Config::default(), &provider)
+            .map_err(|error| GatewayError::ProviderError(error.message().to_owned()))?
+            .build()
+            .map_err(transport_error)
+    }
 }
 
 /// How one upstream spells its URLs.
 pub enum Shape {
     /// `base_url` + the path the dialect produced.
     Standard,
+    Chatgpt(Arc<Account>),
     /// `{base}/openai/deployments/{deployment}/chat/completions?api-version=…`
     ///
     /// Azure addresses a model by deployment name in the URL; there is no
     /// model field it reads from the body.
-    Azure { api_version: String },
+    Azure {
+        api_version: String,
+    },
     /// `https://bedrock-runtime.{region}.amazonaws.com` + the path,
     /// SigV4-signed unless the provider sends a Bedrock API key.
     ///
     /// The provider row keeps the region in `base_url`. The dialect
     /// already wrote `/model/{id}/converse[-stream]` into the path.
-    Bedrock { signer: Arc<Signer> },
+    Bedrock {
+        signer: Arc<Signer>,
+    },
 }
 
 /// One upstream, ready to be sent to.
@@ -65,6 +100,8 @@ pub struct Upstream {
     pub shape: Shape,
     /// Names the upstream in error messages.
     pub label: String,
+    pub forward_client_identity: bool,
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
     /// The models this upstream refused the cache breakpoints a
     /// conversion adds for (see `proxy::cache_marks`).
     pub(crate) cache_marks: crate::proxy::cache_marks::Refused,
@@ -84,6 +121,8 @@ impl Upstream {
             headers,
             shape,
             label: label.to_string(),
+            forward_client_identity: false,
+            extra_body: Default::default(),
             cache_marks: Default::default(),
             history: Default::default(),
             response_modes: Default::default(),
@@ -104,9 +143,13 @@ impl Upstream {
     /// stricter about parameters (Anthropic's no longer accepts sampling
     /// knobs beyond `temperature`, OpenAI's reasoning models only take
     /// `max_completion_tokens`), while relays are usually lenient.
+    pub(crate) fn is_chatgpt(&self) -> bool {
+        matches!(self.shape, Shape::Chatgpt(_))
+    }
+
     pub fn is_official(&self) -> bool {
         match &self.shape {
-            Shape::Bedrock { .. } | Shape::Azure { .. } => true,
+            Shape::Chatgpt(_) | Shape::Bedrock { .. } | Shape::Azure { .. } => true,
             Shape::Standard => tw_dialect::official::is_official_host(&self.base_url),
         }
     }
@@ -135,13 +178,88 @@ impl Upstream {
         extra: &[(String, String)],
         ctx: &CallCtx,
     ) -> Result<reqwest::Response, Refusal> {
+        if let Shape::Chatgpt(account) = &self.shape {
+            return self.send_chatgpt(account, body, path, dialect, ctx).await;
+        }
+        let body = bytes::Bytes::from(body);
+        let body = if self.forward_client_identity {
+            body
+        } else {
+            tw_gateway::egress::strip_body_identity(dialect, &body).unwrap_or(body)
+        };
+        let body = tw_gateway::forward::apply_extra_body_fields(&body, None, &self.extra_body);
         let resp = self
-            .request(body, path, query, dialect, extra, ctx)
+            .request(body.into(), path, query, dialect, extra, ctx)
             .await?
             .send()
             .await
             .map_err(transport_error)?;
         inspect_status(resp, &self.label).await
+    }
+
+    async fn send_chatgpt(
+        &self,
+        account: &Account,
+        body: Vec<u8>,
+        path: &str,
+        dialect: tw_dialect::ir::Dialect,
+        ctx: &CallCtx,
+    ) -> Result<reqwest::Response, Refusal> {
+        use tw_gateway::chatgpt;
+
+        if dialect != tw_dialect::ir::Dialect::Responses || path != "/v1/responses" {
+            return Err(GatewayError::TransformError(
+                "ChatGPT provider requires the Responses protocol".into(),
+            )
+            .into());
+        }
+        let body = tw_gateway::forward::apply_extra_body_fields(
+            &bytes::Bytes::from(body),
+            None,
+            &self.extra_body,
+        );
+        let (body, _) = chatgpt::shape_passthrough(&body);
+        let url = tw_dialect::url::upstream_url(chatgpt::BASE_URL, "/responses", None);
+        let hop = tw_gateway::egress::Hop {
+            protocol: Some(tw_config::Protocol::Chatgpt),
+            translated: true,
+            client_identity: false,
+            harness_to_deepseek: false,
+            harness_elsewhere: false,
+        };
+        let send = |headers: Vec<(String, String)>| {
+            let identity = chatgpt::identity_headers(&ctx.client_headers, &headers);
+            let mut request = self
+                .client
+                .post(&url)
+                .header("content-type", "application/json");
+            for (name, value) in &ctx.client_headers {
+                if tw_gateway::egress::takes_from_client(&hop, name.as_str()) {
+                    request = request.header(name, value);
+                }
+            }
+            for (name, value) in headers.into_iter().chain(identity) {
+                request = request.header(name, value);
+            }
+            request.body(body.clone()).send()
+        };
+        let headers = account.headers(&self.client, None).await?;
+        let token = headers
+            .first()
+            .and_then(|(_, value)| value.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        let sent_at = std::time::Instant::now();
+        let mut response = send(headers).await.map_err(transport_error)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(token) = token
+        {
+            drop(response);
+            let headers = account
+                .headers(&self.client, Some((&token, sent_at)))
+                .await?;
+            response = send(headers).await.map_err(transport_error)?;
+        }
+        inspect_status(response, &self.label).await
     }
 
     /// Core's negotiation keys use a resolved account identity. Pass only a
@@ -190,6 +308,32 @@ impl Upstream {
         }
         for (k, v) in extra {
             req = req.header(k, v);
+        }
+        if self.forward_client_identity {
+            use tw_gateway::egress;
+            let hop = egress::Hop {
+                protocol: None,
+                translated: true,
+                client_identity: true,
+                harness_to_deepseek: false,
+                harness_elsewhere: false,
+            };
+            let configured = |name: &str| {
+                self.headers
+                    .iter()
+                    .chain(extra)
+                    .any(|(key, _)| key.eq_ignore_ascii_case(name))
+            };
+            for (name, value) in egress::gateway_headers(&hop, &ctx.client_headers) {
+                if name == "user-agent" && !configured(&name) {
+                    req = req.header(name, value);
+                }
+            }
+            for (name, value) in &ctx.client_headers {
+                if egress::takes_from_client(&hop, name.as_str()) && !configured(name.as_str()) {
+                    req = req.header(name, value);
+                }
+            }
         }
         // Anthropic refuses a request without a version header. One the
         // provider row or the caller set wins.
@@ -550,10 +694,74 @@ mod tests {
         assert!(matches!(e, GatewayError::ProviderError(_)), "{e:?}");
         assert!(!crate::proxy::retry::is_transient(&e));
 
-        let refused = client().post("http://127.0.0.1:1/v1").send().await;
+        let refused = ProviderProxy::Direct
+            .client()
+            .unwrap()
+            .post("http://127.0.0.1:1/v1")
+            .send()
+            .await;
         let e = transport_error(refused.unwrap_err());
         assert!(matches!(e, GatewayError::NetworkError(_)), "{e:?}");
         assert!(crate::proxy::retry::is_transient(&e));
+    }
+
+    #[tokio::test]
+    async fn request_extensions_use_core_merge_and_identity_forwarding() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let app = Router::new().route("/v1/messages", post(
+            |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                Json(json!({
+                    "body": body,
+                    "user_agent": headers.get("user-agent").and_then(|value| value.to_str().ok()),
+                    "app": headers.get("x-app").and_then(|value| value.to_str().ok()),
+                    "cookie": headers.contains_key("cookie")
+                }))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut upstream = up(&format!("http://{address}"), Shape::Standard);
+        upstream.client = ProviderProxy::Direct.client().unwrap();
+        upstream.extra_body = json!({ "metadata": { "custom": "value" } })
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut context = CallCtx::default();
+        context
+            .client_headers
+            .insert("user-agent", "test-client".parse().unwrap());
+        context
+            .client_headers
+            .insert("x-app", "cli".parse().unwrap());
+        context
+            .client_headers
+            .insert("cookie", "client-cookie=private".parse().unwrap());
+        for forward in [false, true] {
+            upstream.forward_client_identity = forward;
+            let response: Value = upstream
+                .send(
+                    br#"{"metadata":{"user_id":"device","session":"work"}}"#.to_vec(),
+                    "/v1/messages",
+                    None,
+                    tw_dialect::ir::Dialect::Anthropic,
+                    &[],
+                    &context,
+                )
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(response["body"]["metadata"]["custom"], "value");
+            assert_eq!(response["body"]["metadata"]["session"], "work");
+            assert_eq!(response["body"]["metadata"]["user_id"].is_string(), forward);
+            assert_eq!(response["user_agent"] == "test-client", forward);
+            assert_eq!(response["app"] == "cli", forward);
+            assert_eq!(response["cookie"], false);
+        }
+        server.abort();
     }
 
     #[tokio::test]

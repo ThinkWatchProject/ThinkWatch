@@ -6,11 +6,13 @@ import { minSpeedFields } from './provider-min-speed'
 import type { Provider } from './provider-types'
 
 vi.mock('@/lib/api', () => ({
+  api: vi.fn(),
+  apiDelete: vi.fn(async () => {}),
   apiPost: vi.fn(),
   apiPatch: vi.fn(),
 }))
 
-import { apiPost, apiPatch } from '@/lib/api'
+import { api, apiDelete, apiPost, apiPatch } from '@/lib/api'
 
 beforeAll(() => {
   // Radix Select captures the pointer and scrolls its options into view;
@@ -78,6 +80,51 @@ describe('CreateProviderDialog', () => {
       headers: [{ key: 'api-key', value: 'test-key' }],
       config: { preset: 'azure', upstream_protocol: 'openai-responses' },
     }))
+  })
+
+  it('saves an approved ChatGPT account without sending credentials from the browser', async () => {
+    const user = userEvent.setup()
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      id: 'device-login',
+      user_code: 'TEST-CODE',
+      verification_url: 'https://auth.openai.com/codex/device',
+    })
+    vi.mocked(api).mockResolvedValueOnce({ status: 'approved' })
+    renderCreate()
+
+    await pick(user, 'Authentication Mode', 'ChatGPT account')
+    expect(screen.queryByLabelText('API Key')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create Provider' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByText('TEST-CODE')).toBeInTheDocument()
+    await screen.findByText('Account authorized. Save to connect this provider.', {}, { timeout: 4000 })
+    await user.click(screen.getByRole('button', { name: 'Create Provider' }))
+    expect(apiPost).toHaveBeenLastCalledWith('/api/admin/providers', expect.objectContaining({
+      provider_type: 'chatgpt',
+      account_login_id: 'device-login',
+      headers: [],
+    }))
+  })
+
+  it('cancels a pending authorization when changing the Z.ai site', async () => {
+    const user = userEvent.setup()
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      id: 'zai-login',
+      authorize_url: 'https://zcode.z.ai/authorize',
+    })
+    renderCreate()
+
+    await pick(user, 'Provider Type', 'Z.ai / BigModel')
+    await pick(user, 'Authentication Mode', 'Z.ai / BigModel account')
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByRole('link', { name: 'Open authorization page' })).toBeInTheDocument()
+    await pick(user, 'Site', 'BigModel')
+
+    expect(apiDelete).toHaveBeenCalledWith('/api/admin/providers/account-login/zai-login')
+    expect(screen.getByRole('button', { name: 'Create Provider' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(apiPost).toHaveBeenLastCalledWith('/api/admin/providers/account-login',
+      expect.objectContaining({ kind: 'bigmodel' }))
   })
 
   it('finds providers by search aliases and selects the result with Enter', async () => {

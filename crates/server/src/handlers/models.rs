@@ -1445,6 +1445,7 @@ pub async fn list_remote_models(
     let materials = crate::gateway_adapters::ProviderMaterials::from_provider(
         &provider,
         &state.config.encryption_key,
+        Some(&state.db),
     );
     let http_client = (**state.http_client.load()).clone();
     let Json(resp) =
@@ -1504,6 +1505,7 @@ pub async fn recheck_provider_models(
     let materials = crate::gateway_adapters::ProviderMaterials::from_provider(
         &provider,
         &state.config.encryption_key,
+        Some(&state.db),
     );
     let http_client = (**state.http_client.load()).clone();
     let Json(resp) =

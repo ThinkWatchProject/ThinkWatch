@@ -5757,7 +5757,7 @@ dependencies = [
 [[package]]
 name = "tw-api"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "serde",
  "serde_json",
@@ -5768,7 +5768,7 @@ dependencies = [
 [[package]]
 name = "tw-bedrock"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -5783,7 +5783,7 @@ dependencies = [
 [[package]]
 name = "tw-breaker"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "serde",
 ]
@@ -5791,7 +5791,7 @@ dependencies = [
 [[package]]
 name = "tw-config"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "blake3",
  "icu_locale_core",
@@ -5820,7 +5820,7 @@ dependencies = [
 [[package]]
 name = "tw-dialect"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "memchr",
  "serde",
@@ -5830,7 +5830,7 @@ dependencies = [
 [[package]]
 name = "tw-engine"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "chrono",
  "serde",
@@ -5844,7 +5844,7 @@ dependencies = [
 [[package]]
 name = "tw-gateway"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -5895,7 +5895,7 @@ dependencies = [
 [[package]]
 name = "tw-guard"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5916,7 +5916,7 @@ dependencies = [
 [[package]]
 name = "tw-observe"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "tokio",
  "tracing",
@@ -5926,7 +5926,7 @@ dependencies = [
 [[package]]
 name = "tw-plugin"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "libc",
  "rand 0.10.3",
@@ -5943,7 +5943,7 @@ dependencies = [
 [[package]]
 name = "tw-pricing"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "arc-swap",
  "flate2",
@@ -5956,7 +5956,7 @@ dependencies = [
 [[package]]
 name = "tw-secret"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -5964,7 +5964,7 @@ dependencies = [
 [[package]]
 name = "tw-types"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "serde",
 ]
@@ -5972,7 +5972,7 @@ dependencies = [
 [[package]]
 name = "tw-watch"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "libc",
  "notify",
@@ -5983,7 +5983,7 @@ dependencies = [
 [[package]]
 name = "tw-yaml"
 version = "0.101.0"
-source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?tag=v0.101.0#95d86ca3e075b06792f1572ff4a4a14fe1e6443b"
+source = "git+https://github.com/ThinkWatchProject/ThinkWatch-Core.git?rev=d0f6d2350ab30226bf989aeb7667cadcc3733c0c#d0f6d2350ab30226bf989aeb7667cadcc3733c0c"
 dependencies = [
  "saphyr-parser",
  "thiserror 2.0.21",

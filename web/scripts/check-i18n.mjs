@@ -128,6 +128,8 @@ const DYNAMIC_ENUMS = {
   // lockstep with crates/gateway/src/strategy.rs::RoutingStrategy
   // and crates/gateway/src/router.rs::AffinityMode.
   'models.strategy.${_}': ['weighted', 'latency', 'health', 'latency_health'],
+  'providers.balancePeriod.${_}': ['today', 'month', 'total'],
+  'providers.balanceSources.${_}': ['auto', 'off', 'openrouter', 'deepseek', 'moonshot', 'sub2api', 'newapi', 'thinkwatch'],
   'models.affinity.${_}': ['none', 'provider', 'route'],
   'models.health.${_}': ['closed', 'open', 'half_open'],
   // describeApiError in src/lib/api.ts builds `errors.byStatus.${n}` /

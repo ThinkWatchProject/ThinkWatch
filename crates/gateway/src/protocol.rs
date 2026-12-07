@@ -76,7 +76,7 @@ impl UpstreamProtocol {
             "anthropic" => Self::AnthropicMessages,
             "google" => Self::GoogleGenerate,
             "bedrock" => Self::BedrockNative,
-            "azure_v1" => Self::OpenAiResponses,
+            "azure_v1" | "chatgpt" => Self::OpenAiResponses,
             // openai, azure_openai, custom, and anything unknown.
             _ => Self::OpenAiChat,
         }
@@ -93,6 +93,9 @@ impl UpstreamProtocol {
     /// single candidate: there is no second dialect to fall back to on
     /// the same host, so probing them would just burn a request.
     pub fn candidates_for(provider_type: &str, upstream_model: &str) -> Vec<Self> {
+        if provider_type == "chatgpt" {
+            return vec![Self::OpenAiResponses];
+        }
         if provider_type == "azure_v1" {
             return vec![Self::OpenAiResponses, Self::OpenAiChat];
         }

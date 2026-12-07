@@ -7,10 +7,13 @@
 
 use std::sync::Arc;
 
+use think_watch_gateway::chatgpt_account::{self, Account};
 use think_watch_gateway::protocol::UpstreamProtocol;
 use think_watch_gateway::proxy::transport::{Credential, Shape, Signer, Upstream};
 
 use think_watch_common::models::Provider;
+
+use crate::handlers::providers::ProviderOptions;
 
 /// Everything needed to build a provider's upstream, decrypted once per
 /// router rebuild.
@@ -22,6 +25,8 @@ pub(crate) struct ProviderMaterials {
     pub(crate) api_version: Option<String>,
     pub(crate) protocol: Option<UpstreamProtocol>,
     pub(crate) preset: Option<String>,
+    pub(crate) chatgpt: Option<Arc<Account>>,
+    pub(crate) options: ProviderOptions,
     /// What a Bedrock provider signs with: its access keys, the instance
     /// role (IMDSv2), or keys that cannot be used. A provider with a
     /// Bedrock API key (an `Authorization` header) has no keys and is
@@ -41,7 +46,11 @@ impl ProviderMaterials {
     /// until the keys are saved again. It does not fall back to the
     /// instance role: that would sign with a different identity than the
     /// one configured.
-    pub(crate) fn from_provider(provider: &Provider, encryption_key: &str) -> Self {
+    pub(crate) fn from_provider(
+        provider: &Provider,
+        encryption_key: &str,
+        db: Option<&sqlx::PgPool>,
+    ) -> Self {
         let headers = crate::handlers::providers::decrypt_headers_from_config(
             &provider.config_json,
             encryption_key,
@@ -106,7 +115,17 @@ impl ProviderMaterials {
                 .get("preset")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            chatgpt: db
+                .filter(|_| provider.provider_type == chatgpt_account::PROVIDER_TYPE)
+                .map(|db| {
+                    Arc::new(Account::new(
+                        db.clone(),
+                        provider.id,
+                        encryption_key.to_string(),
+                    ))
+                }),
             aws,
+            options: ProviderOptions::from_config(&provider.config_json),
             min_speed: think_watch_gateway::proxy::min_speed::MinSpeed::from_row(
                 provider.min_speed_tokens_per_sec,
                 provider.min_speed_window_secs,
@@ -146,6 +165,12 @@ impl ProviderMaterials {
 /// format a request goes out in is decided per route.
 pub(crate) fn build_upstream(m: &ProviderMaterials) -> Arc<Upstream> {
     let shape = match m.provider_type.as_str() {
+        chatgpt_account::PROVIDER_TYPE => Shape::Chatgpt(
+            m.chatgpt
+                .as_ref()
+                .expect("saved ChatGPT provider needs its credential store")
+                .clone(),
+        ),
         "azure_openai" => Shape::Azure {
             api_version: m
                 .api_version
@@ -163,9 +188,16 @@ pub(crate) fn build_upstream(m: &ProviderMaterials) -> Arc<Upstream> {
         }
         _ => Shape::Standard,
     };
-    Arc::new(
-        Upstream::new(&m.base_url, m.headers.clone(), shape, &m.name).with_min_speed(m.min_speed),
-    )
+    let mut upstream =
+        Upstream::new(&m.base_url, m.headers.clone(), shape, &m.name).with_min_speed(m.min_speed);
+    if let Some(proxy) = m.options.proxy {
+        upstream.client = proxy
+            .client()
+            .expect("a built-in egress mode must be usable");
+    }
+    upstream.forward_client_identity = m.options.forward_client_identity;
+    upstream.extra_body = m.options.extra_body.clone();
+    Arc::new(upstream)
 }
 
 /// The API version an Azure deployment is addressed with when the
@@ -206,11 +238,11 @@ mod tests {
         let foreign = JsonSecret::encrypt("s3cret", &hex::encode([1u8; 32]))
             .unwrap()
             .to_json();
-        let m = ProviderMaterials::from_provider(&row(foreign), &key);
+        let m = ProviderMaterials::from_provider(&row(foreign), &key, None);
         assert!(matches!(m.aws, Credential::Unusable(_)), "{:?}", m.aws);
 
         let ours = JsonSecret::encrypt("s3cret", &key).unwrap().to_json();
-        let m = ProviderMaterials::from_provider(&row(ours), &key);
+        let m = ProviderMaterials::from_provider(&row(ours), &key, None);
         assert_eq!(
             m.aws,
             Credential::Keys {
@@ -221,7 +253,7 @@ mod tests {
         );
 
         // No keys at all: the instance role, as before
-        let m = ProviderMaterials::from_provider(&bedrock_row(json!({})), &key);
+        let m = ProviderMaterials::from_provider(&bedrock_row(json!({})), &key, None);
         assert_eq!(m.aws, Credential::InstanceRole);
     }
 }
