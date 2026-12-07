@@ -11,6 +11,13 @@ target.
 
 ## [Unreleased]
 
+## [4.2.0] — 2026-12-08
+
+### Added
+
+- Manage shared outbound proxies from **Providers → Outbound proxy**. The console supports HTTP, HTTPS, SOCKS5, and SOCKS5h with optional username and password authentication.
+- Proxy edits take effect in the gateway immediately. The console shows how many providers use each proxy and protects proxies in use from deletion. Entries supplied through `PROVIDER_PROXIES` appear as deployment-managed proxies.
+
 ## [4.1.2] — 2026-12-07
 
 ### Changed

@@ -228,14 +228,7 @@ impl ProviderOptions {
             .unwrap_or_default()
     }
 
-    fn validate(
-        &self,
-        provider_type: &str,
-        egress: &crate::provider_egress::ProviderEgress,
-    ) -> Result<(), AppError> {
-        if let Some(proxy) = self.proxy.as_deref() {
-            egress.client(proxy)?;
-        }
+    fn validate(&self, provider_type: &str) -> Result<(), AppError> {
         if self
             .max_concurrent
             .is_some_and(|value| !(1..=tw_config::MAX_PROVIDER_CONCURRENCY).contains(&value))
@@ -260,17 +253,6 @@ impl ProviderOptions {
         }
         Ok(())
     }
-}
-
-pub async fn list_proxy_names(
-    auth: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<Vec<String>>, AppError> {
-    auth.require_global_permission(&state.db, "providers:read")
-        .await?;
-    Ok(Json(
-        state.provider_egress.names().map(str::to_owned).collect(),
-    ))
 }
 
 pub(crate) fn outbound_client(
@@ -396,7 +378,7 @@ pub async fn create_provider(
     if let Some(options) = config.get("options") {
         serde_json::from_value::<ProviderOptions>(options.clone())
             .map_err(|error| AppError::BadRequest(format!("Invalid provider options: {error}")))?
-            .validate(&req.provider_type, &state.provider_egress)?;
+            .validate(&req.provider_type)?;
     }
     encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
     config["headers"] = encrypt_headers_for_storage(&req.headers, &state.config.encryption_key)?;
@@ -408,6 +390,11 @@ pub async fn create_provider(
     )?;
 
     let mut tx = state.db.begin().await?;
+    let options = ProviderOptions::from_config(&config);
+    state
+        .provider_egress
+        .lock_selection(&mut tx, options.proxy.as_deref())
+        .await?;
     let approval = authorize_save(
         &mut tx,
         auth_user.claims.sub,
@@ -742,7 +729,11 @@ pub async fn update_provider(
         serde_json::json!({})
     };
     if let Some(options) = &req.options {
-        options.validate(&existing.provider_type, &state.provider_egress)?;
+        options.validate(&existing.provider_type)?;
+        state
+            .provider_egress
+            .lock_selection(&mut tx, options.proxy.as_deref())
+            .await?;
         config_json["options"] = serde_json::to_value(options).map_err(anyhow::Error::from)?;
     }
     encrypt_aws_secret_in_config(&mut config_json, &state.config.encryption_key)?;
