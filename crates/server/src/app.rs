@@ -156,6 +156,11 @@ pub async fn reload_guards(state: &AppState) {
 /// and recompile the guards with them. On this instance only; see
 /// [`rebuild_gateway_router`] for the fan-out.
 pub async fn install_providers(state: &AppState) -> anyhow::Result<()> {
+    let _reload = state.provider_egress.reload_lock.lock().await;
+    state
+        .provider_egress
+        .reload(&state.db, &state.config.encryption_key)
+        .await?;
     let mut router = ModelRouter::new();
     let saved = load_providers_into_router(state, &mut router).await?;
     state.gateway_router.store(Arc::new(router));
@@ -764,7 +769,15 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
         )
         .route(
             "/api/admin/providers/proxies",
-            get(handlers::providers::list_proxy_names),
+            get(handlers::provider_proxies::list_names),
+        )
+        .route(
+            "/api/admin/providers/proxy-configs",
+            get(handlers::provider_proxies::list).post(handlers::provider_proxies::create),
+        )
+        .route(
+            "/api/admin/providers/proxy-configs/{id}",
+            put(handlers::provider_proxies::update).delete(handlers::provider_proxies::remove),
         )
         .route(
             "/api/admin/providers/account-login",

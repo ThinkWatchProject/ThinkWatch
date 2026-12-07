@@ -57,6 +57,11 @@ pub fn provider_client(
         .map_err(transport_error)
 }
 
+/// Build the same upstream transport using a proxy saved in the console.
+pub fn managed_provider_client(proxy: reqwest::Proxy) -> Result<reqwest::Client, reqwest::Error> {
+    client_builder().no_proxy().proxy(proxy).build()
+}
+
 /// How one upstream spells its URLs.
 pub enum Shape {
     /// `base_url` + the path the dialect produced.

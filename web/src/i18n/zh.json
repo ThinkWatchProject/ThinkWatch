@@ -600,6 +600,21 @@
       "month": "每月"
     },
     "outboundProxy": "出站代理",
+    "proxies": {
+      "add": "新建代理",
+      "edit": "编辑代理",
+      "editNamed": "编辑代理 {{name}}",
+      "deleteNamed": "删除代理 {{name}}",
+      "deleteConfirm": "删除前，请先解除所有提供商对该代理的引用。",
+      "empty": "尚未配置自定义出站代理。",
+      "deployment": "由部署配置",
+      "assignedProviders": "使用此代理的提供商",
+      "address": "代理地址",
+      "editorHint": "填写网关可访问的主机和端口。",
+      "authenticate": "使用用户名和密码",
+      "username": "代理用户名",
+      "keepPassword": "留空以保留当前密码"
+    },
     "defaultProxy": "部署默认",
     "directProxy": "直连",
     "systemProxy": "系统代理",
