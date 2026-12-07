@@ -211,18 +211,28 @@ pub async fn record_tokens_at(redis: &Client, caps: &RouteCaps, weighted_tokens:
 pub(crate) struct CappedRoutes {
     routes: Vec<Uuid>,
     /// The cap that frees first, and when.
-    soonest: Option<(String, u64)>,
+    soonest: Option<(String, u64, bool)>,
 }
 
 impl CappedRoutes {
     pub(crate) fn add(&mut self, route_id: Uuid, label: String, retry_after_secs: u64) {
+        self.add_limit(route_id, label, retry_after_secs, false);
+    }
+
+    pub(crate) fn add_limit(
+        &mut self,
+        route_id: Uuid,
+        label: String,
+        retry_after_secs: u64,
+        calendar: bool,
+    ) {
         self.routes.push(route_id);
         if self
             .soonest
             .as_ref()
-            .is_none_or(|(_, secs)| retry_after_secs < *secs)
+            .is_none_or(|(_, secs, _)| retry_after_secs < *secs)
         {
-            self.soonest = Some((label, retry_after_secs));
+            self.soonest = Some((label, retry_after_secs, calendar));
         }
     }
 
@@ -233,9 +243,13 @@ impl CappedRoutes {
     /// 429 when routes were skipped at their caps: try again when the
     /// first of them has room. `None` when none was.
     pub(crate) fn refusal(&self) -> Option<GatewayError> {
-        self.soonest
-            .as_ref()
-            .map(|(label, secs)| GatewayError::rate_limited(label.clone(), *secs))
+        self.soonest.as_ref().map(|(label, secs, calendar)| {
+            if *calendar {
+                GatewayError::budget_exhausted(label.clone(), *secs)
+            } else {
+                GatewayError::rate_limited(label.clone(), *secs)
+            }
+        })
     }
 }
 

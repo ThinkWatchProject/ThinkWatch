@@ -18,6 +18,7 @@ pub struct CallCtx {
     /// Values for `{{...}}` placeholders in custom header templates.
     /// Conventional keys: `user_id`, `user_email`.
     pub attrs: HashMap<String, String>,
+    pub(crate) client_headers: reqwest::header::HeaderMap,
 }
 
 impl CallCtx {
@@ -37,7 +38,11 @@ impl CallCtx {
         if let Some(v) = user_email {
             attrs.insert("user_email".to_string(), v);
         }
-        Self { trace_id, attrs }
+        Self {
+            trace_id,
+            attrs,
+            client_headers: Default::default(),
+        }
     }
 }
 

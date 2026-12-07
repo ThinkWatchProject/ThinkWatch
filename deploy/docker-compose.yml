@@ -22,6 +22,7 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required}
+      PROVIDER_PROXIES: ${PROVIDER_PROXIES:-[]}
       GATEWAY_PORT: "3000"
       CONSOLE_PORT: "3001"
       # No safe default for CORS_ORIGINS in prod: a localhost default

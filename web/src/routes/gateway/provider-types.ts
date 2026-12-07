@@ -1,3 +1,5 @@
+import type { ProviderOptions } from './provider-options-draft';
+
 export interface Provider {
   id: string;
   name: string;
@@ -10,7 +12,7 @@ export interface Provider {
    * ciphertext. `encrypted` marks the ones that have a saved secret;
    * re-submitting them blank keeps it (see `merge_headers_for_storage`).
    */
-  config_json?: { headers?: { key: string; value: string; encrypted?: boolean }[] };
+  config_json?: { preset?: string; options?: ProviderOptions; aws_access_key_id?: string; signed_in?: 'zai' | 'bigmodel'; upstream_protocol?: string; headers?: { key: string; value: string; encrypted?: boolean }[] };
   /**
    * The slowest generation a stream may keep up, in tokens per second
    * over `min_speed_window_secs` seconds. `null` ⇒ off.

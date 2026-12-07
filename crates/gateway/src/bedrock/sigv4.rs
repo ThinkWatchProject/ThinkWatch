@@ -41,6 +41,7 @@ pub enum Credential {
     Keys {
         access_key_id: String,
         secret_access_key: String,
+        session_token: Option<String>,
     },
     /// The EC2 instance role, through IMDSv2 — the way a deployment inside
     /// AWS should work: the role hands the credentials out, they rotate on
@@ -58,6 +59,14 @@ impl Credential {
     /// The credential a pair of stored keys stands for. No access key ID
     /// means no keys: the instance role signs.
     pub fn from_keys(access_key_id: String, secret_access_key: String) -> Self {
+        Self::from_keys_with_token(access_key_id, secret_access_key, None)
+    }
+
+    pub fn from_keys_with_token(
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+    ) -> Self {
         if access_key_id.is_empty() {
             Credential::InstanceRole
         } else if secret_access_key.is_empty() {
@@ -66,6 +75,7 @@ impl Credential {
             Credential::Keys {
                 access_key_id,
                 secret_access_key,
+                session_token,
             }
         }
     }
@@ -153,10 +163,11 @@ impl Signer {
             Credential::Keys {
                 access_key_id,
                 secret_access_key,
+                session_token,
             } => Ok(Credentials {
                 access_key_id: access_key_id.clone(),
                 secret_access_key: secret_access_key.clone(),
-                session_token: None,
+                session_token: session_token.clone(),
             }),
             Credential::Unusable(why) => Err(SignError::Credentials(why.clone())),
             Credential::InstanceRole => {
@@ -272,6 +283,7 @@ mod tests {
             Credential::Keys {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: None,
             },
         )
     }
