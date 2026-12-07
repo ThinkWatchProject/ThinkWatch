@@ -11,6 +11,13 @@ target.
 
 ## [Unreleased]
 
+## [4.1.2] — 2026-12-07
+
+### Changed
+
+- The provider picker uses the same monochrome brand icons as ThinkWatch Lite. Short descriptions explain what each provider offers, and the search box matches descriptions and aliases.
+- Search is in the dialog header. Cards fit three across on desktop and stack on narrow screens. In shorter windows, the provider list scrolls while search and cancel stay visible.
+
 ## [4.1.1] — 2026-12-07
 
 ### Changed
@@ -2943,7 +2950,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.2...HEAD
+[4.1.2]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...v4.1.2
 [4.1.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v3.12.0...v4.0.0
