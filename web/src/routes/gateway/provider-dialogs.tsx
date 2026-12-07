@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { dialogLayout } from './dialog-layout';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { ServiceLogo } from '@/components/ui/service-logo';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
   Dialog,
@@ -15,10 +14,11 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
-import { AlertCircle, ArrowLeft, Zap, Loader2, CheckCircle2, XCircle, Check, ChevronDown, LockKeyhole, Search } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Zap, Loader2, CheckCircle2, XCircle, Check, ChevronDown, LockKeyhole } from 'lucide-react';
 import { HeaderEditor } from '@/components/header-editor';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { apiPost, apiPatch } from '@/lib/api';
+import { cn } from '@/lib/utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { toast } from 'sonner';
@@ -28,6 +28,7 @@ import { NetworkOptions, RequestOptions, SubscriptionQuotaPreview } from './prov
 import { optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options-draft';
 import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
+import { ProviderPicker, ProviderPresetMark } from './provider-picker';
 
 const defaultHeadersForType = (type: string): [string, string][] => {
   switch (type) {
@@ -249,71 +250,6 @@ function MinSpeedRow({ id, rate, window, onRateChange, onWindowChange }: {
   );
 }
 
-function ProviderPicker({ searchRef, onPick }: {
-  searchRef: Ref<HTMLInputElement>;
-  onPick: (preset: ProviderPreset) => void;
-}) {
-  const { t } = useTranslation();
-  const [query, setQuery] = useState('');
-  const groups = [
-    { id: 'vendor', label: t('providers.presetGroups.vendor') },
-    { id: 'platform', label: t('providers.presetGroups.platform') },
-    { id: 'local', label: t('providers.presetGroups.local') },
-  ];
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const label = (preset: ProviderPreset) => preset.id === 'custom' ? t('providers.customPreset') : preset.label;
-  const matches = PROVIDER_PRESETS.filter((preset) => {
-    const searchable = [label(preset), preset.label, ...preset.keywords].join(' ').toLowerCase();
-    return terms.every((term) => searchable.includes(term));
-  });
-
-  return (
-    <div className="space-y-3.5">
-      <div className="relative">
-        <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          ref={searchRef}
-          type="search"
-          className="pl-9"
-          aria-label={t('providers.providerType')}
-          placeholder={t('providers.searchProviders')}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-            event.preventDefault();
-            if (matches.length === 1) onPick(matches[0]);
-          }}
-        />
-      </div>
-      {matches.length === 0 && <p role="status" className="py-4 text-sm text-muted-foreground">{t('common.noResults')}</p>}
-      {groups.map(({ id, label: groupLabel }) => {
-        const items = matches.filter((preset) => preset.group === id);
-        if (!items.length) return null;
-        return (
-          <div key={id} role="group" aria-label={groupLabel} className="space-y-1.5">
-            <p aria-hidden="true" className="text-xs font-medium text-muted-foreground">{groupLabel}</p>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {items.map((preset) => (
-                <Button
-                  key={preset.id}
-                  type="button"
-                  variant="outline"
-                  className="h-auto min-h-10 justify-start gap-2 px-2 py-1.5 text-left whitespace-normal"
-                  onClick={() => onPick(preset)}
-                >
-                  <span aria-hidden="true" className="shrink-0"><ServiceLogo service={preset.id} /></span>
-                  <span>{label(preset)}</span>
-                </Button>
-              ))}
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 interface CreateProviderDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -497,22 +433,25 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
-        className={dialogLayout.shell}
+        className={cn(dialogLayout.shell, picking && 'sm:max-w-[min(720px,calc(100%-2rem))]')}
         onInteractOutside={(event) => event.preventDefault()}
       >
-        <DialogHeader className={dialogLayout.header + ' flex-row items-center gap-3'}>
-          {!picking && <span aria-hidden="true"><ServiceLogo service={preset.id} className="size-8" /></span>}
-          <div className="min-w-0 space-y-1">
-            <DialogTitle>{t('providers.addProvider')}</DialogTitle>
-            <DialogDescription ref={connectionRef} tabIndex={-1} className="outline-none">
-              {picking ? t('providers.dialogDescription') : presetLabel}
-            </DialogDescription>
-          </div>
-        </DialogHeader>
-        <form onSubmit={handleCreate} className="flex min-h-0 flex-col">
+        {picking ? (
+          <ProviderPicker searchRef={searchRef} onPick={choosePreset} onCancel={() => handleOpenChange(false)} />
+        ) : (
+          <DialogHeader className={dialogLayout.header + ' flex-row items-center gap-3'}>
+            <ProviderPresetMark id={preset.id} />
+            <div className="min-w-0 space-y-1">
+              <DialogTitle>{t('providers.addProvider')}</DialogTitle>
+              <DialogDescription ref={connectionRef} tabIndex={-1} className="outline-none">
+                {presetLabel}
+              </DialogDescription>
+            </div>
+          </DialogHeader>
+        )}
+        <form onSubmit={handleCreate} hidden={picking} className={picking ? undefined : 'flex min-h-0 flex-col'}>
           <div ref={bodyRef} data-slot="provider-dialog-body" className={dialogLayout.body}>
-            {picking && <ProviderPicker searchRef={searchRef} onPick={choosePreset} />}
-            <fieldset hidden={picking} disabled={picking} className="min-w-0 space-y-4">
+            <fieldset disabled={picking} className="min-w-0 space-y-4">
               <div className={dialogLayout.columns}>
                 <section className={dialogLayout.main}>
                   <h3 className="text-sm font-semibold">{t('providers.connectionAuth')}</h3>
@@ -708,31 +647,25 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
             </fieldset>
           </div>
           <DialogFooter className={dialogLayout.footer + ' justify-between sm:justify-between'}>
-            {picking ? (
-              <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>{t('common.cancel')}</Button>
-            ) : (
-              <>
-                <Button type="button" variant="ghost" disabled={submitting || testing} onClick={() => setPicking(true)}>
-                  <ArrowLeft aria-hidden="true" className="size-4" />{t('common.back')}
-                </Button>
-                <div className="flex flex-wrap items-center gap-2">
-                  {!accountKind && <TestConnectionButton
-                    testing={testing}
-                    disabled={testing || submitting || !options || !effectiveBaseUrl || credentialMissing}
-                    onClick={() => handleTestConnection(
-                      { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig, ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}) },
-                      setTesting,
-                      setTestResult,
-                    )}
-                  />}
-                  <Button type="submit" disabled={submitting || testing || connectionIncomplete}>
-                    {submitting ? (
-                      <><Loader2 className="mr-1 h-4 w-4 animate-spin" />{t('providers.creating')}</>
-                    ) : t('providers.createProvider')}
-                  </Button>
-                </div>
-              </>
-            )}
+            <Button type="button" variant="ghost" disabled={submitting || testing} onClick={() => setPicking(true)}>
+              <ArrowLeft aria-hidden="true" className="size-4" />{t('common.back')}
+            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {!accountKind && <TestConnectionButton
+                testing={testing}
+                disabled={testing || submitting || !options || !effectiveBaseUrl || credentialMissing}
+                onClick={() => handleTestConnection(
+                  { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig, ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}) },
+                  setTesting,
+                  setTestResult,
+                )}
+              />}
+              <Button type="submit" disabled={submitting || testing || connectionIncomplete}>
+                {submitting ? (
+                  <><Loader2 className="mr-1 h-4 w-4 animate-spin" />{t('providers.creating')}</>
+                ) : t('providers.createProvider')}
+              </Button>
+            </div>
           </DialogFooter>
         </form>
       </DialogContent>
