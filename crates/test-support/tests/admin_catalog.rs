@@ -467,6 +467,114 @@ async fn a_bedrock_provider_takes_a_region_and_an_api_key() {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
+async fn chatgpt_approval_survives_failed_create_and_update_commits() {
+    let app = TestApp::spawn().await;
+    let (admin, owner) = admin_session_with_user(&app).await;
+    let (other_admin, _) = admin_session_with_user(&app).await;
+    let create_login = Uuid::new_v4();
+    let update_login = Uuid::new_v4();
+    let approve = |login_id, provider_id: Option<Uuid>| {
+        sqlx::query(
+            "INSERT INTO provider_account_login_sessions (id, owner_id, session, expires_at)
+             VALUES ($1, $2, $3, now() + interval '15 minutes')",
+        )
+        .bind(login_id)
+        .bind(owner.user.id)
+        .bind(json!({
+            "provider_id": provider_id,
+            "kind": "chatgpt",
+            "outcome": {"status": "approved", "credential": {"$enc": "test-only-fixture"}},
+        }))
+        .execute(&app.db)
+    };
+    approve(create_login, None).await.unwrap();
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_provider_test_commit() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.display_name = 'fail commit' THEN
+                 RAISE EXCEPTION 'test commit failure';
+             END IF;
+             RETURN NEW;
+         END
+         $$;
+         CREATE CONSTRAINT TRIGGER provider_test_commit
+         AFTER INSERT OR UPDATE ON providers DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION reject_provider_test_commit();",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let status_path = |login| format!("/api/admin/providers/account-login/{login}");
+    let create = |display_name| {
+        json!({
+            "name": "chatgpt-test",
+            "display_name": display_name,
+            "provider_type": "chatgpt",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "headers": [],
+            "account_login_id": create_login,
+        })
+    };
+    other_admin
+        .post("/api/admin/providers", create("ChatGPT"))
+        .await
+        .unwrap()
+        .assert_status(404);
+    admin
+        .post("/api/admin/providers", create("fail commit"))
+        .await
+        .unwrap()
+        .assert_status(500);
+    assert_eq!(
+        get(&admin, &status_path(create_login)).await,
+        json!({"status": "approved"})
+    );
+
+    let resp = admin
+        .post("/api/admin/providers", create("ChatGPT"))
+        .await
+        .unwrap();
+    resp.assert_ok();
+    let created: Value = resp.json().unwrap();
+    assert!(created["config_json"].get("chatgpt_credential").is_none());
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let provider = format!("/api/admin/providers/{id}");
+    admin
+        .post("/api/admin/providers", create("ChatGPT again"))
+        .await
+        .unwrap()
+        .assert_status(404);
+
+    approve(update_login, Some(id)).await.unwrap();
+    let update =
+        |display_name| json!({"display_name": display_name, "account_login_id": update_login});
+    admin
+        .patch(&provider, update("fail commit"))
+        .await
+        .unwrap()
+        .assert_status(500);
+    assert_eq!(
+        get(&admin, &status_path(update_login)).await,
+        json!({"status": "approved"})
+    );
+
+    let (first, second) = tokio::join!(
+        admin.patch(&provider, update("First update")),
+        admin.patch(&provider, update("Second update")),
+    );
+    let mut statuses = [
+        first.unwrap().status.as_u16(),
+        second.unwrap().status.as_u16(),
+    ];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 404]);
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
 async fn testing_with_a_saved_providers_secrets_takes_the_permission_to_edit_it() {
     // The request names where the test goes, and a saved provider's
     // secrets go along. Allowed to create providers only, a user could

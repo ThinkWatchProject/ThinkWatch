@@ -34,6 +34,9 @@ ingress:
     tls: []
 
 config:
+  # Optional Secret containing the Core proxy JSON array under PROVIDER_PROXIES.
+  # Every server replica reads the same definitions.
+  providerProxiesSecret: ""
   corsOrigins: "https://console.internal.example.com"
   rustLog: "info,think_watch=info"
 

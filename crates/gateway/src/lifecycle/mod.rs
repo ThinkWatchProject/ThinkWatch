@@ -33,6 +33,7 @@ use think_watch_common::limits::RequestLimits;
 use tw_dialect::ir::Dialect;
 
 use crate::guards::Guards;
+use crate::provider_usage::{ActiveCharge, RequestCharge};
 use crate::proxy::generate::{UpstreamReply, Wire, priced, tokens};
 use crate::proxy::min_speed::{CHECK_EVERY, MinSpeed, SpeedWatch};
 use crate::proxy::retry::{KEEP_ALIVE, KEEP_ALIVE_FRAME};
@@ -148,6 +149,7 @@ pub(crate) struct ChatPickedRoute {
     /// The slowest generation the provider's streams may keep up (see
     /// `proxy::min_speed`).
     pub min_speed: Option<MinSpeed>,
+    pub usage_limits: Arc<[tw_config::KeyLimit]>,
 }
 
 /// Everything the post-invoke hooks read. Built once before the upstream
@@ -179,8 +181,13 @@ pub(crate) type OpenUpstream = Box<
 
 /// What a stream's tail resolves to once the stream ends: what the hooks
 /// read, and how the stream reached its upstream.
-pub(crate) type StreamTail =
-    Pin<Box<dyn std::future::Future<Output = (Invoked<ChatCompletionSurface>, Sent)> + Send>>;
+pub(crate) type StreamTail = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (Invoked<ChatCompletionSurface>, Sent, Option<RequestCharge>),
+            > + Send,
+    >,
+>;
 
 /// How a stream reached its upstream, for the tail: how many times it went
 /// out again after a transient failure, and when the attempt that ended it
@@ -189,6 +196,7 @@ pub(crate) type StreamTail =
 pub(crate) struct Sent {
     pub retries: u32,
     pub last_sent: std::time::Instant,
+    pub provider_started_ms: Option<i64>,
     /// Waiting to go out again: the attempt that failed was counted
     /// against the route already, and nothing is under way.
     pub waiting: bool,
@@ -298,6 +306,7 @@ pub(crate) fn build_chat_pump(
     let sent = Arc::new(Mutex::new(Sent {
         retries: 0,
         last_sent: std::time::Instant::now(),
+        provider_started_ms: None,
         waiting: false,
         effort: None,
         too_slow: None,
@@ -306,6 +315,9 @@ pub(crate) fn build_chat_pump(
     // every SSE line as JSON.
     let keep_alive = keeps_alive(client);
     let sent_for_tail = Arc::clone(&sent);
+    // The tail owns the active attempt even when the response body is dropped.
+    let active_charge = Arc::new(ActiveCharge::new(None));
+    let charge_for_tail = Arc::clone(&active_charge);
     let body = async_stream::stream! {
         let mut done_tx = Some(done_tx);
         let mut open = open;
@@ -330,8 +342,9 @@ pub(crate) fn build_chat_pump(
                 }
             }
             let sent_at = std::time::Instant::now();
+            let provider_started_ms = resend.mark_provider_sent(&active_charge);
             if let Ok(mut s) = sent.lock() {
-                *s = Sent { retries: resend.budget.retries(), last_sent: sent_at, waiting: false, effort: None, too_slow: None };
+                *s = Sent { retries: resend.budget.retries(), last_sent: sent_at, provider_started_ms: Some(provider_started_ms), waiting: false, effort: None, too_slow: None };
             }
             // What an attempt that failed had read is not this one's: its
             // usage is not billed, its error not the request's.
@@ -359,10 +372,13 @@ pub(crate) fn build_chat_pump(
             let (upstream, wire) = match opened {
                 Ok(opened) => opened,
                 Err(e) => {
+                    if crate::provider_usage::should_refund(&e) {
+                        resend.refund_provider_request(&active_charge).await;
+                    }
                     // Nothing of the answer went out: one that failed for
                     // the moment goes out again after a wait.
                     if let Some(wait) = resend.budget.wait_after(&e)
-                        && resend.admit(elapsed_ms(sent_at)).await
+                        && resend.admit(elapsed_ms(sent_at), &active_charge).await
                     {
                         resending(&provider, resend.budget.retries(), wait, e.error_tag(), &readers, &sent);
                         backoff = Some(wait);
@@ -462,9 +478,12 @@ pub(crate) fn build_chat_pump(
                     // client as it would have.
                     if let Some(h) = hold.take() {
                         let said = readers.lock().ok().and_then(|mut r| r.reported(true));
+                        if said.as_ref().is_some_and(|said| said.status == Some(429)) {
+                            resend.refund_provider_request(&active_charge).await;
+                        }
                         if let Some(said) = said
                             && let Some(wait) = retry_after_said(&resend, &provider, &said)
-                            && resend.admit(elapsed_ms(sent_at)).await
+                            && resend.admit(elapsed_ms(sent_at), &active_charge).await
                         {
                             resending(&provider, resend.budget.retries(), wait, "in-stream error", &readers, &sent);
                             backoff = Some(wait);
@@ -548,8 +567,11 @@ pub(crate) fn build_chat_pump(
                                 // the answer, and goes out with the opening.
                                 if !h.feed(&chunk) {
                                     let Some(said) = &said else { continue };
+                                    if said.status == Some(429) {
+                                        resend.refund_provider_request(&active_charge).await;
+                                    }
                                     if let Some(wait) = retry_after_said(&resend, &provider, said)
-                                        && resend.admit(elapsed_ms(sent_at)).await
+                                        && resend.admit(elapsed_ms(sent_at), &active_charge).await
                                     {
                                         resending(&provider, resend.budget.retries(), wait, "in-stream error", &readers, &sent);
                                         backoff = Some(wait);
@@ -583,7 +605,7 @@ pub(crate) fn build_chat_pump(
                         if let Some(h) = hold.take() {
                             if let StreamOutcome::UpstreamError { error_type, status_code, .. } = &outcome
                                 && let Some(wait) = resend.budget.wait_after_outcome(error_type, *status_code)
-                                && resend.admit(elapsed_ms(sent_at)).await
+                                && resend.admit(elapsed_ms(sent_at), &active_charge).await
                             {
                                 resending(&provider, resend.budget.retries(), wait, error_type, &readers, &sent);
                                 backoff = Some(wait);
@@ -757,6 +779,7 @@ pub(crate) fn build_chat_pump(
         let sent = sent_for_tail.lock().map(|s| *s).unwrap_or(Sent {
             retries: 0,
             last_sent: started_at,
+            provider_started_ms: None,
             waiting: false,
             effort: None,
             too_slow: None,
@@ -772,7 +795,11 @@ pub(crate) fn build_chat_pump(
             access_candidate: mapped_model,
             view: CapturedView::Streaming { outcome, captured },
         };
-        (invoked, sent)
+        let charge = charge_for_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        (invoked, sent, charge)
     });
     (response, tail)
 }
@@ -1176,6 +1203,7 @@ fn resending(
         *s = Sent {
             retries: retry,
             last_sent: std::time::Instant::now(),
+            provider_started_ms: None,
             waiting: true,
             effort: None,
             too_slow: None,
@@ -1547,13 +1575,14 @@ impl Surface for ChatCompletionSurface {
     }
 
     async fn record_usage(deps: &Self::PostInvokeDeps, invoked: &Invoked<Self>) {
+        let usage = extract_usage(&invoked.view);
         post_flight_account(
             deps.state.db.clone(),
             deps.state.redis.clone(),
             deps.state.dynamic_config.clone(),
             deps.state.weight_cache.clone(),
             deps.request.mapped_model.clone(),
-            priced(&extract_usage(&invoked.view)),
+            priced(&usage),
             &deps.preflight.limits,
             Some(&deps.route.caps),
             deps.request.identity.user_id.clone(),
@@ -1974,6 +2003,7 @@ mod tests {
         let sent = Mutex::new(Sent {
             retries: 0,
             last_sent: std::time::Instant::now(),
+            provider_started_ms: None,
             waiting: false,
             effort: None,
             too_slow: None,

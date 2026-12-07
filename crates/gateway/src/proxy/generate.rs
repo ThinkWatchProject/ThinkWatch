@@ -58,8 +58,8 @@ use super::pipeline::{
 };
 use super::retry::Budget;
 use super::routing::{
-    Resend, build_selection_ctx, finalize_health, select_route_for_stream,
-    select_route_with_failover, set_affinity,
+    build_selection_ctx, finalize_health, select_route_for_stream, select_route_with_failover,
+    set_affinity,
 };
 use super::sealed::Conversation;
 use super::shaper::{StreamShaper, rewrite_model};
@@ -758,6 +758,15 @@ pub(crate) async fn send(
     if let Some(prior) = &prior {
         first.omit_history(outbound, &prior.fields);
     }
+    if upstream.is_chatgpt() && !outbound.stream {
+        return send_alternate_mode(&first, outbound, upstream, call_ctx, true)
+            .await?
+            .ok_or_else(|| {
+                GatewayError::ProviderInvalidResponse(
+                    "The ChatGPT stream could not be converted to a buffered response".into(),
+                )
+            });
+    }
     let mode_key = outbound
         .adapt_response_mode
         .then(|| stream_mode::Key::of(&provider, model, first.dialect, &first.path, &first.body))
@@ -1334,22 +1343,29 @@ pub(super) async fn run(
     //    (see `super::effort`): a hop converted for another format carries
     //    the changed effort the way that one writes it. `off` on such a hop
     //    is applied to the conversion.
-    let model_config = state.router.load().config_for(&mapped_model);
+    let router = state.router.load();
+    let model_config = router.config_for(&mapped_model);
     let max_output_tokens = model_config.max_output_tokens;
     let reasoning = effort::Asked::of(model_config.reasoning, surface.dialect, &outbound_body);
 
-    let call_ctx = CallCtx::new(
+    let mut call_ctx = CallCtx::new(
         Some(trace_id.clone()),
         identity.user_id.clone(),
         identity.user_email.clone(),
     );
+    call_ctx.client_headers = headers.clone();
 
     // 7. Cache. A hit counts its tokens toward the token limits and
     //    budgets like a real call would — the caller received them, and
     //    otherwise repeating a cached prompt would get round every token
     //    limit.
+    let route_changes_request = router.route(&mapped_model).is_some_and(|routes| {
+        routes.iter().any(|route| {
+            route.upstream.forward_client_identity || !route.upstream.extra_body.is_empty()
+        })
+    });
     let cache_fingerprint = resources::cpu(body.len(), || {
-        if surface.caches {
+        if surface.caches && !route_changes_request {
             ResponseCache::fingerprint(&outbound_body).map(|mut fp| {
                 // The cap and the reasoning setting are applied after this, per
                 // hop: an answer made under one must not be served under
@@ -1490,7 +1506,6 @@ pub(super) async fn run(
     }
 
     // 8. Route.
-    let router = state.router.load();
     let routes = router.route(&mapped_model).ok_or_else(|| {
         ctx.emit(GatewayError::ProviderError(format!(
             "No provider found for model: {mapped_model}"
@@ -1596,6 +1611,7 @@ pub(super) async fn run(
             sel_record,
             caps: crate::route_caps::RouteCaps::of(route),
             min_speed: route.upstream.min_speed,
+            usage_limits: route.upstream.usage_limits.clone(),
         },
         cache_enabled: surface.caches,
     };
@@ -1611,10 +1627,14 @@ pub(super) async fn run(
         // sends to the same route again (see `build_chat_pump`).
         let sel_ctx =
             build_selection_ctx(&state, &mapped_model, identity.user_id.as_deref(), pin).await;
-        let (entry, sel_record) = select_route_for_stream(routes, &sel_ctx)
-            .await
-            .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
-        let resend = Resend::new(entry, &sel_ctx, Budget::new(request_started_at, retry_wait));
+        let (entry, sel_record, resend) = select_route_for_stream(
+            routes,
+            &sel_ctx,
+            Budget::new(request_started_at, retry_wait),
+            input_estimate,
+        )
+        .await
+        .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
 
         set_affinity(
             &state.redis,

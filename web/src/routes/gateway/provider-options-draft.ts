@@ -1,0 +1,128 @@
+export const balanceSources = ['auto', 'off', 'openrouter', 'deepseek', 'moonshot', 'sub2api', 'newapi', 'thinkwatch'] as const;
+type BalanceSource = typeof balanceSources[number];
+export type ProviderProxy = string;
+
+export interface ProviderOptions {
+  proxy: ProviderProxy | null;
+  forward_client_identity: boolean;
+  max_concurrent: number | null;
+  limits: UsageLimit[];
+  extra_body: Record<string, unknown>;
+  balance: BalanceSource;
+}
+
+export interface ProviderOptionsDraft extends Omit<ProviderOptions, 'extra_body' | 'max_concurrent' | 'limits'> {
+  extraBody: string;
+  maxConcurrent: string;
+  limits: LimitDraft[];
+}
+
+export function optionsDraft(saved?: ProviderOptions): ProviderOptionsDraft {
+  return {
+    proxy: saved?.proxy ?? null,
+    limits: usageDraft(saved?.limits),
+    maxConcurrent: saved?.max_concurrent?.toString() ?? '',
+    forward_client_identity: saved?.forward_client_identity ?? false,
+    balance: saved?.balance ?? 'auto',
+    extraBody: Object.keys(saved?.extra_body ?? {}).length ? JSON.stringify(saved?.extra_body, null, 2) : '',
+  };
+}
+
+export function extraBody(text: string): Record<string, unknown> | null {
+  try {
+    const extra: unknown = text.trim() ? JSON.parse(text) : {};
+    return extra && typeof extra === 'object' && !Array.isArray(extra) ? extra as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+export function concurrency(value: string): number | null {
+  const parsed = Number(value);
+  return /^\d+$/.test(value) && parsed >= 1 && parsed <= 1000 ? parsed : null;
+}
+
+export function providerOptions(draft: ProviderOptionsDraft): ProviderOptions | null {
+  const limit = concurrency(draft.maxConcurrent);
+  if (draft.maxConcurrent && limit === null) return null;
+  const extra = extraBody(draft.extraBody);
+  const limits = usageLimits(draft.limits);
+  if (!extra || !limits) return null;
+  return {
+    proxy: draft.proxy,
+    max_concurrent: limit,
+    limits,
+    forward_client_identity: draft.forward_client_identity,
+    balance: draft.balance,
+    extra_body: extra,
+  };
+}
+
+export const periods = ['minute', 'hour', 'day', 'week', 'month'] as const;
+export const measures = ['requests', 'tokens', 'cost'] as const;
+type Period = typeof periods[number];
+type Measure = typeof measures[number];
+
+export interface UsageLimit {
+  per: Period;
+  every?: number;
+  requests?: number;
+  tokens?: number;
+  cost?: number;
+  cache_reads?: boolean;
+}
+
+export interface LimitDraft {
+  id: string;
+  period: Period;
+  every: string;
+  measure: Measure;
+  maximum: string;
+  cacheReads: boolean;
+}
+
+export function usageDraft(limits: UsageLimit[] = []): LimitDraft[] {
+  return limits.map((limit, index) => {
+    const measure = measures.find((key) => limit[key] != null) ?? 'requests';
+    return {
+      id: String(index),
+      period: limit.per,
+      every: String(limit.every ?? 1),
+      measure,
+      maximum: String(limit[measure] ?? ''),
+      cacheReads: limit.cache_reads ?? false,
+    };
+  });
+}
+
+export function rollingMax(period: Period) {
+  return period === 'minute' ? 60 : period === 'hour' ? 24 : null;
+}
+
+export function validMaximum(measure: Measure, limit: number) {
+  return measure === 'cost' ? Number.isFinite(limit) && limit >= 0.01 : Number.isSafeInteger(limit) && limit > 0;
+}
+
+export function validEvery(rolling: number | null, every: number) {
+  return rolling === null || (Number.isInteger(every) && every >= 1 && every <= rolling);
+}
+
+export function usageLimits(drafts: LimitDraft[]): UsageLimit[] | null {
+  const limits: UsageLimit[] = [];
+  for (const draft of drafts) {
+    const limit = Number(draft.maximum);
+    const maxEvery = rollingMax(draft.period);
+    const every = Number(draft.every);
+    if (!validMaximum(draft.measure, limit) || !validEvery(maxEvery, every)) return null;
+    const cacheReads = draft.measure === 'tokens' && draft.cacheReads;
+    if (limits.some((existing) => existing.per === draft.period && (existing.every ?? 1) === (maxEvery ? every : 1)
+      && existing[draft.measure] != null && Boolean(existing.cache_reads) === cacheReads)) return null;
+    limits.push({
+      per: draft.period,
+      ...(maxEvery && every !== 1 ? { every } : {}),
+      [draft.measure]: limit,
+      ...(cacheReads ? { cache_reads: true } : {}),
+    });
+  }
+  return limits;
+}

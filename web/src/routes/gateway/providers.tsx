@@ -1,3 +1,4 @@
+import { PROVIDER_PRESETS } from './provider-presets';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from '@tanstack/react-router';
@@ -155,7 +156,11 @@ export function ProvidersPage() {
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.display_name || p.name}</TableCell>
                     <TableCell>
-                      <ProviderTypeBadge type={p.provider_type} />
+                      {
+                        p.provider_type === 'chatgpt' ? t('providers.chatgptAccount')
+                          : PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
+                        ?? <ProviderTypeBadge type={p.provider_type} />
+                      }
                     </TableCell>
                     <TableCell className="font-mono text-xs">{p.base_url}</TableCell>
                     <TableCell>

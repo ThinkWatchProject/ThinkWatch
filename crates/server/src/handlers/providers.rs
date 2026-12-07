@@ -1,5 +1,8 @@
 use axum::Json;
 use axum::extract::{Path, State};
+pub mod account;
+use think_watch_gateway::chatgpt_account::{CREDENTIAL_FIELD, PROVIDER_TYPE as CHATGPT};
+use think_watch_gateway::protocol::UpstreamProtocol;
 use uuid::Uuid;
 
 use think_watch_common::dto::{CreateProviderRequest, ProviderHeader};
@@ -158,10 +161,11 @@ fn redact_provider_secrets(provider: &mut Provider) {
     let Some(obj) = provider.config_json.as_object_mut() else {
         return;
     };
-    if let Some(secret) = obj.get_mut("aws_secret_access_key")
-        && JsonSecret::json_is_encrypted(secret)
-    {
-        *secret = serde_json::Value::String(String::new());
+    obj.remove(CREDENTIAL_FIELD);
+    for field in ["aws_secret_access_key", "aws_session_token"] {
+        if let Some(secret) = obj.get_mut(field) {
+            *secret = serde_json::Value::String(String::new());
+        }
     }
     let Some(headers) = obj.get_mut("headers").and_then(|h| h.as_array_mut()) else {
         return;
@@ -188,21 +192,95 @@ fn encrypt_aws_secret_in_config(
     let Some(obj) = config.as_object_mut() else {
         return Ok(());
     };
-    let Some(raw) = obj.get("aws_secret_access_key") else {
-        return Ok(());
-    };
-    if JsonSecret::json_is_encrypted(raw) {
-        return Ok(());
+    for field in ["aws_secret_access_key", "aws_session_token"] {
+        if let Some(raw) = obj.get(field)
+            && !JsonSecret::json_is_encrypted(raw)
+            && let Some(secret) = raw.as_str().filter(|value| !value.is_empty())
+        {
+            let enc = encrypt_secret_to_json(secret, encryption_key)?;
+            obj.insert(field.to_string(), enc);
+        }
     }
-    let Some(s) = raw.as_str() else {
-        return Ok(());
-    };
-    if s.is_empty() {
-        return Ok(());
-    }
-    let enc = encrypt_secret_to_json(s, encryption_key)?;
-    obj.insert("aws_secret_access_key".to_string(), enc);
     Ok(())
+}
+
+mod balance;
+pub(crate) use balance::{read_balance, read_subscription_quota};
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ProviderOptions {
+    pub proxy: Option<String>,
+    pub forward_client_identity: bool,
+    pub max_concurrent: Option<u32>,
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub limits: Vec<tw_config::KeyLimit>,
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
+    #[schema(value_type = String)]
+    pub balance: tw_config::BalanceSetting,
+}
+
+impl ProviderOptions {
+    pub fn from_config(config: &serde_json::Value) -> Self {
+        config
+            .get("options")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn validate(
+        &self,
+        provider_type: &str,
+        egress: &crate::provider_egress::ProviderEgress,
+    ) -> Result<(), AppError> {
+        if let Some(proxy) = self.proxy.as_deref() {
+            egress.client(proxy)?;
+        }
+        if self
+            .max_concurrent
+            .is_some_and(|value| !(1..=tw_config::MAX_PROVIDER_CONCURRENCY).contains(&value))
+        {
+            return Err(AppError::BadRequest(format!(
+                "Provider concurrency must be between 1 and {}",
+                tw_config::MAX_PROVIDER_CONCURRENCY
+            )));
+        }
+        if self.forward_client_identity && matches!(provider_type, CHATGPT | "bedrock") {
+            return Err(AppError::BadRequest(
+                "This provider cannot forward client identity".into(),
+            ));
+        }
+        // Redis retains limit windows independently of audit log retention.
+        tw_config::check_provider_limits(provider_type, &self.limits, 31)
+            .map_err(|error| AppError::BadRequest(error.msg().text))?;
+        if let Some(field) = tw_config::managed_extra_body_field(&self.extra_body) {
+            return Err(AppError::BadRequest(format!(
+                "Extra request body cannot replace {field}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub async fn list_proxy_names(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<String>>, AppError> {
+    auth.require_global_permission(&state.db, "providers:read")
+        .await?;
+    Ok(Json(
+        state.provider_egress.names().map(str::to_owned).collect(),
+    ))
+}
+
+pub(crate) fn outbound_client(
+    state: &AppState,
+    proxy: Option<&str>,
+) -> Result<reqwest::Client, AppError> {
+    match proxy {
+        Some(proxy) => state.provider_egress.client(proxy),
+        None => Ok((**state.http_client.load()).clone()),
+    }
 }
 
 /// Check a provider's `base_url` before it is stored or called.
@@ -215,10 +293,25 @@ fn validate_base_url(
     validate_url: &think_watch_common::validation::UrlValidator,
 ) -> Result<(), AppError> {
     if provider_type == "bedrock" {
-        think_watch_common::validation::validate_aws_region(base_url)
-    } else {
-        validate_url(base_url)
+        return think_watch_common::validation::validate_aws_region(base_url);
     }
+    if provider_type == "azure_v1" {
+        let azure_v1 = url::Url::parse(base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.path().trim_end_matches('/') == "/openai/v1"
+                && url.host_str().is_some_and(|host| {
+                    host.ends_with(".openai.azure.com") || host.ends_with(".services.ai.azure.com")
+                })
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        if !azure_v1 {
+            return Err(AppError::BadRequest(
+                "Use the Azure OpenAI HTTPS resource endpoint ending in /openai/v1".into(),
+            ));
+        }
+    }
+    validate_url(base_url)
 }
 
 #[utoipa::path(
@@ -264,19 +357,47 @@ pub async fn create_provider(
     auth_user
         .require_global_permission(&state.db, "providers:create")
         .await?;
-    if req.name.is_empty() || req.base_url.is_empty() {
+    let base_url = if req.provider_type == CHATGPT {
+        if req.account_login_id.is_none() || !req.headers.is_empty() {
+            return Err(AppError::BadRequest(
+                "Use the ChatGPT account authorization to add this provider".into(),
+            ));
+        }
+        tw_gateway::chatgpt::BASE_URL
+    } else {
+        &req.base_url
+    };
+    if req.name.is_empty() || base_url.is_empty() {
         return Err(AppError::BadRequest(
             "name and base_url are required".into(),
         ));
     }
 
     // SSRF prevention: validate base_url
-    validate_base_url(&req.provider_type, &req.base_url, &state.url_validator)?;
+    validate_base_url(&req.provider_type, base_url, &state.url_validator)?;
 
     // Store unified headers in config_json, encrypting every header
     // value at rest. AWS bedrock secrets (when nested in `config`) get
     // the same wrapper.
     let mut config = req.config.unwrap_or(serde_json::json!({}));
+    if !config.is_object() {
+        return Err(AppError::BadRequest(
+            "Provider config must be an object".into(),
+        ));
+    }
+    if config.get(CREDENTIAL_FIELD).is_some() || config.get("signed_in").is_some() {
+        return Err(AppError::BadRequest(
+            "Provider account credentials must be authorized".into(),
+        ));
+    }
+    if let Some(protocol) = config.get("upstream_protocol") {
+        validate_provider_protocol(&req.provider_type, protocol.as_str().unwrap_or_default())?;
+    }
+    if let Some(options) = config.get("options") {
+        serde_json::from_value::<ProviderOptions>(options.clone())
+            .map_err(|error| AppError::BadRequest(format!("Invalid provider options: {error}")))?
+            .validate(&req.provider_type, &state.provider_egress)?;
+    }
     encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
     config["headers"] = encrypt_headers_for_storage(&req.headers, &state.config.encryption_key)?;
 
@@ -286,16 +407,31 @@ pub async fn create_provider(
             .unwrap_or(i64::from(DEFAULT_MIN_SPEED_WINDOW_SECS)),
     )?;
 
+    let mut tx = state.db.begin().await?;
+    let approval = authorize_save(
+        &mut tx,
+        auth_user.claims.sub,
+        req.account_login_id,
+        None,
+        &req.provider_type,
+        base_url,
+    )
+    .await?;
+    if let Some((kind, approval)) = &approval {
+        set_account_credential(&mut config, *kind, approval)?;
+    }
+
     let mut provider = repo::insert(
-        &state.db,
+        &mut tx,
         &req.name,
         &req.display_name,
         &req.provider_type,
-        &req.base_url,
+        base_url,
         &config,
         min_speed,
     )
     .await?;
+    tx.commit().await?;
 
     state.audit.log(
         auth_user
@@ -311,13 +447,183 @@ pub async fn create_provider(
     Ok(Json(provider))
 }
 
+async fn authorize_save(
+    tx: &mut sqlx::PgConnection,
+    user: Uuid,
+    login_id: Option<Uuid>,
+    provider_id: Option<Uuid>,
+    provider_type: &str,
+    base_url: &str,
+) -> Result<Option<(account::Kind, serde_json::Value)>, AppError> {
+    let Some(login_id) = login_id else {
+        return Ok(None);
+    };
+    let kind = if provider_type == CHATGPT {
+        Some(account::Kind::Chatgpt)
+    } else {
+        account::Kind::for_zai_endpoint(base_url)
+    };
+    let kind = kind
+        .filter(|kind| kind.matches_provider(provider_type, base_url))
+        .ok_or_else(|| AppError::BadRequest("This account does not match the provider".into()))?;
+    let approval = account::claim(tx, user, login_id, provider_id, kind).await?;
+    Ok(Some((kind, approval)))
+}
+
+fn set_account_credential(
+    config: &mut serde_json::Value,
+    kind: account::Kind,
+    credential: &serde_json::Value,
+) -> Result<(), AppError> {
+    if let Some(signed_in) = kind.signed_in() {
+        config["signed_in"] = serde_json::to_value(signed_in).map_err(anyhow::Error::from)?;
+        config["preset"] = serde_json::json!("zai");
+        let headers = config["headers"]
+            .as_array_mut()
+            .ok_or_else(|| AppError::BadRequest("Provider headers must be an array".into()))?;
+        headers.retain(|header| {
+            !header["key"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("x-api-key"))
+        });
+        headers.push(serde_json::json!({ "key": "x-api-key", "value": credential }));
+    } else {
+        config[CREDENTIAL_FIELD] = credential.clone();
+        config["preset"] = serde_json::json!("openai");
+    }
+    Ok(())
+}
+
+fn validate_provider_protocol(provider_type: &str, value: &str) -> Result<(), AppError> {
+    use UpstreamProtocol::*;
+    match (provider_type, UpstreamProtocol::from_provider_config(value)) {
+        ("bedrock", Some(BedrockNative))
+        | ("anthropic", Some(AnthropicMessages))
+        | ("google", Some(GoogleGenerate))
+        | ("openai" | "azure_v1" | "azure_openai" | "custom", Some(OpenAiChat | OpenAiResponses)) => {
+            Ok(())
+        }
+        _ => Err(AppError::BadRequest(
+            "Invalid protocol for this provider".into(),
+        )),
+    }
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum BedrockAuthUpdate {
+    AccessKeys {
+        access_key_id: String,
+        secret_access_key: Option<String>,
+        session_token: Option<String>,
+    },
+    ApiKey,
+    InstanceRole,
+}
+
+impl BedrockAuthUpdate {
+    fn apply(self, config: &mut serde_json::Value, encryption_key: &str) -> Result<(), AppError> {
+        let config = config.as_object_mut().expect("provider config object");
+        let is_authorization = |header: &serde_json::Value| {
+            header["key"]
+                .as_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case("authorization"))
+        };
+        if matches!(self, Self::ApiKey) {
+            let has_key = config
+                .get("headers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|headers| {
+                    headers.iter().any(|header| {
+                        is_authorization(header)
+                            && decrypt_secret_from_json(&header["value"], encryption_key).is_ok_and(
+                                |value| {
+                                    value
+                                        .strip_prefix("Bearer ")
+                                        .is_some_and(|key| !key.trim().is_empty())
+                                },
+                            )
+                    })
+                });
+            if !has_key {
+                return Err(AppError::BadRequest("Enter a Bedrock API key".into()));
+            }
+        } else if let Some(headers) = config
+            .get_mut("headers")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            headers.retain(|header| !is_authorization(header));
+        }
+        match self {
+            Self::AccessKeys {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            } => {
+                let access_key_id = access_key_id.trim();
+                let has_saved_pair = config
+                    .get("aws_access_key_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(access_key_id)
+                    && config
+                        .get("aws_secret_access_key")
+                        .is_some_and(JsonSecret::json_is_encrypted);
+                let secret_access_key = secret_access_key
+                    .as_deref()
+                    .filter(|key| !key.trim().is_empty());
+                if access_key_id.is_empty() || (secret_access_key.is_none() && !has_saved_pair) {
+                    return Err(AppError::BadRequest("Enter both AWS access keys".into()));
+                }
+                config.insert("aws_access_key_id".into(), serde_json::json!(access_key_id));
+                if let Some(secret) = secret_access_key {
+                    config.insert(
+                        "aws_secret_access_key".into(),
+                        encrypt_secret_to_json(secret, encryption_key)?,
+                    );
+                    // A token belongs to the previous access key pair.
+                    config.remove("aws_session_token");
+                }
+                if let Some(token) = session_token {
+                    if token.trim().is_empty() {
+                        config.remove("aws_session_token");
+                    } else {
+                        config.insert(
+                            "aws_session_token".into(),
+                            encrypt_secret_to_json(token.trim(), encryption_key)?,
+                        );
+                    }
+                }
+            }
+            Self::ApiKey | Self::InstanceRole => {
+                for field in [
+                    "aws_access_key_id",
+                    "aws_secret_access_key",
+                    "aws_session_token",
+                ] {
+                    config.remove(field);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct UpdateProviderRequest {
+    pub account_login_id: Option<Uuid>,
+    pub(crate) options: Option<ProviderOptions>,
+    bedrock_auth: Option<BedrockAuthUpdate>,
     pub display_name: Option<String>,
     /// The upstream's URL, or for Bedrock its AWS region (`us-east-1`).
     pub base_url: Option<String>,
     /// Unified request headers (auth + custom + identity templates).
     pub headers: Option<Vec<ProviderHeader>>,
+    /// A selected Core protocol. An explicit null restores auto selection.
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::serde_util::deserialize_some"
+    )]
+    pub upstream_protocol: Option<Option<String>>,
     /// PATCH-clearable slowest generation, in tokens per second. Absent
     /// = unchanged, JSON `null` = off, number (1 to 1000) = cut a stream
     /// that averages fewer over `min_speed_window_secs`.
@@ -391,7 +697,8 @@ pub async fn update_provider(
     auth_user
         .require_global_permission(&state.db, "providers:update")
         .await?;
-    let existing = repo::find_live(&state.db, id)
+    let mut tx = state.db.begin().await?;
+    let existing = repo::lock_live(&mut tx, id)
         .await?
         .ok_or(AppError::NotFound("Provider not found".into()))?;
 
@@ -400,6 +707,25 @@ pub async fn update_provider(
         .as_deref()
         .unwrap_or(&existing.display_name);
     let base_url = req.base_url.as_deref().unwrap_or(&existing.base_url);
+
+    let is_chatgpt = existing.provider_type == CHATGPT;
+    if is_chatgpt
+        && (base_url != tw_gateway::chatgpt::BASE_URL
+            || req
+                .headers
+                .as_ref()
+                .is_some_and(|headers| !headers.is_empty())
+            || req.upstream_protocol.is_some())
+    {
+        return Err(AppError::BadRequest(
+            "ChatGPT account connections manage their own endpoint and authentication".into(),
+        ));
+    }
+    if existing.config_json.get("signed_in").is_some() && base_url != existing.base_url {
+        return Err(AppError::BadRequest(
+            "An account connection uses its authorized service endpoint".into(),
+        ));
+    }
 
     if req.base_url.is_some() {
         validate_base_url(&existing.provider_type, base_url, &state.url_validator)?;
@@ -410,20 +736,40 @@ pub async fn update_provider(
     // blank (the read path redacts them, so blank = "unchanged"); if any
     // AWS secret rode along in config_json we re-wrap it too (handles
     // admins editing plaintext legacy rows).
-    let config_json = if let Some(ref headers) = req.headers {
-        let mut config = existing.config_json.clone();
-        encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
-        config["headers"] = merge_headers_for_storage(
+    let mut config_json = if existing.config_json.is_object() {
+        existing.config_json.clone()
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(options) = &req.options {
+        options.validate(&existing.provider_type, &state.provider_egress)?;
+        config_json["options"] = serde_json::to_value(options).map_err(anyhow::Error::from)?;
+    }
+    encrypt_aws_secret_in_config(&mut config_json, &state.config.encryption_key)?;
+    if let Some(ref headers) = req.headers {
+        config_json["headers"] = merge_headers_for_storage(
             headers,
             &existing.config_json,
             &state.config.encryption_key,
         )?;
-        config
-    } else {
-        let mut config = existing.config_json.clone();
-        encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
-        config
-    };
+    }
+    let bedrock_auth_changed = req.bedrock_auth.is_some();
+    if let Some(credentials) = req.bedrock_auth {
+        if existing.provider_type != "bedrock" {
+            return Err(AppError::BadRequest(
+                "Bedrock credentials require a Bedrock provider".into(),
+            ));
+        }
+        credentials.apply(&mut config_json, &state.config.encryption_key)?;
+    }
+    if let Some(protocol) = &req.upstream_protocol {
+        if let Some(value) = protocol {
+            validate_provider_protocol(&existing.provider_type, value)?;
+            config_json["upstream_protocol"] = serde_json::Value::String(value.clone());
+        } else if let Some(config) = config_json.as_object_mut() {
+            config.remove("upstream_protocol");
+        }
+    }
 
     let min_speed = min_speed(
         match req.min_speed_tokens_per_sec {
@@ -434,23 +780,44 @@ pub async fn update_provider(
             .unwrap_or(i64::from(existing.min_speed_window_secs)),
     )?;
 
-    let mut updated = repo::update(
-        &state.db,
-        id,
-        display_name,
+    let approval = authorize_save(
+        &mut tx,
+        auth_user.claims.sub,
+        req.account_login_id,
+        Some(id),
+        &existing.provider_type,
         base_url,
-        &config_json,
-        min_speed,
     )
     .await?;
+    if let Some((kind, approval)) = &approval {
+        if config_json.get("headers").is_none() {
+            config_json["headers"] = serde_json::json!([]);
+        }
+        set_account_credential(&mut config_json, *kind, approval)?;
+    }
+
+    let mut updated =
+        repo::update(&mut tx, id, display_name, base_url, &config_json, min_speed).await?;
+    tx.commit().await?;
 
     // A new base URL or credential can mean an entirely different
     // upstream, so every dialect we learned for this provider's routes
     // is now a guess about a host that may no longer be there. Clear
     // them and let the runtime relearn on first use — stale beats
     // wrong, and the relearn is invisible to the caller.
-    if req.base_url.is_some() || req.headers.is_some() {
-        let cleared = repo::clear_learned_protocols(&state.db, id).await?;
+    if req.base_url.is_some()
+        || req.headers.is_some()
+        || req.upstream_protocol.is_some()
+        || req.account_login_id.is_some()
+        || bedrock_auth_changed
+    {
+        let cleared = match repo::clear_learned_protocols(&state.db, id).await {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                tracing::warn!(%error, provider_id = %id, "Could not clear learned provider protocols");
+                0
+            }
+        };
         // Same reasoning for the probe cache: "this upstream refuses
         // model X" described the old endpoint. Dropping it is also the
         // path back for an operator who fixed access upstream and
@@ -579,15 +946,28 @@ pub struct TestProviderRequest {
     /// that dialog would always hit upstream unauthenticated.
     #[serde(default)]
     pub provider_id: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::serde_util::deserialize_some"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub proxy: Option<Option<String>>,
 }
 
 /// The part of a provider's `config` a connection test reads.
 #[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
 pub struct TestProviderConfig {
     #[serde(default)]
+    pub preset: Option<String>,
+
+    #[serde(default)]
     pub aws_access_key_id: String,
     #[serde(default)]
     pub aws_secret_access_key: String,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub aws_instance_role: bool,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
@@ -643,17 +1023,26 @@ pub async fn test_provider(
             let provider = repo::find_live(&state.db, provider_id)
                 .await?
                 .ok_or(AppError::NotFound("Provider not found".into()))?;
+            if provider.config_json.get("signed_in").is_some()
+                && (provider.base_url != req.base_url
+                    || provider.provider_type != req.provider_type)
+            {
+                return Err(AppError::BadRequest(
+                    "An account connection uses its authorized service endpoint".into(),
+                ));
+            }
             Some(ProviderMaterials::from_provider(
                 &provider,
                 &state.config.encryption_key,
+                Some(&state.db),
             ))
         }
         None => None,
     };
     let materials = test_materials(req, stored.as_ref());
 
-    let http_client = (**state.http_client.load()).clone();
-    run_provider_test(&materials, http_client, &state.url_validator).await
+    let client = outbound_client(&state, materials.options.proxy.as_deref())?;
+    run_provider_test(&materials, client, &state.url_validator).await
 }
 
 /// What a connection test connects with: the request's own values, and
@@ -676,12 +1065,37 @@ fn test_materials(
         })
         .collect();
     // No access key id means no keys, as for a saved provider
-    let aws = req
+    let preset = req
         .config
-        .filter(|c| !c.aws_access_key_id.is_empty())
-        .map(|c| Credential::from_keys(c.aws_access_key_id, c.aws_secret_access_key))
-        .or_else(|| stored.map(|s| s.aws.clone()))
+        .as_ref()
+        .and_then(|c| c.preset.clone())
+        .or_else(|| stored.and_then(|s| s.preset.clone()));
+    let saved_aws = stored
+        .map(|s| s.aws.clone())
         .unwrap_or(Credential::InstanceRole);
+    let aws = match req.config {
+        Some(config) if config.aws_instance_role => Credential::InstanceRole,
+        Some(config) if !config.aws_access_key_id.is_empty() => {
+            let secret = match &saved_aws {
+                Credential::Keys {
+                    access_key_id,
+                    secret_access_key,
+                    ..
+                } if config.aws_access_key_id == *access_key_id
+                    && config.aws_secret_access_key.is_empty() =>
+                {
+                    secret_access_key.clone()
+                }
+                _ => config.aws_secret_access_key,
+            };
+            Credential::from_keys_with_token(
+                config.aws_access_key_id,
+                secret,
+                config.aws_session_token.filter(|token| !token.is_empty()),
+            )
+        }
+        _ => saved_aws,
+    };
 
     ProviderMaterials {
         name: stored.map_or_else(|| "connection test".to_string(), |s| s.name.clone()),
@@ -689,6 +1103,15 @@ fn test_materials(
         base_url: req.base_url,
         headers,
         api_version: stored.and_then(|s| s.api_version.clone()),
+        protocol: stored.and_then(|s| s.protocol),
+        preset,
+        chatgpt: stored.and_then(|s| s.chatgpt.clone()),
+        options: ProviderOptions {
+            proxy: req
+                .proxy
+                .unwrap_or_else(|| stored.and_then(|s| s.options.proxy.clone())),
+            ..Default::default()
+        },
         aws,
         // A connection test lists models; it streams nothing.
         min_speed: None,
@@ -718,13 +1141,100 @@ pub(crate) async fn run_provider_test(
     // `redirect::Policy::none()` SSRF defense and the
     // `perf.http_client_secs` timeout knob, which a fresh client built
     // here would bypass.
+    if m.provider_type == CHATGPT
+        || (m.preset.is_some() && !matches!(m.provider_type.as_str(), "bedrock" | "google"))
+    {
+        let (base_url, protocol, headers) = if m.provider_type == CHATGPT {
+            let account = m.chatgpt.as_ref().ok_or_else(|| {
+                AppError::BadRequest(
+                    "Save the authorized ChatGPT provider before testing it".into(),
+                )
+            })?;
+            let headers = match account.headers(&client, None).await {
+                Ok(headers) => headers,
+                Err(error) => return Ok(Json(Listing::Failed(error.to_string()).into_response(0))),
+            };
+            (
+                tw_gateway::chatgpt::BASE_URL,
+                tw_config::Protocol::Chatgpt,
+                headers,
+            )
+        } else {
+            validate_base_url(&m.provider_type, &m.base_url, validate)?;
+            let protocol = match m.provider_type.as_str() {
+                "anthropic" => tw_config::Protocol::Anthropic,
+                "azure_v1" => tw_config::Protocol::OpenaiResponses,
+                _ => tw_config::Protocol::OpenaiChat,
+            };
+            (m.base_url.as_str(), protocol, m.headers.clone())
+        };
+        let result = tw_gateway::probe(&client, base_url, &headers, Some(protocol)).await;
+        let latency_ms = result.latency_ms;
+        let response = if !result.ok {
+            let status = result
+                .error
+                .as_ref()
+                .and_then(|e| e.arg("status").parse::<u16>().ok());
+            let message = result
+                .error
+                .map_or_else(|| "Provider connection failed".to_owned(), |e| e.text);
+            status
+                .map_or_else(
+                    || Listing::Failed(message.clone()),
+                    |status| Listing::Refused {
+                        status,
+                        message: message.clone(),
+                    },
+                )
+                .into_response(latency_ms)
+        } else {
+            use tw_gateway::ModelList;
+            match result.models {
+                ModelList::Listed { models, .. } => Listing::Listed {
+                    status: 200,
+                    models: Some(models),
+                }
+                .into_response(latency_ms),
+                ModelList::Empty => Listing::Listed {
+                    status: 200,
+                    models: Some(vec![]),
+                }
+                .into_response(latency_ms),
+                ModelList::Unrecognized { .. } => TestProviderResponse {
+                    success: true,
+                    message: "Connected, but the model list format was not recognized".into(),
+                    status_code: Some(200),
+                    latency_ms,
+                    model_count: None,
+                    models: None,
+                },
+                ModelList::NotImplemented {
+                    status: status @ (404 | 405 | 501),
+                } => TestProviderResponse {
+                    success: true,
+                    message: "The upstream answered but did not provide a model list".into(),
+                    status_code: Some(status),
+                    latency_ms,
+                    model_count: None,
+                    models: None,
+                },
+                ModelList::NotImplemented { status } => Listing::Refused {
+                    status,
+                    message: "The upstream did not return its model list".into(),
+                }
+                .into_response(latency_ms),
+            }
+        };
+        return Ok(Json(response));
+    }
+
     let started;
     let listing = if m.provider_type == "bedrock" {
         // Bedrock is authenticated as the gateway authenticates it: an API
         // key in the headers, or else SigV4 with the keys or the instance
         // role. The catalog is built to match.
         let endpoint = crate::bedrock_catalog::endpoint(&m.base_url)?;
-        let upstream = crate::gateway_adapters::build_upstream(m);
+        let upstream = crate::gateway_adapters::bedrock_upstream(m);
         started = std::time::Instant::now();
         match crate::bedrock_catalog::list_models(&client, &endpoint, &upstream).await {
             Ok(models) => Listing::Listed {
@@ -860,7 +1370,7 @@ fn probe_url(
     base_url: &str,
     validate: &think_watch_common::validation::UrlValidator,
 ) -> Result<String, AppError> {
-    validate(base_url)?;
+    validate_base_url(provider_type, base_url, validate)?;
     Ok(match provider_type {
         "google" => tw_dialect::url::upstream_url(base_url, "/v1beta/models", None),
         // anthropic / openai / azure / custom — all answer /v1/models
@@ -1045,6 +1555,10 @@ mod tests {
             base_url: "us-east-1".into(),
             headers: vec![("Authorization".into(), "Bearer ABSK-saved".into())],
             api_version: None,
+            protocol: None,
+            preset: None,
+            chatgpt: None,
+            options: ProviderOptions::default(),
             aws: keys("AKIA-saved", "secret-saved"),
             min_speed: None,
         }
@@ -1064,8 +1578,10 @@ mod tests {
             config: keys.map(|(ak, sk)| TestProviderConfig {
                 aws_access_key_id: ak.into(),
                 aws_secret_access_key: sk.into(),
+                ..Default::default()
             }),
             provider_id: None,
+            proxy: None,
         }
     }
 
@@ -1077,6 +1593,7 @@ mod tests {
         Credential::Keys {
             access_key_id: id.into(),
             secret_access_key: secret.into(),
+            session_token: None,
         }
     }
 
@@ -1139,6 +1656,44 @@ mod tests {
     #[test]
     fn other_providers_still_go_through_the_url_check() {
         assert!(probe_url("openai", "https://api.openai.com", &refuse_urls()).is_err());
+    }
+
+    #[test]
+    fn changing_bedrock_auth_discards_the_previous_identity() {
+        let key = test_hex_key();
+        let mut config = serde_json::json!({
+            "headers": [{ "key": "Authorization", "value": encrypt_secret_to_json("Bearer example", key).unwrap() }],
+        });
+        BedrockAuthUpdate::AccessKeys {
+            access_key_id: "test-access".into(),
+            secret_access_key: Some("test-secret".into()),
+            session_token: Some("test-session".into()),
+        }
+        .apply(&mut config, key)
+        .unwrap();
+        assert!(config["headers"].as_array().unwrap().is_empty());
+        assert!(JsonSecret::json_is_encrypted(
+            &config["aws_secret_access_key"]
+        ));
+
+        BedrockAuthUpdate::AccessKeys {
+            access_key_id: "test-access".into(),
+            secret_access_key: None,
+            session_token: Some(String::new()),
+        }
+        .apply(&mut config, key)
+        .unwrap();
+        assert!(config.get("aws_session_token").is_none());
+        assert_eq!(
+            decrypt_secret_from_json(&config["aws_secret_access_key"], key).unwrap(),
+            "test-secret"
+        );
+
+        BedrockAuthUpdate::InstanceRole
+            .apply(&mut config, key)
+            .unwrap();
+        assert!(config.get("aws_access_key_id").is_none());
+        assert!(config.get("aws_secret_access_key").is_none());
     }
 
     #[test]

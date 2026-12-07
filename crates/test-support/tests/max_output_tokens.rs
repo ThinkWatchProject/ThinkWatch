@@ -190,15 +190,15 @@ async fn a_request_forwarded_as_sent_is_capped_in_its_own_field() {
         "/v1/messages",
         &json!({"model": "cap-claude", "max_tokens": 4096,
                 "messages": [{"role": "user", "content": "ping"}],
-                "metadata": {"user_id": "u-1"}}),
+                "metadata": {"user_id": "u-1", "session": "work"}}),
     )
     .await;
     assert_eq!(status, 200, "{text}");
     let sent: Value = upstream.received_requests().await[0].body_json().unwrap();
     assert_eq!(sent["max_tokens"], CAP, "{sent}");
-    // Forwarded as sent otherwise: what the conversion layer would drop
-    // is still there.
-    assert_eq!(sent["metadata"]["user_id"], "u-1", "{sent}");
+    // The default provider policy removes caller identity and forwards other metadata.
+    assert!(sent["metadata"].get("user_id").is_none(), "{sent}");
+    assert_eq!(sent["metadata"]["session"], "work", "{sent}");
 }
 
 #[ignore = "integration test — run via `make test-it`"]

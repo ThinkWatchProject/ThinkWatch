@@ -763,6 +763,7 @@ pub async fn create_model_route(
         &state.db,
         &provider,
         &state.config.encryption_key,
+        &state.provider_egress,
         std::slice::from_ref(&upstream_model),
         false,
     )
@@ -1057,6 +1058,7 @@ pub async fn batch_create_routes(
         &state.db,
         &provider,
         &state.config.encryption_key,
+        &state.provider_egress,
         &selected,
         false,
     )
@@ -1445,8 +1447,10 @@ pub async fn list_remote_models(
     let materials = crate::gateway_adapters::ProviderMaterials::from_provider(
         &provider,
         &state.config.encryption_key,
+        Some(&state.db),
     );
-    let http_client = (**state.http_client.load()).clone();
+    let http_client =
+        super::providers::outbound_client(&state, materials.options.proxy.as_deref())?;
     let Json(resp) =
         super::providers::run_provider_test(&materials, http_client, &state.url_validator).await?;
     if !resp.success {
@@ -1504,8 +1508,10 @@ pub async fn recheck_provider_models(
     let materials = crate::gateway_adapters::ProviderMaterials::from_provider(
         &provider,
         &state.config.encryption_key,
+        Some(&state.db),
     );
-    let http_client = (**state.http_client.load()).clone();
+    let http_client =
+        super::providers::outbound_client(&state, materials.options.proxy.as_deref())?;
     let Json(resp) =
         super::providers::run_provider_test(&materials, http_client, &state.url_validator).await?;
     if !resp.success {
@@ -1520,6 +1526,7 @@ pub async fn recheck_provider_models(
         &state.db,
         &provider,
         &state.config.encryption_key,
+        &state.provider_egress,
         &models,
         true,
     )

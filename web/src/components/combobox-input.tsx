@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { ChevronDown, Loader2 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -22,6 +23,10 @@ export function ComboboxInput({
   loadingText,
   placeholder,
   optionClassName,
+  selectOnly = false,
+  groups,
+  searchTerms,
+  noResultsText,
 }: {
   id?: string;
   value: string;
@@ -32,6 +37,10 @@ export function ComboboxInput({
   loadingText?: string;
   placeholder?: string;
   optionClassName?: string;
+  selectOnly?: boolean;
+  groups?: ReadonlyMap<string, string>;
+  searchTerms?: ReadonlyMap<string, string>;
+  noResultsText?: string;
 }) {
   const listId = useId();
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -40,10 +49,11 @@ export function ComboboxInput({
   // and the whole list shows.
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(-1);
+  const [draft, setDraft] = useState<string | null>(null);
 
   const q = query.trim().toLowerCase();
-  const shown = q ? options.filter((o) => o.toLowerCase().includes(q)) : options;
-  const listed = open && (loading || shown.length > 0);
+  const shown = q ? options.filter((o) => [o, searchTerms?.get(o)].some((term) => term?.toLowerCase().includes(q))) : options;
+  const listed = open && (loading || shown.length > 0 || selectOnly);
   const optionId = (i: number) => `${listId}-${i}`;
 
   // Keep the option ↑/↓ reached in view
@@ -59,9 +69,14 @@ export function ComboboxInput({
     setOpen(true);
   };
 
+  const closeList = () => {
+    setOpen(false);
+    setDraft(null);
+  };
+
   const pick = (option: string) => {
     onChange(option);
-    setOpen(false);
+    closeList();
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -77,19 +92,23 @@ export function ComboboxInput({
         break;
       case 'Enter':
         // Picking from the list, not submitting the form
+        if (listed && selectOnly) e.preventDefault();
         if (listed && active >= 0 && active < shown.length) {
           e.preventDefault();
           pick(shown[active]);
         }
         break;
       case 'Tab':
-        setOpen(false);
+        closeList();
         break;
     }
   };
 
   return (
-    <Popover open={listed} onOpenChange={setOpen}>
+    <Popover open={listed} onOpenChange={(next) => {
+      if (next) setOpen(true);
+      else closeList();
+    }}>
       <PopoverAnchor asChild>
         <div ref={anchorRef} className="relative">
           <Input
@@ -98,17 +117,21 @@ export function ComboboxInput({
             aria-expanded={listed}
             aria-controls={listId}
             aria-autocomplete="list"
-            aria-activedescendant={listed && active >= 0 ? optionId(active) : undefined}
+            aria-activedescendant={listed && active >= 0 && active < shown.length ? optionId(active) : undefined}
             autoComplete="off"
-            value={value}
+            value={selectOnly && open ? (draft ?? value) : value}
             placeholder={placeholder}
             className={options.length > 0 || loading ? 'pr-8' : undefined}
             onChange={(e) => {
-              onChange(e.target.value);
-              openList(e.target.value);
+              if (selectOnly) setDraft(e.target.value);
+              else onChange(e.target.value);
+              openList(e.target.value, selectOnly ? 0 : -1);
             }}
-            onClick={() => {
-              if (!open) openList('');
+            onClick={(e) => {
+              if (!open) {
+                if (selectOnly) e.currentTarget.select();
+                openList('');
+              }
             }}
             onKeyDown={onKeyDown}
           />
@@ -121,7 +144,7 @@ export function ComboboxInput({
               className="absolute inset-y-0 right-0 flex w-8 items-center justify-center text-muted-foreground"
               // Keep the focus, and with it the typing, in the field
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => (open ? setOpen(false) : openList(''))}
+              onClick={() => (open ? closeList() : openList(''))}
             >
               <ChevronDown className="h-4 w-4 opacity-50" />
             </button>
@@ -145,24 +168,34 @@ export function ComboboxInput({
           </div>
         ) : (
           <ul id={listId} role="listbox" className="max-h-64 overflow-y-auto py-1">
-            {shown.map((option, i) => (
-              <li
-                key={option}
-                id={optionId(i)}
-                role="option"
-                aria-selected={i === active}
-                className={cn(
-                  'cursor-pointer px-3 py-1.5 text-sm',
-                  i === active && 'bg-muted',
-                  optionClassName,
-                )}
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseEnter={() => setActive(i)}
-                onClick={() => pick(option)}
-              >
-                {option}
-              </li>
-            ))}
+            {shown.length === 0 && noResultsText && (
+              <li role="presentation" className="px-3 py-2 text-sm text-muted-foreground">{noResultsText}</li>
+            )}
+            {shown.map((option, i) => {
+              const group = groups?.get(option);
+              return (
+                <Fragment key={option}>
+                  {group && group !== groups?.get(shown[i - 1]) && (
+                    <li role="presentation" className="px-3 pb-1 pt-2 text-xs text-muted-foreground">{group}</li>
+                  )}
+                  <li
+                    id={optionId(i)}
+                    role="option"
+                    aria-selected={selectOnly ? option === value : i === active}
+                    className={cn(
+                      'cursor-pointer px-3 py-1.5 text-sm',
+                      i === active && 'bg-muted',
+                      optionClassName,
+                    )}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setActive(i)}
+                    onClick={() => pick(option)}
+                  >
+                    {option}
+                  </li>
+                </Fragment>
+              );
+            })}
           </ul>
         )}
       </PopoverContent>
