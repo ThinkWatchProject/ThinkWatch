@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -117,31 +117,39 @@ export function SubscriptionQuotaPreview({ providerId }: { providerId: string })
   );
 }
 
-interface ProviderOptionsFieldsProps {
+type OptionFieldsProps = {
   id: string;
   draft: ProviderOptionsDraft;
   onChange: (draft: ProviderOptionsDraft) => void;
-  forwardIdentity: boolean;
-  readBalance: boolean;
-  providerId?: string;
-}
+};
 
-export function ProviderOptionsFields(props: ProviderOptionsFieldsProps) {
+export function RequestOptions({ id, draft, onChange, forwardIdentity }: OptionFieldsProps & { forwardIdentity: boolean }) {
   const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
   return (
-    <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="rounded-md border p-3">
-      <summary className="cursor-pointer text-sm font-medium">{t('providers.advanced')}</summary>
-      <div className="mt-3 space-y-4">
-        <ProviderOptionsInputs {...props} active={expanded} />
+    <>
+      <div className="space-y-2">
+        <Label htmlFor={`${id}-extra-body`}>{t('providers.extraRequestBody')}</Label>
+        <Textarea id={`${id}-extra-body`} rows={2} className="min-h-12 font-mono" value={draft.extraBody} placeholder="{}"
+          aria-invalid={!extraBody(draft.extraBody)} onChange={(event) => onChange({ ...draft, extraBody: event.target.value })} />
+        {!extraBody(draft.extraBody) && <p className="text-sm text-destructive">{t('providers.extraRequestBodyInvalid')}</p>}
       </div>
-    </details>
+      {forwardIdentity && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={draft.forward_client_identity}
+            onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
+          {t('providers.forwardClientIdentity')}
+        </label>
+      )}
+    </>
   );
 }
 
-export function ProviderOptionsInputs({
-  id, draft, onChange, forwardIdentity, readBalance, providerId, active = true,
-}: ProviderOptionsFieldsProps & { active?: boolean }) {
+export function NetworkOptions({ id, draft, onChange, readBalance, providerId, active = true, children }: OptionFieldsProps & {
+  readBalance: boolean;
+  providerId?: string;
+  active?: boolean;
+  children: ReactNode;
+}) {
   const { t } = useTranslation();
   const proxyNames = useQuery({
     queryKey: ['admin', 'providers', 'proxy-names'],
@@ -175,19 +183,7 @@ export function ProviderOptionsInputs({
           <p className="text-sm text-destructive">{t('providers.invalidConcurrency')}</p>
         )}
       </div>
-      {forwardIdentity && (
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={draft.forward_client_identity}
-            onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
-          {t('providers.forwardClientIdentity')}
-        </label>
-      )}
-      <div className="space-y-2">
-        <Label htmlFor={`${id}-extra-body`}>{t('providers.extraRequestBody')}</Label>
-        <Textarea id={`${id}-extra-body`} className="font-mono" value={draft.extraBody} placeholder="{}"
-          aria-invalid={!extraBody(draft.extraBody)} onChange={(event) => onChange({ ...draft, extraBody: event.target.value })} />
-        {!extraBody(draft.extraBody) && <p className="text-sm text-destructive">{t('providers.extraRequestBodyInvalid')}</p>}
-      </div>
+      {children}
       <UsageLimitsFields id={id} drafts={draft.limits} onChange={(limits) => onChange({ ...draft, limits })} />
       {readBalance && (
         <div className="space-y-2">

@@ -1,8 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ModelEditorDialog } from './ModelEditorDialog'
 import type { ModelRow } from './types'
+
+beforeAll(() => {
+  Element.prototype.scrollIntoView = vi.fn()
+})
 
 vi.mock('@/lib/api', () => ({
   apiPatch: vi.fn(),
@@ -92,10 +96,11 @@ describe('ModelEditorDialog reasoning', () => {
     const user = userEvent.setup()
     renderEditor(model)
 
-    const group = screen.getByRole('radiogroup', { name: 'Reasoning' })
-    expect(screen.getByRole('radio', { name: 'Unchanged' })).toHaveAttribute('aria-checked', 'true')
-    expect(group).toBeInTheDocument()
-    await user.click(screen.getByRole('radio', { name: 'max' }))
+    const reasoning = screen.getByRole('combobox', { name: 'Reasoning' })
+    expect(reasoning).toHaveTextContent('Unchanged')
+    reasoning.focus()
+    await user.keyboard('{ArrowDown}')
+    await user.click(await screen.findByRole('option', { name: 'max' }))
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
@@ -110,8 +115,11 @@ describe('ModelEditorDialog reasoning', () => {
     const user = userEvent.setup()
     renderEditor({ ...model, reasoning_effort: 'off' })
 
-    expect(screen.getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true')
-    await user.click(screen.getByRole('radio', { name: 'Unchanged' }))
+    const reasoning = screen.getByRole('combobox', { name: 'Reasoning' })
+    expect(reasoning).toHaveTextContent('Off')
+    reasoning.focus()
+    await user.keyboard('{ArrowDown}')
+    await user.click(await screen.findByRole('option', { name: 'Unchanged' }))
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
