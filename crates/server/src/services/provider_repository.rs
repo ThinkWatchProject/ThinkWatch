@@ -4,7 +4,7 @@
 //! Secrets in `config_json` are stored encrypted; encrypting on the way in
 //! and redacting on the way out stay in `handlers::providers`.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use think_watch_common::errors::AppError;
 use think_watch_common::models::Provider;
 use uuid::Uuid;
@@ -24,6 +24,15 @@ pub async fn find_live(pool: &PgPool, id: Uuid) -> Result<Option<Provider>, AppE
     )
     .bind(id)
     .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn lock_live(conn: &mut PgConnection, id: Uuid) -> Result<Option<Provider>, AppError> {
+    Ok(sqlx::query_as::<_, Provider>(
+        "SELECT * FROM providers WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(conn)
     .await?)
 }
 
@@ -47,7 +56,7 @@ pub struct MinSpeed {
 }
 
 pub async fn insert(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     name: &str,
     display_name: &str,
     provider_type: &str,
@@ -67,12 +76,12 @@ pub async fn insert(
     .bind(config_json)
     .bind(min_speed.tokens_per_sec)
     .bind(min_speed.window_secs)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?)
 }
 
 pub async fn update(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     id: Uuid,
     display_name: &str,
     base_url: &str,
@@ -80,9 +89,10 @@ pub async fn update(
     min_speed: MinSpeed,
 ) -> Result<Provider, AppError> {
     Ok(sqlx::query_as::<_, Provider>(
-        r#"UPDATE providers SET display_name = $2, base_url = $3, config_json = $4,
-                                min_speed_tokens_per_sec = $5, min_speed_window_secs = $6
-           WHERE id = $1 RETURNING *"#,
+        r#"UPDATE providers SET display_name = $2, base_url = $3,
+           config_json = $4,
+           min_speed_tokens_per_sec = $5, min_speed_window_secs = $6
+           WHERE id = $1 AND deleted_at IS NULL RETURNING *"#,
     )
     .bind(id)
     .bind(display_name)
@@ -90,7 +100,7 @@ pub async fn update(
     .bind(config_json)
     .bind(min_speed.tokens_per_sec)
     .bind(min_speed.window_secs)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?)
 }
 
@@ -114,10 +124,15 @@ pub async fn clear_learned_protocols(pool: &PgPool, id: Uuid) -> Result<u64, App
 /// Returns how many routes went.
 pub async fn soft_delete(pool: &PgPool, id: Uuid) -> Result<u64, AppError> {
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE providers SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE providers SET deleted_at = now(),
+            config_json = CASE WHEN provider_type = 'chatgpt'
+                THEN config_json - 'chatgpt_credential' ELSE config_json END
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let routes_deleted = sqlx::query("DELETE FROM model_routes WHERE provider_id = $1")
         .bind(id)
         .execute(&mut *tx)

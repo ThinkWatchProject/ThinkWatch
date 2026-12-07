@@ -248,6 +248,7 @@ pub struct CreateApiKeyResponse {
 #[derive(Debug, Deserialize)]
 pub struct CreateProviderRequest {
     pub name: String,
+    pub account_login_id: Option<Uuid>,
     pub display_name: String,
     pub provider_type: String,
     /// The upstream's URL, or for Bedrock its AWS region (`us-east-1`).

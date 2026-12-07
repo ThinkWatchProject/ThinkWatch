@@ -16,3 +16,5 @@ pub mod protocol_probe;
 pub mod services;
 pub mod tasks;
 pub mod tracing_ch;
+
+mod provider_egress;

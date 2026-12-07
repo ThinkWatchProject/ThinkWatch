@@ -22,6 +22,8 @@ tw-dialect = { workspace = true }
 tw-bedrock = { workspace = true }
 tw-guard = { workspace = true }
 tw-api = { workspace = true }
+tw-config = { workspace = true }
+tw-gateway = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
 tower = { workspace = true }

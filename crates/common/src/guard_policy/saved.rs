@@ -76,7 +76,7 @@ impl fmt::Debug for UpstreamSecret {
 }
 
 /// What a provider holds, decrypted, for [`SavedSecrets::of_provider`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ProviderCredentials<'a> {
     pub name: &'a str,
     pub base_url: &'a str,
@@ -84,6 +84,7 @@ pub struct ProviderCredentials<'a> {
     pub headers: &'a [(String, String)],
     /// A Bedrock provider's stored secret access key.
     pub aws_secret_access_key: Option<&'a str>,
+    pub aws_session_token: Option<&'a str>,
 }
 
 /// Every provider credential, each value once, and the same list compiled
@@ -128,7 +129,8 @@ impl SavedSecrets {
                 .iter()
                 .filter(|(name, _)| credential_header(name))
                 .map(|(_, value)| credential_value(value))
-                .chain(p.aws_secret_access_key.map(str::trim));
+                .chain(p.aws_secret_access_key.map(str::trim))
+                .chain(p.aws_session_token.map(str::trim));
             for value in values {
                 if value.chars().count() < MIN_LEN || list.iter().any(|s| s.value == value) {
                     continue;
@@ -199,6 +201,7 @@ mod tests {
             base_url,
             headers,
             aws_secret_access_key: None,
+            aws_session_token: None,
         }
     }
 
@@ -270,6 +273,7 @@ mod tests {
             base_url: "",
             headers: &[],
             aws_secret_access_key: Some("test/secret+access/key0123456789"),
+            aws_session_token: None,
         }]);
         let only = s.iter().next().unwrap();
         assert_eq!(only.value, "test/secret+access/key0123456789");

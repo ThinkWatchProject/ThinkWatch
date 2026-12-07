@@ -350,6 +350,15 @@ ALTER TABLE providers ADD COLUMN IF NOT EXISTS min_speed_window_secs
 
 CREATE INDEX IF NOT EXISTS idx_providers_not_deleted ON providers(created_at) WHERE deleted_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS provider_account_login_sessions (
+    id         UUID PRIMARY KEY,
+    owner_id   UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session    JSONB NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provider_account_login_expires
+    ON provider_account_login_sessions(expires_at);
+
 -- Exposed catalog of model IDs clients can call via `/v1/models`.
 -- Standalone entities — not tied to a single provider; routing to
 -- providers happens in `model_routes`. Per-model `input_weight` /
