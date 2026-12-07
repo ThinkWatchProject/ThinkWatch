@@ -13,7 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Segmented } from '@/components/segmented';
+import { dialogLayout } from '../dialog-layout';
 import {
   Select,
   SelectContent,
@@ -177,196 +177,198 @@ export function ModelEditorDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <form onSubmit={handleSubmit}>
-          <DialogHeader>
+      <DialogContent className={dialogLayout.shell}>
+        <form className="flex min-h-0 flex-col" onSubmit={handleSubmit}>
+          <DialogHeader className={dialogLayout.header}>
             <DialogTitle>{model ? t('models.editTitle') : t('models.createTitle')}</DialogTitle>
-            <DialogDescription>{t('models.formHint')}</DialogDescription>
+            <DialogDescription className="sr-only">{t('models.formHint')}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-4 py-4">
-            {!model && (
-              <div className="space-y-2">
-                <Label htmlFor="model_id">{t('models.field.modelId')}</Label>
-                <Input
-                  id="model_id"
-                  value={form.model_id}
-                  onChange={(e) => setForm({ ...form, model_id: e.target.value })}
-                  placeholder="gpt-4o"
-                  required
-                />
-              </div>
-            )}
-            <div className="space-y-2">
-              <Label htmlFor="model_display">{t('models.field.displayName')}</Label>
-              <Input
-                id="model_display"
-                value={form.display_name}
-                onChange={(e) => setForm({ ...form, display_name: e.target.value })}
-                placeholder={form.model_id}
-              />
-            </div>
-            <p className="text-xs text-muted-foreground">{t('models.weightHint')}</p>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label htmlFor="input_weight">{t('models.field.inputWeight')}</Label>
-                <Input
-                  id="input_weight"
-                  value={form.input_weight}
-                  onChange={(e) => setForm({ ...form, input_weight: e.target.value })}
-                  inputMode="decimal"
-                  required
-                />
-                <CostPreview
-                  weight={form.input_weight}
-                  basePerToken={pricing?.input_price_per_token}
-                  currency={pricing?.currency}
-                  side="input"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="output_weight">{t('models.field.outputWeight')}</Label>
-                <Input
-                  id="output_weight"
-                  value={form.output_weight}
-                  onChange={(e) => setForm({ ...form, output_weight: e.target.value })}
-                  inputMode="decimal"
-                  required
-                />
-                <CostPreview
-                  weight={form.output_weight}
-                  basePerToken={pricing?.output_price_per_token}
-                  currency={pricing?.currency}
-                  side="output"
-                />
-              </div>
-            </div>
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">{t('models.cacheWeightHint')}</p>
-              <div className="grid grid-cols-3 gap-3">
-                {CACHE_WEIGHTS.map((k) => (
-                  <div key={k} className="space-y-2">
-                    <Label htmlFor={k}>{t(CACHE_WEIGHT_LABEL[k])}</Label>
+          <div className={dialogLayout.body}>
+            <div className={dialogLayout.columns}>
+              <section className={dialogLayout.main}>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {!model && (
+                    <div className="space-y-2">
+                      <Label htmlFor="model_id">{t('models.field.modelId')}</Label>
+                      <Input
+                        id="model_id"
+                        value={form.model_id}
+                        onChange={(e) => setForm({ ...form, model_id: e.target.value })}
+                        placeholder="gpt-4o"
+                        required
+                      />
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    <Label htmlFor="model_display">{t('models.field.displayName')}</Label>
                     <Input
-                      id={k}
-                      value={form[k]}
-                      onChange={(e) => setForm({ ...form, [k]: e.target.value })}
-                      placeholder={derivedCacheWeight(form.input_weight, k)}
-                      inputMode="decimal"
+                      id="model_display"
+                      value={form.display_name}
+                      onChange={(e) => setForm({ ...form, display_name: e.target.value })}
+                      placeholder={form.model_id}
                     />
                   </div>
-                ))}
-              </div>
-            </div>
-            {/* Routing strategy + affinity overrides. Empty = inherit
-                the global default from system_settings.gateway.*.
-                Only useful when an operator wants to diverge from the
-                fleet-wide policy for one model. */}
-            <div className="space-y-2 border-t pt-4">
-              <Label className="text-sm font-medium">{t('models.routingOverrideTitle')}</Label>
-              <p className="text-xs text-muted-foreground">{t('models.routingOverrideHint')}</p>
-            </div>
-            <div className="grid grid-cols-1 gap-3">
-              <div className="space-y-2">
-                <Label>{t('models.field.routingStrategy')}</Label>
-                <Select
-                  value={form.routing_strategy === '' ? 'inherit' : form.routing_strategy}
-                  onValueChange={(v) =>
-                    setForm({
-                      ...form,
-                      routing_strategy: v === 'inherit' ? '' : (v as RoutingStrategy),
-                    })
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="inherit">{t('models.useGlobalDefault')}</SelectItem>
-                    {ROUTING_STRATEGIES.map((s) => (
-                      <SelectItem key={s} value={s}>
-                        {t(`models.strategy.${s}`)}
-                      </SelectItem>
+                </div>
+                <h3 className="border-t pt-3 text-sm font-semibold">{t('models.billingWeights')}</h3>
+                <p className="text-xs text-muted-foreground">{t('models.weightHint')}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label htmlFor="input_weight">{t('models.field.inputWeight')}</Label>
+                    <Input
+                      id="input_weight"
+                      value={form.input_weight}
+                      onChange={(e) => setForm({ ...form, input_weight: e.target.value })}
+                      inputMode="decimal"
+                      required
+                    />
+                    <CostPreview
+                      weight={form.input_weight}
+                      basePerToken={pricing?.input_price_per_token}
+                      currency={pricing?.currency}
+                      side="input"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="output_weight">{t('models.field.outputWeight')}</Label>
+                    <Input
+                      id="output_weight"
+                      value={form.output_weight}
+                      onChange={(e) => setForm({ ...form, output_weight: e.target.value })}
+                      inputMode="decimal"
+                      required
+                    />
+                    <CostPreview
+                      weight={form.output_weight}
+                      basePerToken={pricing?.output_price_per_token}
+                      currency={pricing?.currency}
+                      side="output"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-3">
+                    {CACHE_WEIGHTS.map((k) => (
+                      <div key={k} className="space-y-2">
+                        <Label htmlFor={k}>{t(CACHE_WEIGHT_LABEL[k])}</Label>
+                        <Input
+                          id={k}
+                          value={form[k]}
+                          onChange={(e) => setForm({ ...form, [k]: e.target.value })}
+                          placeholder={derivedCacheWeight(form.input_weight, k)}
+                          inputMode="decimal"
+                        />
+                      </div>
                     ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-2">
-                  <Label>{t('models.field.affinityMode')}</Label>
-                  <Select
-                    value={form.affinity_mode === '' ? 'inherit' : form.affinity_mode}
-                    onValueChange={(v) =>
-                      setForm({
-                        ...form,
-                        affinity_mode: v === 'inherit' ? '' : (v as AffinityMode),
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="inherit">{t('models.useGlobalDefault')}</SelectItem>
-                      {AFFINITY_MODES.map((m) => (
-                        <SelectItem key={m} value={m}>
-                          {t(`models.affinity.${m}`)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  </div>
                 </div>
-                <div className="space-y-2">
-                  <Label htmlFor="affinity_ttl">{t('models.field.affinityTtlSecs')}</Label>
-                  <Input
-                    id="affinity_ttl"
-                    value={form.affinity_ttl_secs}
-                    onChange={(e) => setForm({ ...form, affinity_ttl_secs: e.target.value })}
-                    placeholder={t('models.useGlobalDefault')}
-                    inputMode="numeric"
-                  />
+                <p className="text-xs text-muted-foreground">{t('models.cacheWeightHint')}</p>
+              </section>
+              <aside className={dialogLayout.rail}>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold">{t('models.routingOverrideTitle')}</h3>
+                  <p className="text-xs text-muted-foreground">{t('models.routingOverrideHint')}</p>
                 </div>
-              </div>
+                <div className="grid grid-cols-2 items-start gap-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="model-route">{t('models.field.routingStrategy')}</Label>
+                    <Select
+                      value={form.routing_strategy === '' ? 'inherit' : form.routing_strategy}
+                      onValueChange={(v) =>
+                        setForm({
+                          ...form,
+                          routing_strategy: v === 'inherit' ? '' : (v as RoutingStrategy),
+                        })
+                      }
+                    >
+                      <SelectTrigger id="model-route">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="inherit">{t('models.useGlobalDefault')}</SelectItem>
+                        {ROUTING_STRATEGIES.map((s) => (
+                          <SelectItem key={s} value={s}>
+                            {t(`models.strategy.${s}`)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="model-affinity">{t('models.field.affinityMode')}</Label>
+                    <Select
+                      value={form.affinity_mode === '' ? 'inherit' : form.affinity_mode}
+                      onValueChange={(v) =>
+                        setForm({
+                          ...form,
+                          affinity_mode: v === 'inherit' ? '' : (v as AffinityMode),
+                        })
+                      }
+                    >
+                      <SelectTrigger id="model-affinity">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="inherit">{t('models.useGlobalDefault')}</SelectItem>
+                        {AFFINITY_MODES.map((m) => (
+                          <SelectItem key={m} value={m}>
+                            {t(`models.affinity.${m}`)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="affinity_ttl">{t('models.field.affinityTtlSecs')}</Label>
+                    <Input
+                      id="affinity_ttl"
+                      value={form.affinity_ttl_secs}
+                      onChange={(e) => setForm({ ...form, affinity_ttl_secs: e.target.value })}
+                      placeholder={t('models.useGlobalDefault')}
+                      inputMode="numeric"
+                    />
+                  </div>
+                </div>
+                <h3 className="border-t pt-3 text-sm font-semibold">{t('models.generationSettings')}</h3>
+                <div className="grid grid-cols-2 items-start gap-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="max_output_tokens">{t('models.field.maxOutputTokens')}</Label>
+                    <Input
+                      id="max_output_tokens"
+                      aria-describedby="model-output-hint"
+                      value={form.max_output_tokens}
+                      onChange={(e) => setForm({ ...form, max_output_tokens: e.target.value })}
+                      placeholder={t('models.unlimited')}
+                      inputMode="numeric"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="model-reasoning">{t('models.field.reasoningEffort')}</Label>
+                    <Select value={form.reasoning_effort || 'keep'}
+                      onValueChange={(v) => setForm({ ...form, reasoning_effort: v === 'keep' ? '' : v as ReasoningEffort })}>
+                      <SelectTrigger id="model-reasoning" aria-describedby="model-reasoning-hint"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="keep">{t('models.reasoning.keep')}</SelectItem>
+                        <SelectItem value="off">{t('models.reasoning.off')}</SelectItem>
+                        {REASONING_LEVELS.map((level) => <SelectItem key={level} value={level}>{level}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <details className="text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">{t('models.generationHelp')}</summary>
+                  <p id="model-output-hint" className="mt-2">{t('models.maxOutputTokensHint')}</p>
+                  <p id="model-reasoning-hint" className="mt-2">{t('models.reasoningEffortHint')}</p>
+                </details>
+              </aside>
             </div>
-            {/* Caps `max_tokens` on every request to this model: a
-                larger value is lowered, a missing one is filled in.
-                Empty = no limit. */}
-            <div className="space-y-2 border-t pt-4">
-              <Label htmlFor="max_output_tokens">{t('models.field.maxOutputTokens')}</Label>
-              <Input
-                id="max_output_tokens"
-                value={form.max_output_tokens}
-                onChange={(e) => setForm({ ...form, max_output_tokens: e.target.value })}
-                placeholder={t('models.unlimited')}
-                inputMode="numeric"
-              />
-              <p className="text-xs text-muted-foreground">{t('models.maxOutputTokensHint')}</p>
-            </div>
-            <div className="space-y-2 border-t pt-4">
-              <Label>{t('models.field.reasoningEffort')}</Label>
-              <div>
-                <Segmented<'keep' | ReasoningEffort>
-                  size="sm"
-                  fill
-                  label={t('models.field.reasoningEffort')}
-                  value={form.reasoning_effort === '' ? 'keep' : form.reasoning_effort}
-                  options={[
-                    { value: 'keep', label: t('models.reasoning.keep') },
-                    { value: 'off', label: t('models.reasoning.off') },
-                    ...REASONING_LEVELS.map((l) => ({ value: l, label: l })),
-                  ]}
-                  onChange={(v) => setForm({ ...form, reasoning_effort: v === 'keep' ? '' : v })}
-                />
-              </div>
-              <p className="text-xs text-muted-foreground">{t('models.reasoningEffortHint')}</p>
-            </div>
-            {error && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
           </div>
-          <DialogFooter>
+          {error && (
+            <Alert variant="destructive" className="shrink-0 rounded-none">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          <DialogFooter className={dialogLayout.footer}>
             <Button type="button" variant="outline" onClick={onClose}>
               {t('common.cancel')}
             </Button>

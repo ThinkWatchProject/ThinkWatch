@@ -11,6 +11,17 @@ target.
 
 ## [Unreleased]
 
+## [4.1.1] — 2026-12-07
+
+### Changed
+
+- Provider forms now group connection and request settings beside network and usage limits. On narrow screens the columns stack and the action buttons stay in view.
+- The model editor groups billing weights beside routing and generation settings. All settings remain on one page.
+
+### Fixed
+
+- Entering an API key shows the corresponding masked authentication header in the custom headers list. Editing a provider also indicates when a saved secret will be retained.
+
 ## [4.1.0] — 2026-12-07
 
 The admin console now uses the ThinkWatch Core provider catalog. Select a
@@ -2932,7 +2943,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...HEAD
+[4.1.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v3.12.0...v4.0.0
 [3.12.0]: https://github.com/ThinkWatchProject/ThinkWatch/releases/tag/v3.12.0

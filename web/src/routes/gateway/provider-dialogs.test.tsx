@@ -28,6 +28,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(api).mockResolvedValue([])
 })
 
 async function pick(user: UserEvent, label: string, option: string) {
@@ -65,6 +66,22 @@ function renderEdit(provider: Provider) {
 }
 
 describe('CreateProviderDialog', () => {
+  it('previews the authentication header as the API key is entered and cleared', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+    await chooseProvider(user)
+    const key = screen.getByLabelText('API Key')
+    expect(screen.queryByText('Authorization')).not.toBeInTheDocument()
+
+    await user.type(key, 'example-key')
+    expect(screen.getByText('Authorization')).toBeVisible()
+    expect(screen.getByText('Bearer ●●●●●●●●●●')).toBeVisible()
+    expect(screen.queryByText('Bearer example-key')).not.toBeInTheDocument()
+
+    await user.clear(key)
+    expect(screen.queryByText('Authorization')).not.toBeInTheDocument()
+  })
+
   it('saves a deployment proxy, concurrency, and a Core usage limit', async () => {
     const user = userEvent.setup()
     vi.mocked(api).mockResolvedValueOnce(['office'])
@@ -72,7 +89,6 @@ describe('CreateProviderDialog', () => {
     await chooseProvider(user)
 
     await user.type(screen.getByLabelText('API Key'), 'test-key')
-    await user.click(screen.getByText('Advanced settings'))
     await user.click(screen.getByLabelText('Outbound proxy'))
     await user.click(await screen.findByRole('option', { name: 'office' }))
     await user.type(screen.getByLabelText('Maximum concurrent requests'), '2')
@@ -102,6 +118,8 @@ describe('CreateProviderDialog', () => {
     await user.type(screen.getByLabelText('Name'), 'azure-prod')
     await user.type(screen.getByLabelText('Azure Endpoint'), 'https://example.openai.azure.com/openai/v1')
     await user.type(screen.getByLabelText('API Key'), 'test-key')
+    expect(screen.getByText('api-key')).toBeVisible()
+    expect(screen.getByText('●●●●●●●●●●')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Create Provider' }))
 
     expect(apiPost).toHaveBeenCalledWith('/api/admin/providers', expect.objectContaining({
@@ -119,7 +137,7 @@ describe('CreateProviderDialog', () => {
       user_code: 'TEST-CODE',
       verification_url: 'https://auth.openai.com/codex/device',
     }).mockRejectedValueOnce(new Error('Could not save the provider')).mockResolvedValueOnce({})
-    vi.mocked(api).mockResolvedValueOnce({ status: 'approved' })
+    vi.mocked(api).mockResolvedValueOnce([]).mockResolvedValueOnce({ status: 'approved' })
     renderCreate()
     await chooseProvider(user)
 
@@ -228,7 +246,6 @@ describe('CreateProviderDialog', () => {
     await chooseProvider(user, 'Custom')
     await user.type(screen.getByLabelText('Name'), 'local-vllm')
     await user.type(screen.getByLabelText('Base URL'), 'https://api.example.com')
-    await user.click(screen.getByRole('button', { name: 'Advanced settings' }))
     const rate = screen.getByLabelText('Generation speed (tokens/s)')
     const window = screen.getByLabelText('Window (seconds)')
     expect(rate).toHaveValue('')
@@ -244,21 +261,16 @@ describe('CreateProviderDialog', () => {
     )
   })
 
-  it('opens advanced settings and focuses the invalid field on save', async () => {
+  it('focuses an invalid field in the network column on save', async () => {
     const user = userEvent.setup()
     renderCreate()
     await chooseProvider(user)
     await user.type(screen.getByLabelText('API Key'), 'test-key')
-    const advanced = screen.getByRole('button', { name: 'Advanced settings' })
-    expect(advanced).toHaveAttribute('aria-expanded', 'false')
-    await user.click(advanced)
     const window = screen.getByLabelText('Window (seconds)')
     await user.clear(window)
     await user.type(window, '121')
-    await user.click(advanced)
     await user.click(screen.getByRole('button', { name: 'Create Provider' }))
     expect(apiPost).not.toHaveBeenCalled()
-    expect(advanced).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText(/whole number from 1 to 1000/)).toBeVisible()
     await waitFor(() => expect(screen.getByLabelText('Window (seconds)')).toHaveFocus())
   })
@@ -323,9 +335,33 @@ describe('CreateProviderDialog', () => {
 })
 
 describe('EditProviderDialog', () => {
+  it('previews and preserves an encrypted authentication header with its saved spelling', async () => {
+    const user = userEvent.setup()
+    renderEdit({
+      ...bedrock([{ key: 'authorization', value: '', encrypted: true }]),
+      name: 'openai',
+      display_name: 'OpenAI',
+      provider_type: 'openai',
+      base_url: 'https://api.openai.com',
+    })
+
+    const key = screen.getByLabelText('API Key')
+    expect(key).toHaveValue('')
+    expect(screen.getByText('authorization')).toBeVisible()
+    expect(screen.getByText('Saved — leave blank to keep')).toBeVisible()
+    await user.type(key, 'replacement-key')
+    expect(screen.getByText('Bearer ●●●●●●●●●●')).toBeVisible()
+    await user.clear(key)
+    expect(screen.getByText('Saved — leave blank to keep')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(apiPatch).toHaveBeenCalledWith('/api/admin/providers/prov-1', expect.objectContaining({
+      headers: [{ key: 'authorization', value: '' }],
+    }))
+  })
+
   it('shows only quota data for a saved ChatGPT account', async () => {
     const user = userEvent.setup()
-    vi.mocked(api).mockResolvedValueOnce({
+    vi.mocked(api).mockResolvedValueOnce([]).mockResolvedValueOnce({
       windows: [{ window: 'weekly', used_percent: 21, resets_at_ms: null }],
       reset_credits: 2,
     })
