@@ -535,12 +535,14 @@ mod tests {
                 base_url: "https://a.example.com",
                 headers: &a,
                 aws_secret_access_key: None,
+                aws_session_token: None,
             },
             ProviderCredentials {
                 name: "beta",
                 base_url: "https://b.example.com",
                 headers: &b,
                 aws_secret_access_key: None,
+                aws_session_token: None,
             },
         ]);
         let r = Redaction::new(

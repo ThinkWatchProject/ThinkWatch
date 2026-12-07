@@ -214,8 +214,15 @@ enum Probe {
 }
 
 /// Probe one model across its candidate dialects, first answer wins.
-async fn probe_one(materials: &ProviderMaterials, upstream_model: &str) -> Probe {
-    let candidates = UpstreamProtocol::candidates_for(&materials.provider_type, upstream_model);
+async fn probe_one(
+    materials: &ProviderMaterials,
+    upstream_model: &str,
+    egress: &crate::provider_egress::ProviderEgress,
+) -> Probe {
+    let candidates = match materials.protocol {
+        Some(protocol) => vec![protocol],
+        None => UpstreamProtocol::candidates_for(&materials.provider_type, upstream_model),
+    };
     // Every refusal, not just the last one. The verdict is "no dialect
     // works", and reporting a single attempt's wording invites the
     // reader to conclude the other dialects were never tried — which is
@@ -223,7 +230,9 @@ async fn probe_one(materials: &ProviderMaterials, upstream_model: &str) -> Probe
     // dialect-specific failure is different from the fix for "this
     // upstream won't serve you this model at all".
     let mut refusals: Vec<String> = Vec::new();
-    let upstream = build_upstream(materials);
+    let Ok(upstream) = build_upstream(materials, egress) else {
+        return Probe::Verdict(Verdict::Unknown);
+    };
 
     for candidate in candidates {
         let probe = probe_request(upstream_model, candidate, upstream.is_official());
@@ -311,14 +320,19 @@ fn settle(probe: Probe, credential_good: bool) -> Verdict {
 /// credential its models do, so a listing it serves proves the credential
 /// good. An OpenAI-style `/v1/models` proves nothing — some serve it to
 /// anyone. For any other provider a refusal stays inconclusive.
-async fn is_credential_good(materials: &ProviderMaterials) -> bool {
+async fn is_credential_good(
+    materials: &ProviderMaterials,
+    egress: &crate::provider_egress::ProviderEgress,
+) -> bool {
     if materials.provider_type != "bedrock" {
         return false;
     }
     let Ok(endpoint) = crate::bedrock_catalog::endpoint(&materials.base_url) else {
         return false;
     };
-    let upstream = build_upstream(materials);
+    let Ok(upstream) = build_upstream(materials, egress) else {
+        return false;
+    };
     let check = crate::bedrock_catalog::accepts_credential(&upstream.client, &endpoint, &upstream);
     matches!(tokio::time::timeout(PROBE_TIMEOUT, check).await, Ok(true))
 }
@@ -346,6 +360,7 @@ pub(crate) async fn resolve(
     db: &sqlx::PgPool,
     provider: &Provider,
     encryption_key: &str,
+    egress: &crate::provider_egress::ProviderEgress,
     upstream_models: &[String],
     force: bool,
 ) -> HashMap<String, Verdict> {
@@ -372,11 +387,11 @@ pub(crate) async fn resolve(
         return out;
     }
 
-    let materials = ProviderMaterials::from_provider(provider, encryption_key);
+    let materials = ProviderMaterials::from_provider(provider, encryption_key, Some(db));
     let materials = &materials;
     let probed: Vec<(String, Probe)> = stream::iter(to_probe)
         .map(move |model| async move {
-            let probe = probe_one(materials, &model).await;
+            let probe = probe_one(materials, &model, egress).await;
             (model, probe)
         })
         .buffer_unordered(PROBE_CONCURRENCY)
@@ -387,7 +402,7 @@ pub(crate) async fn resolve(
     let credential_good = probed
         .iter()
         .any(|(_, probe)| matches!(probe, Probe::CredentialRefused(_)))
-        && is_credential_good(materials).await;
+        && is_credential_good(materials, egress).await;
 
     for (model, probe) in probed {
         if let Probe::CredentialRefused(refusals) = &probe

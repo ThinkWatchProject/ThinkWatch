@@ -331,3 +331,41 @@ async fn azure_openai_uses_default_api_version_when_unset() {
         "Azure URL must always carry an api-version: {url}"
     );
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn a_provider_limit_refuses_the_second_request_before_forwarding() {
+    let app = TestApp::spawn().await;
+    let model = "provider-day-limit";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let bearer = seed_provider_key(
+        &app,
+        &server.uri(),
+        "openai",
+        model,
+        Some(json!({"options":{"proxy":"direct","limits":[{"per":"day","requests":1}]}})),
+    )
+    .await;
+    let gw = app.gateway_client();
+    gw.set_bearer(&bearer);
+    let body = json!({"model":model,"temperature":1,"messages":[{"role":"user","content":"ping"}]});
+    gw.post("/v1/chat/completions", body.clone())
+        .await
+        .unwrap()
+        .assert_ok();
+    let refused = gw.post("/v1/chat/completions", body).await.unwrap();
+    refused.assert_status(429);
+    assert!(refused.text().contains("provider:requests/1day"));
+}

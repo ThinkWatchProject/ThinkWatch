@@ -41,6 +41,10 @@
 //     still recorded — the overshoot is bounded by what was in flight
 //     when the window filled, and the next request is refused.
 //
+// Provider limits also use expiring holds in the same hash. These
+// estimates stay in the sum until release or settlement, independent
+// of which buckets are currently in the rolling window.
+//
 // Old buckets are pruned by `admit` as it reads them; the hash itself
 // expires 2 × window after its last write.
 // ============================================================================
@@ -73,27 +77,47 @@ pub fn bucket_secs(window_secs: i32) -> i32 {
 
 const LUA_ADMIT: &str = r#"
 -- KEYS:    one counter hash per rule
--- ARGV:    [now_ms, then (bucket_secs, max_count, charge) per rule]
+-- ARGV:    [now_ms, hold field, replaced hold field, lease_ms, then
+--           (bucket_secs, period_end_ms, max_count, charge, reserved) per rule]
 -- Returns: {allowed, limiting rule (1-based, 0 when allowed),
 --           ms until it has room (0 when allowed), current per rule...}
 
 local now_ms   = tonumber(ARGV[1])
 local now_secs = math.floor(now_ms / 1000)
 local n        = #KEYS
+local hold, replaced, lease = ARGV[2], ARGV[3], tonumber(ARGV[4])
+local wall_ms = 0
+if hold ~= '' then
+    local time = redis.call('TIME')
+    wall_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+end
 
 local sums = {}
-local limiting, wait_ms = 0, 0
+local limiting, wait_ms, calendar_limited = 0, 0, false
 for i = 1, n do
-    local bucket_secs = tonumber(ARGV[2 + (i - 1) * 3])
-    local max_count   = tonumber(ARGV[3 + (i - 1) * 3])
-    local current     = math.floor(now_secs / bucket_secs)
-    local oldest      = current - 59
+    local offset = (i - 1) * 5
+    local bucket_secs = tonumber(ARGV[5 + offset])
+    local period_end  = tonumber(ARGV[6 + offset])
+    local max_count   = tonumber(ARGV[7 + offset])
+    local rolling     = bucket_secs > 0
+    local current     = rolling and math.floor(now_secs / bucket_secs) or 0
+    local oldest      = rolling and current - 59 or 0
 
     local counts, stale, sum = {}, {}, 0
+    local next_hold
     local fields = redis.call('HGETALL', KEYS[i])
     for j = 1, #fields, 2 do
         local b = tonumber(fields[j])
-        if b == nil or b < oldest then
+        if string.sub(fields[j], 1, 1) == '@' then
+            local expiry, amount = string.match(fields[j + 1], '^(%d+):(%d+)$')
+            expiry = tonumber(expiry)
+            if not expiry or expiry <= wall_ms then
+                redis.call('HDEL', KEYS[i], fields[j])
+            elseif fields[j] ~= replaced then
+                sum = sum + tonumber(amount)
+                next_hold = math.min(next_hold or expiry, expiry)
+            end
+        elseif b == nil or b < oldest then
             stale[#stale + 1] = fields[j]
         elseif b <= current then
             local v = tonumber(fields[j + 1]) or 0
@@ -107,18 +131,22 @@ for i = 1, n do
     sums[i] = sum
 
     if sum >= max_count then
-        -- The window has room for one more once enough of its oldest
-        -- buckets have left it. Bucket b leaves at (b + 60) * bucket_secs.
-        local need, freed, b = sum - max_count + 1, 0, oldest
-        while b < current do
-            freed = freed + (counts[b] or 0)
-            if freed >= need then break end
-            b = b + 1
+        local w = period_end - now_ms
+        if rolling then
+            -- Bucket b leaves at (b + 60) * bucket_secs.
+            local need, freed, b = sum - max_count + 1, 0, oldest
+            while b < current do
+                freed = freed + (counts[b] or 0)
+                if freed >= need then break end
+                b = b + 1
+            end
+            w = (b + 60) * bucket_secs * 1000 - now_ms
+            if next_hold then w = math.min(w, next_hold - wall_ms) end
         end
-        local w = (b + 60) * bucket_secs * 1000 - now_ms
-        if w > wait_ms then
+        if (not rolling and not calendar_limited) or ((not rolling) == calendar_limited and w > wait_ms) then
             wait_ms = w
             limiting = i
+            calendar_limited = not rolling
         end
     end
 end
@@ -130,12 +158,22 @@ if limiting > 0 then
 end
 
 for i = 1, n do
-    local charge = ARGV[4 + (i - 1) * 3]
+    local offset = (i - 1) * 5
+    local bucket_secs = tonumber(ARGV[5 + offset])
+    local period_end  = tonumber(ARGV[6 + offset])
+    local charge, reserved = ARGV[8 + offset], ARGV[9 + offset]
+    local ttl = bucket_secs > 0 and bucket_secs * 120000 or period_end + 600000 - now_ms
     if tonumber(charge) > 0 then
-        local bucket_secs = tonumber(ARGV[2 + (i - 1) * 3])
-        redis.call('HINCRBY', KEYS[i], math.floor(now_secs / bucket_secs), charge)
-        redis.call('EXPIRE', KEYS[i], bucket_secs * 120)
+        local bucket = bucket_secs > 0 and math.floor(now_secs / bucket_secs) or 0
+        redis.call('HINCRBY', KEYS[i], bucket, charge)
         sums[i] = sums[i] + tonumber(charge)
+        if redis.call('PTTL', KEYS[i]) < ttl then redis.call('PEXPIRE', KEYS[i], ttl) end
+    end
+    if tonumber(reserved) > 0 then
+        redis.call('HSET', KEYS[i], hold, tostring(wall_ms + lease) .. ':' .. reserved)
+        sums[i] = sums[i] + tonumber(reserved)
+        ttl = math.max(ttl, lease)
+        if redis.call('PTTL', KEYS[i]) < ttl then redis.call('PEXPIRE', KEYS[i], ttl) end
     end
 end
 local out = {1, 0, 0}
@@ -145,14 +183,51 @@ return out
 
 const LUA_RECORD: &str = r#"
 -- KEYS:    one counter hash per rule
--- ARGV:    [now_ms, amount, then bucket_secs per rule]
-local now_secs = math.floor(tonumber(ARGV[1]) / 1000)
+-- ARGV:    [now_ms, released hold field, then (bucket_secs, period_end_ms, amount) per rule]
+local now_ms = tonumber(ARGV[1])
+local now_secs = math.floor(now_ms / 1000)
+local hold = ARGV[2]
 for i = 1, #KEYS do
-    local bucket_secs = tonumber(ARGV[2 + i])
-    redis.call('HINCRBY', KEYS[i], math.floor(now_secs / bucket_secs), ARGV[2])
-    redis.call('EXPIRE', KEYS[i], bucket_secs * 120)
+    local offset = (i - 1) * 3
+    local bucket_secs = tonumber(ARGV[3 + offset])
+    local period_end  = tonumber(ARGV[4 + offset])
+    local amount      = ARGV[5 + offset]
+    if hold ~= '' then redis.call('HDEL', KEYS[i], hold) end
+    local bucket      = bucket_secs > 0 and math.floor(now_secs / bucket_secs) or 0
+    if tonumber(amount) > 0 then
+        redis.call('HINCRBY', KEYS[i], bucket, amount)
+        local ttl = bucket_secs > 0 and bucket_secs * 120000 or period_end + 600000 - now_ms
+        if redis.call('PTTL', KEYS[i]) < ttl then redis.call('PEXPIRE', KEYS[i], ttl) end
+    elseif tonumber(amount) < 0 then
+        -- An expired request counter cannot be revived by its refund.
+        local current = tonumber(redis.call('HGET', KEYS[i], bucket) or '0')
+        if current > 0 then
+            redis.call('HINCRBY', KEYS[i], bucket, math.max(-current, tonumber(amount)))
+        end
+    end
 end
 return #KEYS
+"#;
+
+// Extend only live holds. A delayed heartbeat must never recreate a
+// hold that was already released or that expired after a replica stopped.
+const LUA_RENEW: &str = r#"
+local hold, lease = ARGV[1], tonumber(ARGV[2])
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local renewed = 0
+for i = 1, #KEYS do
+    local value = redis.call('HGET', KEYS[i], hold)
+    if value then
+        local expiry, amount = string.match(value, '^(%d+):(%d+)$')
+        if tonumber(expiry) > now then
+            redis.call('HSET', KEYS[i], hold, tostring(now + lease) .. ':' .. amount)
+            if redis.call('PTTL', KEYS[i]) < lease then redis.call('PEXPIRE', KEYS[i], lease) end
+            renewed = renewed + 1
+        end
+    end
+end
+return {renewed}
 "#;
 
 fn sha(script: &'static str, cell: &'static OnceLock<String>) -> &'static str {
@@ -184,6 +259,7 @@ async fn run(
 
 static ADMIT_SHA: OnceLock<String> = OnceLock::new();
 static RECORD_SHA: OnceLock<String> = OnceLock::new();
+static RENEW_SHA: OnceLock<String> = OnceLock::new();
 
 // ----------------------------------------------------------------------------
 // Public API
@@ -393,39 +469,148 @@ pub async fn admit_counters_at(
     counters: &[Counter],
     now_ms: i64,
 ) -> Result<CheckOutcome, fred::error::Error> {
+    let windows = counters
+        .iter()
+        .map(|counter| WindowCounter {
+            key: &counter.key,
+            window: CounterWindow::Rolling(counter.bucket_secs),
+            max_count: counter.max_count,
+            charge: counter.charge,
+            reserved: 0,
+        })
+        .collect::<Vec<_>>();
+    admit_windows_at(redis, &windows, now_ms, None, None).await
+}
+
+/// The bucket size for a sliding window, or the end of a fixed period.
+/// Fixed-period counter keys include the start of their period.
+#[derive(Clone, Copy)]
+pub enum CounterWindow {
+    Rolling(i32),
+    Calendar { end_ms: i64 },
+}
+
+impl CounterWindow {
+    fn args(self) -> [String; 2] {
+        let (bucket, end) = match self {
+            Self::Rolling(seconds) => (seconds, 0),
+            Self::Calendar { end_ms } => (0, end_ms),
+        };
+        [bucket.to_string(), end.to_string()]
+    }
+}
+
+pub struct WindowCounter<'a> {
+    pub key: &'a str,
+    pub window: CounterWindow,
+    pub max_count: i64,
+    pub charge: i64,
+    pub reserved: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Hold {
+    pub id: Uuid,
+    pub lease_ms: u64,
+}
+
+impl Hold {
+    fn field(id: Uuid) -> String {
+        format!("@{id}")
+    }
+
+    pub async fn renew(self, redis: &Client, keys: &[String]) -> Result<usize, fred::error::Error> {
+        let args = vec![Self::field(self.id), self.lease_ms.to_string()];
+        let reply = run(redis, LUA_RENEW, &RENEW_SHA, keys.to_vec(), args).await?;
+        Ok(reply[0] as usize)
+    }
+}
+
+/// Check sliding and calendar windows together, atomically in Redis.
+/// Like Core, the threshold includes settled usage and existing holds.
+/// A retry may exclude the estimate of the attempt it is replacing.
+pub async fn admit_windows_at(
+    redis: &Client,
+    counters: &[WindowCounter<'_>],
+    now_ms: i64,
+    hold: Option<Hold>,
+    replaces: Option<Uuid>,
+) -> Result<CheckOutcome, fred::error::Error> {
     if counters.is_empty() {
         return Ok(CheckOutcome::open());
     }
     let mut keys = Vec::with_capacity(counters.len());
-    let mut args = Vec::with_capacity(1 + counters.len() * 3);
-    args.push(now_ms.to_string());
-    for c in counters {
-        keys.push(c.key.clone());
-        args.push(c.bucket_secs.to_string());
-        args.push(c.max_count.to_string());
-        args.push(c.charge.to_string());
+    let mut args = vec![
+        now_ms.to_string(),
+        hold.map(|h| Hold::field(h.id)).unwrap_or_default(),
+        replaces.map(Hold::field).unwrap_or_default(),
+        hold.map_or(0, |h| h.lease_ms).to_string(),
+    ];
+    for counter in counters {
+        keys.push(counter.key.to_owned());
+        args.extend(counter.window.args());
+        args.push(counter.max_count.to_string());
+        args.push(counter.charge.to_string());
+        args.push(counter.reserved.to_string());
     }
     let reply = run(redis, LUA_ADMIT, &ADMIT_SHA, keys, args).await?;
     Ok(parse_admit_reply(&reply))
 }
 
 /// The `record` script on counters the caller names itself: add
-/// `amount` to each `(key, bucket_secs)`, past its limit or not. Every
-/// key must carry the same hash tag.
+/// `amount` to each `(key, bucket_secs)`, past its limit or not.
 pub async fn record_counters_at(
     redis: &Client,
     counters: &[(String, i32)],
     amount: i64,
     now_ms: i64,
 ) -> Result<(), fred::error::Error> {
-    if counters.is_empty() || amount <= 0 {
+    if amount <= 0 {
         return Ok(());
     }
-    let mut args = Vec::with_capacity(2 + counters.len());
-    args.push(now_ms.to_string());
-    args.push(amount.to_string());
-    args.extend(counters.iter().map(|(_, b)| b.to_string()));
-    let keys = counters.iter().map(|(k, _)| k.clone()).collect();
+    record_windows_at(
+        redis,
+        counters
+            .iter()
+            .map(|(key, seconds)| (key.as_str(), CounterWindow::Rolling(*seconds), amount)),
+        now_ms,
+    )
+    .await
+}
+
+/// Apply amounts to a set of stored windows. Negative amounts refund
+/// previous reservations from the given bucket.
+pub async fn record_windows_at<'a>(
+    redis: &Client,
+    counters: impl IntoIterator<Item = (&'a str, CounterWindow, i64)>,
+    now_ms: i64,
+) -> Result<(), fred::error::Error> {
+    settle_windows_at(redis, counters, now_ms, None).await
+}
+
+/// Record the final amounts and release the in-flight estimate in the same write.
+pub async fn settle_windows_at<'a>(
+    redis: &Client,
+    counters: impl IntoIterator<Item = (&'a str, CounterWindow, i64)>,
+    now_ms: i64,
+    hold: Option<Hold>,
+) -> Result<(), fred::error::Error> {
+    let mut keys = Vec::new();
+    let mut args = vec![
+        now_ms.to_string(),
+        hold.map(|h| Hold::field(h.id)).unwrap_or_default(),
+    ];
+    for (key, window, amount) in counters {
+        if amount == 0 && hold.is_none() {
+            continue;
+        }
+        keys.push(key.to_owned());
+        args.extend(window.args());
+        args.push(amount.to_string());
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
     run(redis, LUA_RECORD, &RECORD_SHA, keys, args)
         .await
         .map(|_| ())

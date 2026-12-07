@@ -297,7 +297,7 @@ async fn anthropic_messages_happy_path() {
 /// The request shape Claude Code actually sends: `system` as an array of
 /// blocks with a `cache_control` breakpoint, plus tools and a server tool.
 ///
-/// Anthropic to Anthropic has no business being rewritten. The gateway
+/// The fixture opts into forwarding caller identity. The gateway
 /// used to rebuild the request from a chat-shaped DTO, which read
 /// `system` with `as_str()` — `None` for the array form — so Claude
 /// Code's entire system prompt was dropped, along with every tool and
@@ -312,7 +312,7 @@ async fn anthropic_to_anthropic_forwards_the_request_as_sent() {
         &upstream.uri(),
         "anthropic",
         "claude-3-haiku-test",
-        None,
+        Some(json!({"options": {"forward_client_identity": true}})),
     )
     .await;
 

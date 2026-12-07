@@ -95,11 +95,24 @@ spec:
                 name: {{ .Release.Name }}-config
             - secretRef:
                 name: {{ .Release.Name }}-secrets
-          {{- with .Values.redis.caSecret }}
-          {{- if .name }}
+          {{- if or .Values.redis.caSecret.name .Values.config.providerProxiesSecret }}
           env:
+            {{- if .Values.config.providerProxiesSecret }}
+            - name: PROVIDER_PROXIES
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.providerProxiesSecret | quote }}
+                  key: PROVIDER_PROXIES
+            {{- end }}
+            {{- with .Values.redis.caSecret }}
+            {{- if .name }}
             - name: REDIS_CA_CERT
               value: {{ printf "/etc/thinkwatch/redis-ca/%s" (required "redis.caSecret.key: name the key of Secret redis.caSecret.name that holds the CA certificate (e.g. ca.crt)" .key) | quote }}
+            {{- end }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.redis.caSecret }}
+          {{- if .name }}
           volumeMounts:
             - name: redis-ca
               mountPath: /etc/thinkwatch/redis-ca
