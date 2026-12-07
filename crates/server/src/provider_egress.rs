@@ -1,15 +1,50 @@
-//! Deployment-owned proxy definitions. Providers store only a proxy name.
+//! Deployment and console-managed proxy clients. Providers store only a name.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, ensure};
-use think_watch_common::errors::AppError;
-use think_watch_gateway::proxy::transport::provider_client;
+use arc_swap::ArcSwap;
+use sqlx::{PgConnection, PgPool};
+use think_watch_common::{crypto, errors::AppError};
+use think_watch_gateway::proxy::transport::{managed_provider_client, provider_client};
+use tokio::sync::Mutex;
 use tw_config::{DIRECT, SYSTEM};
+use uuid::Uuid;
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ManagedProxy {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub addr: String,
+    pub username: Option<String>,
+    pub password_encrypted: Option<Vec<u8>>,
+}
+
+impl ManagedProxy {
+    pub fn client(&self, encryption_key: &str) -> Result<reqwest::Client, AppError> {
+        let mut proxy = reqwest::Proxy::all(format!("{}://{}", self.kind, self.addr))
+            .map_err(|_| AppError::BadRequest("Invalid proxy address".into()))?;
+        if let Some((username, ciphertext)) =
+            self.username.as_ref().zip(self.password_encrypted.as_ref())
+        {
+            let key = crypto::parse_encryption_key(encryption_key)?;
+            let password = String::from_utf8(crypto::decrypt(ciphertext, &key)?)
+                .context("Proxy password is not valid UTF-8")?;
+            // The console accepts literal credentials. Only deployments may
+            // reference environment variables in proxy passwords.
+            proxy = proxy.basic_auth(username, &password);
+        }
+        managed_provider_client(proxy)
+            .map_err(|error| AppError::Internal(anyhow::Error::new(error.without_url())))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ProviderEgress {
-    clients: Arc<BTreeMap<String, reqwest::Client>>,
+    deployment: Arc<BTreeMap<String, reqwest::Client>>,
+    managed: Arc<ArcSwap<BTreeMap<String, reqwest::Client>>>,
+    pub reload_lock: Arc<Mutex<()>>,
 }
 
 impl ProviderEgress {
@@ -51,22 +86,72 @@ impl ProviderEgress {
             clients.insert(name.to_owned(), client);
         }
         Ok(Self {
-            clients: Arc::new(clients),
+            deployment: Arc::new(clients),
+            managed: Arc::new(ArcSwap::default()),
+            reload_lock: Arc::new(Mutex::new(())),
         })
     }
 
     pub fn client(&self, name: &str) -> Result<reqwest::Client, AppError> {
-        self.clients
+        self.deployment
             .get(name)
             .cloned()
+            .or_else(|| self.managed.load().get(name).cloned())
             .ok_or_else(|| AppError::BadRequest(format!("Unknown provider proxy: {name}")))
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.clients
+    pub fn is_deployment_name(&self, name: &str) -> bool {
+        self.deployment.contains_key(name)
+    }
+
+    pub fn deployment_names(&self) -> impl Iterator<Item = &str> {
+        self.deployment
             .keys()
             .map(String::as_str)
             .filter(|name| !matches!(*name, DIRECT | SYSTEM))
+    }
+
+    pub async fn reload(&self, db: &PgPool, encryption_key: &str) -> anyhow::Result<()> {
+        let rows = sqlx::query_as::<_, ManagedProxy>("SELECT * FROM provider_proxies")
+            .fetch_all(db)
+            .await?;
+        let mut clients = BTreeMap::new();
+        for row in rows {
+            if self.is_deployment_name(&row.name) {
+                continue;
+            }
+            match row.client(encryption_key) {
+                Ok(client) => {
+                    clients.insert(row.name, client);
+                }
+                Err(error) => {
+                    tracing::error!(proxy = %row.name, %error, "Could not load provider proxy");
+                }
+            }
+        }
+        self.managed.store(Arc::new(clients));
+        Ok(())
+    }
+
+    /// Keep a console-managed proxy alive until the provider transaction
+    /// commits. Deletion takes a conflicting lock before checking references.
+    pub async fn lock_selection(
+        &self,
+        conn: &mut PgConnection,
+        name: Option<&str>,
+    ) -> Result<(), AppError> {
+        let Some(name) = name else { return Ok(()) };
+        if self.is_deployment_name(name) {
+            return Ok(());
+        }
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM provider_proxies WHERE name = $1 FOR KEY SHARE",
+        )
+        .bind(name)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| AppError::BadRequest(format!("Unknown provider proxy: {name}")))?;
+        Ok(())
     }
 }
 
@@ -126,7 +211,7 @@ mod tests {
             auth: None,
         };
         let catalog = ProviderEgress::new(vec![proxy("office")]).unwrap();
-        assert_eq!(catalog.names().collect::<Vec<_>>(), ["office"]);
+        assert_eq!(catalog.deployment_names().collect::<Vec<_>>(), ["office"]);
         assert!(catalog.client("office").is_ok());
         assert!(catalog.client("missing").is_err());
         assert!(ProviderEgress::new(vec![proxy("direct")]).is_err());

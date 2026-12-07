@@ -5,6 +5,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { StatusIndicator } from '@/components/ui/status-indicator';
 import { ProviderTypeBadge } from '@/components/ui/provider-type-badge';
 import {
@@ -26,6 +27,7 @@ import { toast } from 'sonner';
 import type { Provider } from './provider-types';
 import { CreateProviderDialog } from './provider-dialogs';
 import { EditProviderDialog } from './provider-dialogs';
+import { ProviderProxies } from './provider-proxies';
 
 export function ProvidersPage() {
   const { t } = useTranslation();
@@ -42,6 +44,7 @@ export function ProvidersPage() {
   const invalidateProviders = () =>
     queryClient.invalidateQueries({ queryKey: ['admin', 'providers'] });
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [tab, setTab] = useState('providers');
 
   // Edit state
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -99,19 +102,8 @@ export function ProvidersPage() {
     setEditDialogOpen(true);
   };
 
-  return (
-    <div className="flex flex-col flex-1 min-h-0">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('providers.title')}</h1>
-          <p className="text-muted-foreground">{t('providers.subtitle')}</p>
-        </div>
-        <Button disabled={!hasPermission('providers:create')} onClick={() => setCreateDialogOpen(true)}>
-          <Plus className="h-4 w-4" />
-          {t('providers.addProvider')}
-        </Button>
-      </div>
-
+  const providerPanel = (
+    <>
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle className="h-4 w-4" />
@@ -266,6 +258,33 @@ export function ProvidersPage() {
         confirmLabel={t('common.delete')}
         onConfirm={() => { if (deleteTargetId) handleDelete(deleteTargetId); }}
       />
-    </div>
+    </>
+  );
+
+  return (
+    <Tabs value={tab} onValueChange={setTab} className="flex-1 min-h-0">
+      <div className="flex items-center justify-between mb-2">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('providers.title')}</h1>
+          <p className="text-muted-foreground">{t('providers.subtitle')}</p>
+        </div>
+        {tab === 'providers' && (
+          <Button disabled={!hasPermission('providers:create')} onClick={() => setCreateDialogOpen(true)}>
+            <Plus className="h-4 w-4" />
+            {t('providers.addProvider')}
+          </Button>
+        )}
+      </div>
+      <TabsList>
+        <TabsTrigger value="providers">{t('providers.title')}</TabsTrigger>
+        <TabsTrigger value="proxies">{t('providers.outboundProxy')}</TabsTrigger>
+      </TabsList>
+      <TabsContent value="providers" className="data-[state=active]:flex flex-col min-h-0">
+        {providerPanel}
+      </TabsContent>
+      <TabsContent value="proxies" className="data-[state=active]:flex flex-col min-h-0">
+        <ProviderProxies />
+      </TabsContent>
+    </Tabs>
   );
 }

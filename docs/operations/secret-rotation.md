@@ -93,6 +93,7 @@ This rotates the AES-256-GCM key that wraps:
 - Provider header values (in `providers.config_json` under `headers[]`),
   which hold provider API keys, Bedrock API keys included
 - Bedrock `aws_secret_access_key`
+- Console-managed outbound proxy passwords (in `provider_proxies.password_encrypted`)
 - MCP OAuth `client_secret` and access / refresh tokens
 - TOTP secret + recovery code blobs
 - MCP user-credential access / refresh tokens

@@ -320,6 +320,16 @@ CREATE TRIGGER trg_api_keys_surfaces_valid
 -- Providers & Models
 -- --------------------------------------------------------------------------
 
+CREATE TABLE IF NOT EXISTS provider_proxies (
+    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name               VARCHAR(80) NOT NULL UNIQUE,
+    kind               TEXT NOT NULL CHECK (kind IN ('socks5h', 'socks5', 'http', 'https')),
+    addr               TEXT NOT NULL,
+    username           TEXT,
+    password_encrypted BYTEA,
+    CHECK ((username IS NULL) = (password_encrypted IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS providers (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name              VARCHAR(100) NOT NULL,
