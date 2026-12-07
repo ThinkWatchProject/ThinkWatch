@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { api, apiDelete, apiPost } from '@/lib/api';
-import type { ProviderProxy } from './provider-options';
+import type { ProviderProxy } from './provider-options-draft';
 
 const path = '/api/admin/providers/account-login';
 

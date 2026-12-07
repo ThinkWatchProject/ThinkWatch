@@ -7,67 +7,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { UsageLimitsFields, usageDraft, usageLimits, type LimitDraft, type UsageLimit } from './provider-limits';
-
-const balanceSources = ['auto', 'off', 'openrouter', 'deepseek', 'moonshot', 'sub2api', 'newapi', 'thinkwatch'] as const;
-type BalanceSource = typeof balanceSources[number];
-export type ProviderProxy = string;
-
-export interface ProviderOptions {
-  proxy: ProviderProxy | null;
-  forward_client_identity: boolean;
-  max_concurrent: number | null;
-  limits: UsageLimit[];
-  extra_body: Record<string, unknown>;
-  balance: BalanceSource;
-}
-
-export interface ProviderOptionsDraft extends Omit<ProviderOptions, 'extra_body' | 'max_concurrent' | 'limits'> {
-  extraBody: string;
-  maxConcurrent: string;
-  limits: LimitDraft[];
-}
-
-export function optionsDraft(saved?: ProviderOptions): ProviderOptionsDraft {
-  return {
-    proxy: saved?.proxy ?? null,
-    limits: usageDraft(saved?.limits),
-    maxConcurrent: saved?.max_concurrent?.toString() ?? '',
-    forward_client_identity: saved?.forward_client_identity ?? false,
-    balance: saved?.balance ?? 'auto',
-    extraBody: Object.keys(saved?.extra_body ?? {}).length ? JSON.stringify(saved?.extra_body, null, 2) : '',
-  };
-}
-
-function extraBody(text: string): Record<string, unknown> | null {
-  try {
-    const extra: unknown = text.trim() ? JSON.parse(text) : {};
-    return extra && typeof extra === 'object' && !Array.isArray(extra) ? extra as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-function concurrency(value: string): number | null {
-  const parsed = Number(value);
-  return /^\d+$/.test(value) && parsed >= 1 && parsed <= 1000 ? parsed : null;
-}
-
-export function providerOptions(draft: ProviderOptionsDraft): ProviderOptions | null {
-  const limit = concurrency(draft.maxConcurrent);
-  if (draft.maxConcurrent && limit === null) return null;
-  const extra = extraBody(draft.extraBody);
-  const limits = usageLimits(draft.limits);
-  if (!extra || !limits) return null;
-  return {
-    proxy: draft.proxy,
-    max_concurrent: limit,
-    limits,
-    forward_client_identity: draft.forward_client_identity,
-    balance: draft.balance,
-    extra_body: extra,
-  };
-}
+import { UsageLimitsFields } from './provider-limits';
+import { balanceSources, concurrency, extraBody, type ProviderOptionsDraft, type ProviderProxy } from './provider-options-draft';
 
 interface BalanceQuota {
   used: number;
@@ -176,76 +117,90 @@ export function SubscriptionQuotaPreview({ providerId }: { providerId: string })
   );
 }
 
-export function ProviderOptionsFields({ id, draft, onChange, forwardIdentity, readBalance, providerId }: {
+interface ProviderOptionsFieldsProps {
   id: string;
   draft: ProviderOptionsDraft;
   onChange: (draft: ProviderOptionsDraft) => void;
   forwardIdentity: boolean;
   readBalance: boolean;
   providerId?: string;
-}) {
+}
+
+export function ProviderOptionsFields(props: ProviderOptionsFieldsProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
-  const proxyNames = useQuery({
-    queryKey: ['admin', 'providers', 'proxy-names'],
-    queryFn: ({ signal }) => api<string[]>('/api/admin/providers/proxies', { signal }),
-    enabled: expanded,
-  });
-  const customProxy = draft.proxy && !['direct', 'system'].includes(draft.proxy) ? draft.proxy : null;
   return (
     <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="rounded-md border p-3">
       <summary className="cursor-pointer text-sm font-medium">{t('providers.advanced')}</summary>
       <div className="mt-3 space-y-4">
-        <div className="space-y-2">
-          <Label htmlFor={`${id}-proxy`}>{t('providers.outboundProxy')}</Label>
-          <Select value={draft.proxy ?? 'default'} onValueChange={(value) => onChange({ ...draft, proxy: value === 'default' ? null : value as ProviderProxy })}>
-            <SelectTrigger id={`${id}-proxy`}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="default">{t('providers.defaultProxy')}</SelectItem>
-              <SelectItem value="direct">{t('providers.directProxy')}</SelectItem>
-              <SelectItem value="system">{t('providers.systemProxy')}</SelectItem>
-              {customProxy && !proxyNames.data?.includes(customProxy) && <SelectItem value={customProxy}>{customProxy}</SelectItem>}
-              {proxyNames.data?.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          {proxyNames.isError && <p className="text-sm text-destructive">{t('providers.proxyNamesFailed')}</p>}
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor={`${id}-concurrency`}>{t('providers.maxConcurrent')}</Label>
-          <Input id={`${id}-concurrency`} value={draft.maxConcurrent} inputMode="numeric"
-            placeholder={t('providers.unlimitedConcurrency')}
-            onChange={(event) => onChange({ ...draft, maxConcurrent: event.target.value })} />
-          {draft.maxConcurrent && concurrency(draft.maxConcurrent) === null && (
-            <p className="text-sm text-destructive">{t('providers.invalidConcurrency')}</p>
-          )}
-        </div>
-        {forwardIdentity && (
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={draft.forward_client_identity}
-              onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
-            {t('providers.forwardClientIdentity')}
-          </label>
-        )}
-        <div className="space-y-2">
-          <Label htmlFor={`${id}-extra-body`}>{t('providers.extraRequestBody')}</Label>
-          <Textarea id={`${id}-extra-body`} className="font-mono" value={draft.extraBody} placeholder="{}"
-            aria-invalid={!extraBody(draft.extraBody)} onChange={(event) => onChange({ ...draft, extraBody: event.target.value })} />
-          {!extraBody(draft.extraBody) && <p className="text-sm text-destructive">{t('providers.extraRequestBodyInvalid')}</p>}
-        </div>
-        <UsageLimitsFields id={id} drafts={draft.limits} onChange={(limits) => onChange({ ...draft, limits })} />
-        {readBalance && (
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-balance`}>{t('providers.balanceSource')}</Label>
-            <Select value={draft.balance} onValueChange={(value) => onChange({ ...draft, balance: value as BalanceSource })}>
-              <SelectTrigger id={`${id}-balance`}><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {balanceSources.map((source) => <SelectItem key={source} value={source}>{t(`providers.balanceSources.${source}`)}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            {providerId && <BalancePreview key={providerId} providerId={providerId} />}
-          </div>
-        )}
+        <ProviderOptionsInputs {...props} active={expanded} />
       </div>
     </details>
+  );
+}
+
+export function ProviderOptionsInputs({
+  id, draft, onChange, forwardIdentity, readBalance, providerId, active = true,
+}: ProviderOptionsFieldsProps & { active?: boolean }) {
+  const { t } = useTranslation();
+  const proxyNames = useQuery({
+    queryKey: ['admin', 'providers', 'proxy-names'],
+    queryFn: ({ signal }) => api<string[]>('/api/admin/providers/proxies', { signal }),
+    enabled: active,
+  });
+  const customProxy = draft.proxy && !['direct', 'system'].includes(draft.proxy) ? draft.proxy : null;
+  return (
+    <>
+      <div className="space-y-2">
+        <Label htmlFor={`${id}-proxy`}>{t('providers.outboundProxy')}</Label>
+        <Select value={draft.proxy ?? 'default'} onValueChange={(value) => onChange({ ...draft, proxy: value === 'default' ? null : value as ProviderProxy })}>
+          <SelectTrigger id={`${id}-proxy`}><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="default">{t('providers.defaultProxy')}</SelectItem>
+            <SelectItem value="direct">{t('providers.directProxy')}</SelectItem>
+            <SelectItem value="system">{t('providers.systemProxy')}</SelectItem>
+            {customProxy && !proxyNames.data?.includes(customProxy) && <SelectItem value={customProxy}>{customProxy}</SelectItem>}
+            {proxyNames.data?.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        {proxyNames.isError && <p className="text-sm text-destructive">{t('providers.proxyNamesFailed')}</p>}
+      </div>
+      <div className="space-y-2">
+        <Label htmlFor={`${id}-concurrency`}>{t('providers.maxConcurrent')}</Label>
+        <Input id={`${id}-concurrency`} value={draft.maxConcurrent} inputMode="numeric"
+          aria-invalid={Boolean(draft.maxConcurrent) && concurrency(draft.maxConcurrent) === null}
+          placeholder={t('providers.unlimitedConcurrency')}
+          onChange={(event) => onChange({ ...draft, maxConcurrent: event.target.value })} />
+        {draft.maxConcurrent && concurrency(draft.maxConcurrent) === null && (
+          <p className="text-sm text-destructive">{t('providers.invalidConcurrency')}</p>
+        )}
+      </div>
+      {forwardIdentity && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={draft.forward_client_identity}
+            onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
+          {t('providers.forwardClientIdentity')}
+        </label>
+      )}
+      <div className="space-y-2">
+        <Label htmlFor={`${id}-extra-body`}>{t('providers.extraRequestBody')}</Label>
+        <Textarea id={`${id}-extra-body`} className="font-mono" value={draft.extraBody} placeholder="{}"
+          aria-invalid={!extraBody(draft.extraBody)} onChange={(event) => onChange({ ...draft, extraBody: event.target.value })} />
+        {!extraBody(draft.extraBody) && <p className="text-sm text-destructive">{t('providers.extraRequestBodyInvalid')}</p>}
+      </div>
+      <UsageLimitsFields id={id} drafts={draft.limits} onChange={(limits) => onChange({ ...draft, limits })} />
+      {readBalance && (
+        <div className="space-y-2">
+          <Label htmlFor={`${id}-balance`}>{t('providers.balanceSource')}</Label>
+          <Select value={draft.balance} onValueChange={(value) => onChange({ ...draft, balance: value as ProviderOptionsDraft['balance'] })}>
+            <SelectTrigger id={`${id}-balance`}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {balanceSources.map((source) => <SelectItem key={source} value={source}>{t(`providers.balanceSources.${source}`)}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          {providerId && <BalancePreview key={providerId} providerId={providerId} />}
+        </div>
+      )}
+    </>
   );
 }

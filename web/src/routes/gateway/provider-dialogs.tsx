@@ -1,10 +1,10 @@
-import { ComboboxInput } from '@/components/combobox-input';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { ServiceLogo } from '@/components/ui/service-logo';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
   Dialog,
@@ -14,7 +14,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
-import { AlertCircle, Zap, Loader2, CheckCircle2, XCircle, Check, ChevronDown } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Zap, Loader2, CheckCircle2, XCircle, Check, ChevronDown, Search } from 'lucide-react';
 import { HeaderEditor } from '@/components/header-editor';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { apiPost, apiPatch } from '@/lib/api';
@@ -23,7 +23,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { toast } from 'sonner';
 import { ProviderAccountLogin, type AccountKind } from './provider-account-login';
 import type { Provider, TestResult } from './provider-types';
-import { ProviderOptionsFields, SubscriptionQuotaPreview, optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options';
+import { ProviderOptionsFields, ProviderOptionsInputs, SubscriptionQuotaPreview } from './provider-options';
+import { optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options-draft';
 import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
 
@@ -222,7 +223,7 @@ function MinSpeedRow({ id, rate, window, onRateChange, onWindowChange }: {
           className="w-20"
           inputMode="numeric"
           aria-label={t('providers.minSpeedRate')}
-          aria-invalid={!valid}
+          aria-invalid={!minSpeedFields(rate, String(DEFAULT_MIN_SPEED_WINDOW_SECS))}
           value={rate}
           onChange={(e) => onRateChange(e.target.value)}
         />
@@ -231,7 +232,7 @@ function MinSpeedRow({ id, rate, window, onRateChange, onWindowChange }: {
           className="w-16"
           inputMode="numeric"
           aria-label={t('providers.minSpeedWindow')}
-          aria-invalid={!valid}
+          aria-invalid={!minSpeedFields('', window)}
           value={window}
           onChange={(e) => onWindowChange(e.target.value)}
         />
@@ -246,6 +247,71 @@ function MinSpeedRow({ id, rate, window, onRateChange, onWindowChange }: {
   );
 }
 
+function ProviderPicker({ searchRef, onPick }: {
+  searchRef: Ref<HTMLInputElement>;
+  onPick: (preset: ProviderPreset) => void;
+}) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState('');
+  const groups = [
+    { id: 'vendor', label: t('providers.presetGroups.vendor') },
+    { id: 'platform', label: t('providers.presetGroups.platform') },
+    { id: 'local', label: t('providers.presetGroups.local') },
+  ];
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const label = (preset: ProviderPreset) => preset.id === 'custom' ? t('providers.customPreset') : preset.label;
+  const matches = PROVIDER_PRESETS.filter((preset) => {
+    const searchable = [label(preset), preset.label, ...preset.keywords].join(' ').toLowerCase();
+    return terms.every((term) => searchable.includes(term));
+  });
+
+  return (
+    <div className="space-y-3.5">
+      <div className="relative">
+        <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          ref={searchRef}
+          type="search"
+          className="pl-9"
+          aria-label={t('providers.providerType')}
+          placeholder={t('providers.searchProviders')}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (matches.length === 1) onPick(matches[0]);
+          }}
+        />
+      </div>
+      {matches.length === 0 && <p role="status" className="py-4 text-sm text-muted-foreground">{t('common.noResults')}</p>}
+      {groups.map(({ id, label: groupLabel }) => {
+        const items = matches.filter((preset) => preset.group === id);
+        if (!items.length) return null;
+        return (
+          <div key={id} role="group" aria-label={groupLabel} className="space-y-1.5">
+            <p aria-hidden="true" className="text-xs font-medium text-muted-foreground">{groupLabel}</p>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {items.map((preset) => (
+                <Button
+                  key={preset.id}
+                  type="button"
+                  variant="outline"
+                  className="h-auto min-h-10 justify-start gap-2 px-2 py-1.5 text-left whitespace-normal"
+                  onClick={() => onPick(preset)}
+                >
+                  <span aria-hidden="true" className="shrink-0"><ServiceLogo service={preset.id} /></span>
+                  <span>{label(preset)}</span>
+                </Button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 interface CreateProviderDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -254,6 +320,14 @@ interface CreateProviderDialogProps {
 
 export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreateProviderDialogProps) {
   const { t } = useTranslation();
+
+  const [picking, setPicking] = useState(true);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const connectionRef = useRef<HTMLParagraphElement>(null);
+  const advancedRef = useRef<HTMLDivElement>(null);
+  const feedbackRef = useRef<HTMLDivElement>(null);
 
   const [name, setName] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -285,26 +359,14 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
     : preset.baseUrl;
   const effectiveBaseUrl = baseUrl.trim() || defaultAddress;
   const effectiveName = name.trim() || (chatgpt ? 'chatgpt' : preset.name || nameFromAddress(effectiveBaseUrl));
-  const presetLabel = (entry: ProviderPreset) => entry.id === 'custom' ? t('providers.customPreset') : entry.label;
+  const presetLabel = preset.id === 'custom' ? t('providers.customPreset') : preset.label;
+  const canOverrideEndpoint = Boolean(defaultAddress) && !chatgpt && providerType !== 'bedrock' && preset.id !== 'zai';
   const protocolOptions = protocolsFor(preset);
 
   const changeProtocol = (next: ProviderProtocol) => {
     const nextType = providerTypeFor(preset, next);
     if (nextType !== providerType) setHeaders(defaultHeadersForType(nextType));
     setProtocol(next);
-    setTestResult(null);
-  };
-
-  const changePreset = (next: ProviderPreset) => {
-    setPreset(next);
-    setChatgpt(false);
-    setZaiAccount(false);
-    setAccountLoginId(null);
-    setProtocol(next.protocol);
-    setZaiSite('zai');
-    setBaseUrl('');
-    setBedrockAuthMode('aksk');
-    setHeaders(defaultHeadersForType(providerTypeFor(next, next.protocol)));
     setTestResult(null);
   };
 
@@ -340,7 +402,6 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   const credentialMissing = (accountKind !== null && !accountLoginId) || (keyRequired && !keyValue.trim())
     || (providerType === 'bedrock' && bedrockAuthMode === 'aksk' && (!awsAccessKeyId || !awsSecretKey));
 
-
   const changeBedrockAuthMode = (mode: BedrockAuthMode) => {
     setBedrockAuthMode(mode);
     // A Bedrock provider that sends `Authorization` is not signed, so the
@@ -348,18 +409,18 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
     if (mode !== 'apikey') setHeaders(headers.filter(([k]) => k !== 'Authorization'));
   };
 
-  const resetForm = () => {
+  const resetDraft = (next: ProviderPreset) => {
     setName('');
     setOptionsForm(optionsDraft());
     setDisplayName('');
-    setPreset(openAiPreset);
+    setPreset(next);
     setChatgpt(false);
     setZaiAccount(false);
     setAccountLoginId(null);
-    setProtocol(openAiPreset.protocol);
+    setProtocol(next.protocol);
     setZaiSite('zai');
     setBaseUrl('');
-    setHeaders(defaultHeadersForType('openai'));
+    setHeaders(defaultHeadersForType(providerTypeFor(next, next.protocol)));
     setBedrockAuthMode('aksk');
     setAwsAccessKeyId('');
     setAwsSecretKey('');
@@ -368,13 +429,42 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
     setMinSpeedWindow(String(DEFAULT_MIN_SPEED_WINDOW_SECS));
     setFormError('');
     setTestResult(null);
+    setAdvancedOpen(false);
   };
+
+  const choosePreset = (next: ProviderPreset) => {
+    if (next.id !== preset.id) resetDraft(next);
+    setPicking(false);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    (picking ? searchRef.current : connectionRef.current)?.focus({ preventScroll: true });
+  }, [open, picking]);
+
+  useEffect(() => {
+    if (open && !picking && (formError || testResult)) {
+      feedbackRef.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [open, picking, formError, testResult]);
 
   const minSpeed = minSpeedFields(minSpeedRate, minSpeedWindow);
 
+  const connectionIncomplete = !effectiveName || (!chatgpt && !effectiveBaseUrl) || credentialMissing;
+
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!minSpeed || !options || !effectiveName || (!chatgpt && !effectiveBaseUrl) || credentialMissing) return;
+    if (picking || submitting || testing || connectionIncomplete) return;
+    if (!minSpeed || !options) {
+      setAdvancedOpen(true);
+      requestAnimationFrame(() => {
+        const invalid = advancedRef.current?.querySelector<HTMLElement>('input[aria-invalid="true"], textarea[aria-invalid="true"]')
+          ?? advancedRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+        invalid?.focus();
+      });
+      return;
+    }
     setFormError('');
     setSubmitting(true);
     try {
@@ -389,7 +479,8 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
         ...minSpeed,
       });
       onOpenChange(false);
-      resetForm();
+      resetDraft(openAiPreset);
+      setPicking(true);
       toast.success(t('providers.providerCreated'));
       await onSuccess();
     } catch (err) {
@@ -400,226 +491,252 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   };
 
   const handleOpenChange = (v: boolean) => {
-    if (!v) resetForm();
+    if (!v) {
+      if (submitting) return;
+      resetDraft(openAiPreset);
+      setPicking(true);
+    }
     onOpenChange(v);
   };
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
+      <DialogContent
+        className="flex h-[min(560px,calc(100dvh_-_1.5rem))] flex-col gap-0 overflow-hidden p-0 sm:h-[min(560px,78dvh)] sm:max-w-[720px]"
+        onInteractOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader className="shrink-0 border-b px-4 py-3.5 pr-12 text-left sm:px-6 sm:pr-12">
           <DialogTitle>{t('providers.addProvider')}</DialogTitle>
-          <DialogDescription>{t('providers.dialogDescription')}</DialogDescription>
+          <DialogDescription ref={connectionRef} tabIndex={-1} className="outline-none">
+            {picking ? t('providers.dialogDescription') : presetLabel}
+          </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleCreate} className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="prov-name">{t('common.name')}</Label>
-            <Input id="prov-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={effectiveName || "my-provider"} />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="prov-display">{t('providers.displayName')}</Label>
-            <Input id="prov-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="OpenAI Production" />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="prov-type">{t('providers.providerType')}</Label>
-            <ComboboxInput
-              id="prov-type"
-              value={presetLabel(preset)}
-              options={PROVIDER_PRESETS.map(presetLabel)}
-              groups={new Map(PROVIDER_PRESETS.map((entry) => [
-                presetLabel(entry),
-                entry.group === 'vendor' ? t('providers.presetGroups.vendor')
-                  : entry.group === 'platform' ? t('providers.presetGroups.platform')
-                    : t('providers.presetGroups.local'),
-              ]))}
-              searchTerms={new Map(PROVIDER_PRESETS.map((entry) => [presetLabel(entry), entry.keywords.join(' ')]))}
-              selectOnly
-              noResultsText={t('common.noResults')}
-              onChange={(label) => {
-                const next = PROVIDER_PRESETS.find((entry) => presetLabel(entry) === label);
-                if (next) changePreset(next);
-              }}
-            />
-          </div>
-          {preset.id === 'openai' && (
-            <div className="space-y-2">
-              <Label htmlFor="prov-openai-auth">{t('providers.awsAuthMode')}</Label>
-              <Select value={chatgpt ? 'chatgpt' : 'key'} onValueChange={(value) => {
-                setChatgpt(value === 'chatgpt');
-                setAccountLoginId(null);
-                setTestResult(null);
-              }}>
-                <SelectTrigger id="prov-openai-auth"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
-                  <SelectItem value="chatgpt">{t('providers.chatgptAccount')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          )}
+        <form onSubmit={handleCreate} className="flex min-h-0 flex-1 flex-col">
+          <div ref={bodyRef} data-slot="provider-dialog-body" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6">
+            {picking && <ProviderPicker searchRef={searchRef} onPick={choosePreset} />}
+            <fieldset hidden={picking} disabled={picking} className="min-w-0 space-y-4">
+              <div className="grid gap-x-4 gap-y-3 sm:grid-cols-2">
+                <div className="min-w-0 space-y-2">
+                  <Label htmlFor="prov-name">{t('common.name')}</Label>
+                  <Input id="prov-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={effectiveName || 'my-provider'} />
+                </div>
+                <div className="min-w-0 space-y-2">
+                  <Label htmlFor="prov-display">{t('providers.displayName')}</Label>
+                  <Input id="prov-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder={effectiveName || presetLabel} />
+                </div>
+                {preset.id === 'openai' && (
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-openai-auth">{t('providers.awsAuthMode')}</Label>
+                    <Select value={chatgpt ? 'chatgpt' : 'key'} onValueChange={(value) => {
+                      setChatgpt(value === 'chatgpt');
+                      setAccountLoginId(null);
+                      setTestResult(null);
+                    }}>
+                      <SelectTrigger id="prov-openai-auth"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
+                        <SelectItem value="chatgpt">{t('providers.chatgptAccount')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
 
-          {!chatgpt && protocolOptions.length > 0 && (
-            <div className="space-y-2">
-              <Label htmlFor="prov-protocol">{t('providers.protocol')}</Label>
-              <Select value={protocol || 'auto'} onValueChange={(value) => changeProtocol(value === 'auto' ? '' : value as ProviderProtocol)}>
-                <SelectTrigger id="prov-protocol"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {protocolOptions.map((option) => (
-                    <SelectItem key={option || 'auto'} value={option || 'auto'}>
-                      {option ? protocolLabels[option] : t('providers.protocolAuto')}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-          {!chatgpt && (preset.id === 'zai' ? (
-            <div className="space-y-2">
-              <Label htmlFor="prov-zai-site">{t('providers.site')}</Label>
-              <Select value={zaiSite} onValueChange={(value) => {
-                setZaiSite(value === 'bigmodel' ? 'bigmodel' : 'zai');
-                setAccountLoginId(null);
-                setTestResult(null);
-              }}>
-                <SelectTrigger id="prov-zai-site"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="zai">Z.ai</SelectItem>
-                  <SelectItem value="bigmodel">BigModel</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <Label htmlFor="prov-url">{baseUrlLabel(t, providerType)}</Label>
-              <Input id="prov-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={
-                defaultAddress || ('urlPlaceholder' in preset ? preset.urlPlaceholder : 'https://api.example.com')
-              } />
-            </div>
-          ))}
-          {preset.id === 'zai' && (
-            <div className="space-y-2">
-              <Label htmlFor="prov-zai-auth">{t('providers.awsAuthMode')}</Label>
-              <Select value={zaiAccount ? 'account' : 'key'} onValueChange={(value) => {
-                setZaiAccount(value === 'account');
-                setAccountLoginId(null);
-                setTestResult(null);
-              }}>
-                <SelectTrigger id="prov-zai-auth"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
-                  <SelectItem value="account">{t('providers.zaiAccount')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-          {accountKind && open && (
-            <ProviderAccountLogin key={accountKind} kind={accountKind} proxy={optionsForm.proxy} onAuthorized={setAccountLoginId} />
-          )}
-          {providerType === 'bedrock' && (
-            <>
-              <div className="space-y-2">
-                <Label htmlFor="prov-aws-auth">{t('providers.awsAuthMode')}</Label>
-                <Select value={bedrockAuthMode} onValueChange={(v) => changeBedrockAuthMode(v as BedrockAuthMode)}>
-                  <SelectTrigger id="prov-aws-auth"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="aksk">{t('providers.awsAuthAkSk')}</SelectItem>
-                    <SelectItem value="apikey">{t('providers.awsAuthApiKey')}</SelectItem>
-                    <SelectItem value="imdsv2">{t('providers.awsAuthImdsv2')}</SelectItem>
-                  </SelectContent>
-                </Select>
+                {!chatgpt && protocolOptions.length > 0 && (
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-protocol">{t('providers.protocol')}</Label>
+                    <Select value={protocol || 'auto'} onValueChange={(value) => changeProtocol(value === 'auto' ? '' : value as ProviderProtocol)}>
+                      <SelectTrigger id="prov-protocol"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {protocolOptions.map((option) => (
+                          <SelectItem key={option || 'auto'} value={option || 'auto'}>
+                            {option ? protocolLabels[option] : t('providers.protocolAuto')}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {!chatgpt && (preset.id === 'zai' ? (
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-zai-site">{t('providers.site')}</Label>
+                    <Select value={zaiSite} onValueChange={(value) => {
+                      setZaiSite(value === 'bigmodel' ? 'bigmodel' : 'zai');
+                      setAccountLoginId(null);
+                      setTestResult(null);
+                    }}>
+                      <SelectTrigger id="prov-zai-site"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="zai">Z.ai</SelectItem>
+                        <SelectItem value="bigmodel">BigModel</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ) : !canOverrideEndpoint && (
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-url">{baseUrlLabel(t, providerType)}</Label>
+                    <Input id="prov-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={
+                      defaultAddress || ('urlPlaceholder' in preset ? preset.urlPlaceholder : 'https://api.example.com')
+                    } />
+                  </div>
+                ))}
+                {preset.id === 'zai' && (
+                  <div className="space-y-2">
+                    <Label htmlFor="prov-zai-auth">{t('providers.awsAuthMode')}</Label>
+                    <Select value={zaiAccount ? 'account' : 'key'} onValueChange={(value) => {
+                      setZaiAccount(value === 'account');
+                      setAccountLoginId(null);
+                      setTestResult(null);
+                    }}>
+                      <SelectTrigger id="prov-zai-auth"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
+                        <SelectItem value="account">{t('providers.zaiAccount')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {accountKind && open && (
+                  <div className="sm:col-span-2">
+                    <ProviderAccountLogin key={accountKind} kind={accountKind} proxy={optionsForm.proxy} onAuthorized={setAccountLoginId} />
+                  </div>
+                )}
+                {providerType === 'bedrock' && (
+                  <>
+                    <div className="space-y-2">
+                      <Label htmlFor="prov-aws-auth">{t('providers.awsAuthMode')}</Label>
+                      <Select value={bedrockAuthMode} onValueChange={(v) => changeBedrockAuthMode(v as BedrockAuthMode)}>
+                        <SelectTrigger id="prov-aws-auth"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="aksk">{t('providers.awsAuthAkSk')}</SelectItem>
+                          <SelectItem value="apikey">{t('providers.awsAuthApiKey')}</SelectItem>
+                          <SelectItem value="imdsv2">{t('providers.awsAuthImdsv2')}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {bedrockAuthMode === 'aksk' && (
+                      <>
+                        <div className="space-y-2">
+                          <Label htmlFor="prov-ak">Access Key ID</Label>
+                          <Input id="prov-ak" value={awsAccessKeyId} onChange={(e) => setAwsAccessKeyId(e.target.value)} placeholder="AKIA..." required />
+                        </div>
+                        <div className="space-y-2">
+                          <Label htmlFor="prov-sk">Secret Access Key</Label>
+                          <Input id="prov-sk" value={awsSecretKey} onChange={(e) => setAwsSecretKey(e.target.value)} placeholder="wJalr..." required />
+                        </div>
+                        <div className="space-y-2 sm:col-span-2">
+                          <Label htmlFor="prov-session-token">{t('providers.awsSessionToken')}</Label>
+                          <Input id="prov-session-token" type="password" autoComplete="off" value={awsSessionToken} onChange={(e) => setAwsSessionToken(e.target.value)} />
+                        </div>
+                      </>
+                    )}
+                    {bedrockAuthMode === 'imdsv2' && (
+                      <p className="text-xs text-muted-foreground sm:col-span-2">{t('providers.awsImdsv2Hint')}</p>
+                    )}
+                  </>
+                )}
+                {apiKeyHeader && !accountKind && (
+                  <div className="space-y-2 sm:col-span-2">
+                    <Label htmlFor="prov-apikey">{t('providers.apiKey')}</Label>
+                    <Input
+                      id="prov-apikey"
+                      type="password"
+                      autoComplete="off"
+                      required={keyRequired}
+                      value={keyValue}
+                      onChange={(e) => {
+                        const wrapped = wrapAuthValue(apiKeyHeader, e.target.value);
+                        const exists = headers.some(([k]) => k === apiKeyHeader);
+                        if (exists) {
+                          setHeaders(headers.map(([k, v]) => k === apiKeyHeader ? [k, wrapped] : [k, v]));
+                        } else {
+                          setHeaders([[apiKeyHeader, wrapped], ...headers]);
+                        }
+                      }}
+                      placeholder={
+                        providerType === 'openai' ? 'sk-...' :
+                        providerType === 'bedrock' ? 'ABSK...' :
+                        t('providers.apiKey')
+                      }
+                    />
+                    {providerType === 'bedrock' && (
+                      <p className="text-xs text-muted-foreground">{t('providers.awsApiKeyHint')}</p>
+                    )}
+                  </div>
+                )}
               </div>
-              {bedrockAuthMode === 'aksk' && (
-                <>
-                  <div className="space-y-2">
-                    <Label htmlFor="prov-ak">Access Key ID</Label>
-                    <Input id="prov-ak" value={awsAccessKeyId} onChange={(e) => setAwsAccessKeyId(e.target.value)} placeholder="AKIA..." required />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="prov-sk">Secret Access Key</Label>
-                    <Input id="prov-sk" value={awsSecretKey} onChange={(e) => setAwsSecretKey(e.target.value)} placeholder="wJalr..." required />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="prov-session-token">{t('providers.awsSessionToken')}</Label>
-                    <Input id="prov-session-token" type="password" autoComplete="off" value={awsSessionToken} onChange={(e) => setAwsSessionToken(e.target.value)} />
-                  </div>
-                </>
+              <Collapsible ref={advancedRef} open={advancedOpen} onOpenChange={setAdvancedOpen} className="rounded-md border">
+                <CollapsibleTrigger className="group flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-left text-sm font-medium hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring">
+                  {t('providers.advanced')}
+                  <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+                </CollapsibleTrigger>
+                <CollapsibleContent className="space-y-4 border-t p-3 sm:p-4">
+                  {canOverrideEndpoint && (
+                    <div className="space-y-2">
+                      <Label htmlFor="prov-url">{t('providers.baseUrl')}</Label>
+                      <Input id="prov-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={defaultAddress} />
+                    </div>
+                  )}
+                  {!chatgpt && (
+                    <div className="space-y-2">
+                      <Label>{t('providers.headers')}</Label>
+                      <p className="text-xs text-muted-foreground">{t('providers.headersDesc')}</p>
+                      <HeaderEditor
+                        headers={headers.filter(([key]) => key !== apiKeyHeader)}
+                        onChange={(extra) => setHeaders([...headers.filter(([key]) => key === apiKeyHeader), ...extra])}
+                        presets={headerPresets(t)}
+                      />
+                    </div>
+                  )}
+                  <ProviderOptionsInputs id="prov" draft={optionsForm} onChange={setOptionsForm}
+                    forwardIdentity={canForwardIdentity} readBalance={canReadBalance} active={!picking} />
+                  <MinSpeedRow
+                    id="prov-min-speed"
+                    rate={minSpeedRate}
+                    window={minSpeedWindow}
+                    onRateChange={setMinSpeedRate}
+                    onWindowChange={setMinSpeedWindow}
+                  />
+                </CollapsibleContent>
+              </Collapsible>
+              {(testResult || formError) && (
+                <div ref={feedbackRef} className="space-y-2">
+                  <TestResultPanel testResult={testResult} />
+                  {formError && (
+                    <Alert variant="destructive">
+                      <AlertCircle className="h-4 w-4" />
+                      <AlertDescription>{formError}</AlertDescription>
+                    </Alert>
+                  )}
+                </div>
               )}
-              {bedrockAuthMode === 'imdsv2' && (
-                <p className="text-xs text-muted-foreground">{t('providers.awsImdsv2Hint')}</p>
-              )}
-            </>
-          )}
-          {apiKeyHeader && !accountKind && (
-            <div className="space-y-2">
-              <Label htmlFor="prov-apikey">{t('providers.apiKey')}</Label>
-              <Input
-                id="prov-apikey"
-                type="password"
-                autoComplete="off"
-                required={keyRequired}
-                value={keyValue}
-                onChange={(e) => {
-                  const wrapped = wrapAuthValue(apiKeyHeader, e.target.value);
-                  const exists = headers.some(([k]) => k === apiKeyHeader);
-                  if (exists) {
-                    setHeaders(headers.map(([k, v]) => k === apiKeyHeader ? [k, wrapped] : [k, v]));
-                  } else {
-                    setHeaders([[apiKeyHeader, wrapped], ...headers]);
-                  }
-                }}
-                placeholder={
-                  providerType === 'openai' ? 'sk-...' :
-                  providerType === 'bedrock' ? 'ABSK...' :
-                  t('providers.apiKey')
-                }
-              />
-              {providerType === 'bedrock' && (
-                <p className="text-xs text-muted-foreground">{t('providers.awsApiKeyHint')}</p>
-              )}
-            </div>
-          )}
-          {!chatgpt && (
-          <div className="space-y-2">
-            <Label>{t('providers.headers')}</Label>
-            <p className="text-xs text-muted-foreground">{t('providers.headersDesc')}</p>
-            <HeaderEditor
-              headers={headers.filter(([key]) => key !== apiKeyHeader)}
-              onChange={(extra) => setHeaders([...headers.filter(([key]) => key === apiKeyHeader), ...extra])}
-              presets={headerPresets(t)}
-            />
+            </fieldset>
           </div>
-          )}
-          <ProviderOptionsFields id="prov" draft={optionsForm} onChange={setOptionsForm}
-            forwardIdentity={canForwardIdentity} readBalance={canReadBalance} />
-          <MinSpeedRow
-            id="prov-min-speed"
-            rate={minSpeedRate}
-            window={minSpeedWindow}
-            onRateChange={setMinSpeedRate}
-            onWindowChange={setMinSpeedWindow}
-          />
-          <TestResultPanel testResult={testResult} />
-          {formError && (
-            <Alert variant="destructive">
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>{formError}</AlertDescription>
-            </Alert>
-          )}
-          <DialogFooter>
-            {!accountKind && <TestConnectionButton
-              testing={testing}
-              disabled={testing || !effectiveBaseUrl || credentialMissing}
-              onClick={() => handleTestConnection(
-                { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig, ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}) },
-                setTesting,
-                setTestResult,
-              )}
-            />}
-            <Button type="submit" disabled={submitting || !minSpeed || !options || !effectiveName || (!chatgpt && !effectiveBaseUrl) || credentialMissing}>
-              {submitting ? (
-                <><Loader2 className="mr-1 h-4 w-4 animate-spin" />{t('providers.creating')}</>
-              ) : t('providers.createProvider')}
-            </Button>
+          <DialogFooter className="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t px-4 py-3 sm:justify-between sm:px-6">
+            {picking ? (
+              <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>{t('common.cancel')}</Button>
+            ) : (
+              <>
+                <Button type="button" variant="ghost" disabled={submitting || testing} onClick={() => setPicking(true)}>
+                  <ArrowLeft aria-hidden="true" className="size-4" />{t('common.back')}
+                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!accountKind && <TestConnectionButton
+                    testing={testing}
+                    disabled={testing || submitting || !options || !effectiveBaseUrl || credentialMissing}
+                    onClick={() => handleTestConnection(
+                      { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig, ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}) },
+                      setTesting,
+                      setTestResult,
+                    )}
+                  />}
+                  <Button type="submit" disabled={submitting || testing || connectionIncomplete}>
+                    {submitting ? (
+                      <><Loader2 className="mr-1 h-4 w-4 animate-spin" />{t('providers.creating')}</>
+                    ) : t('providers.createProvider')}
+                  </Button>
+                </div>
+              </>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>

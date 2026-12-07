@@ -1,4 +1,4 @@
-import type { ProviderOptions } from './provider-options';
+import type { ProviderOptions } from './provider-options-draft';
 
 export interface Provider {
   id: string;
