@@ -163,7 +163,10 @@ impl ProviderMaterials {
 /// `/v1/messages` and everything else on `/v1/chat/completions`), but
 /// the host and the credentials are the same for all of them. Which
 /// format a request goes out in is decided per route.
-pub(crate) fn build_upstream(m: &ProviderMaterials) -> Arc<Upstream> {
+pub(crate) fn build_upstream(
+    m: &ProviderMaterials,
+    egress: &crate::provider_egress::ProviderEgress,
+) -> Result<Arc<Upstream>, think_watch_common::errors::AppError> {
     let shape = match m.provider_type.as_str() {
         chatgpt_account::PROVIDER_TYPE => Shape::Chatgpt(
             m.chatgpt
@@ -177,27 +180,29 @@ pub(crate) fn build_upstream(m: &ProviderMaterials) -> Arc<Upstream> {
                 .clone()
                 .unwrap_or_else(|| AZURE_DEFAULT_API_VERSION.to_string()),
         },
-        "bedrock" => {
-            // Without keys the instance role (IMDSv2) supplies rotating
-            // credentials. A provider with a Bedrock API key in its
-            // headers is never signed, whatever is set here.
-            Shape::Bedrock {
-                // The provider row keeps the region in `base_url`.
-                signer: Arc::new(Signer::new(m.base_url.clone(), m.aws.clone())),
-            }
-        }
+        "bedrock" => bedrock_shape(m),
         _ => Shape::Standard,
     };
     let mut upstream =
         Upstream::new(&m.base_url, m.headers.clone(), shape, &m.name).with_min_speed(m.min_speed);
-    if let Some(proxy) = m.options.proxy {
-        upstream.client = proxy
-            .client()
-            .expect("a built-in egress mode must be usable");
+    if let Some(proxy) = m.options.proxy.as_deref() {
+        upstream.client = egress.client(proxy)?;
     }
     upstream.forward_client_identity = m.options.forward_client_identity;
     upstream.extra_body = m.options.extra_body.clone();
-    Arc::new(upstream)
+    upstream.max_concurrent = m.options.max_concurrent;
+    upstream.usage_limits = m.options.limits.clone().into();
+    Ok(Arc::new(upstream))
+}
+
+pub(crate) fn bedrock_upstream(m: &ProviderMaterials) -> Upstream {
+    Upstream::new(&m.base_url, m.headers.clone(), bedrock_shape(m), &m.name)
+}
+
+fn bedrock_shape(m: &ProviderMaterials) -> Shape {
+    Shape::Bedrock {
+        signer: Arc::new(Signer::new(m.base_url.clone(), m.aws.clone())),
+    }
 }
 
 /// The API version an Azure deployment is addressed with when the

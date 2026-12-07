@@ -13,7 +13,7 @@ use crate::app::AppState;
 use crate::gateway_adapters::ProviderMaterials;
 use crate::middleware::auth_guard::AuthUser;
 use crate::services::provider_repository as repo;
-use think_watch_gateway::proxy::transport::{Credential, ProviderProxy};
+use think_watch_gateway::proxy::transport::Credential;
 
 // ---------------------------------------------------------------------------
 // At-rest encryption for provider secrets stored in `providers.config_json`.
@@ -205,13 +205,16 @@ fn encrypt_aws_secret_in_config(
 }
 
 mod balance;
-pub(crate) use balance::read_balance;
+pub(crate) use balance::{read_balance, read_subscription_quota};
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProviderOptions {
-    pub proxy: Option<ProviderProxy>,
+    pub proxy: Option<String>,
     pub forward_client_identity: bool,
+    pub max_concurrent: Option<u32>,
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub limits: Vec<tw_config::KeyLimit>,
     pub extra_body: serde_json::Map<String, serde_json::Value>,
     #[schema(value_type = String)]
     pub balance: tw_config::BalanceSetting,
@@ -225,12 +228,31 @@ impl ProviderOptions {
             .unwrap_or_default()
     }
 
-    fn validate(&self, provider_type: &str) -> Result<(), AppError> {
+    fn validate(
+        &self,
+        provider_type: &str,
+        egress: &crate::provider_egress::ProviderEgress,
+    ) -> Result<(), AppError> {
+        if let Some(proxy) = self.proxy.as_deref() {
+            egress.client(proxy)?;
+        }
+        if self
+            .max_concurrent
+            .is_some_and(|value| !(1..=tw_config::MAX_PROVIDER_CONCURRENCY).contains(&value))
+        {
+            return Err(AppError::BadRequest(format!(
+                "Provider concurrency must be between 1 and {}",
+                tw_config::MAX_PROVIDER_CONCURRENCY
+            )));
+        }
         if self.forward_client_identity && matches!(provider_type, CHATGPT | "bedrock") {
             return Err(AppError::BadRequest(
                 "This provider cannot forward client identity".into(),
             ));
         }
+        // Redis retains limit windows independently of audit log retention.
+        tw_config::check_provider_limits(provider_type, &self.limits, 31)
+            .map_err(|error| AppError::BadRequest(error.msg().text))?;
         if let Some(field) = tw_config::managed_extra_body_field(&self.extra_body) {
             return Err(AppError::BadRequest(format!(
                 "Extra request body cannot replace {field}"
@@ -240,15 +262,24 @@ impl ProviderOptions {
     }
 }
 
+pub async fn list_proxy_names(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<String>>, AppError> {
+    auth.require_global_permission(&state.db, "providers:read")
+        .await?;
+    Ok(Json(
+        state.provider_egress.names().map(str::to_owned).collect(),
+    ))
+}
+
 pub(crate) fn outbound_client(
-    proxy: Option<ProviderProxy>,
-    fallback: reqwest::Client,
+    state: &AppState,
+    proxy: Option<&str>,
 ) -> Result<reqwest::Client, AppError> {
     match proxy {
-        Some(proxy) => proxy
-            .client()
-            .map_err(|error| AppError::BadRequest(error.to_string())),
-        None => Ok(fallback),
+        Some(proxy) => state.provider_egress.client(proxy),
+        None => Ok((**state.http_client.load()).clone()),
     }
 }
 
@@ -365,7 +396,7 @@ pub async fn create_provider(
     if let Some(options) = config.get("options") {
         serde_json::from_value::<ProviderOptions>(options.clone())
             .map_err(|error| AppError::BadRequest(format!("Invalid provider options: {error}")))?
-            .validate(&req.provider_type)?;
+            .validate(&req.provider_type, &state.provider_egress)?;
     }
     encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
     config["headers"] = encrypt_headers_for_storage(&req.headers, &state.config.encryption_key)?;
@@ -715,7 +746,7 @@ pub async fn update_provider(
         serde_json::json!({})
     };
     if let Some(options) = &req.options {
-        options.validate(&existing.provider_type)?;
+        options.validate(&existing.provider_type, &state.provider_egress)?;
         config_json["options"] = serde_json::to_value(options).map_err(anyhow::Error::from)?;
     }
     encrypt_aws_secret_in_config(&mut config_json, &state.config.encryption_key)?;
@@ -926,8 +957,8 @@ pub struct TestProviderRequest {
         default,
         deserialize_with = "crate::handlers::serde_util::deserialize_some"
     )]
-    #[schema(value_type = Option<ProviderProxy>)]
-    pub proxy: Option<Option<ProviderProxy>>,
+    #[schema(value_type = Option<String>)]
+    pub proxy: Option<Option<String>>,
 }
 
 /// The part of a provider's `config` a connection test reads.
@@ -1017,8 +1048,8 @@ pub async fn test_provider(
     };
     let materials = test_materials(req, stored.as_ref());
 
-    let http_client = (**state.http_client.load()).clone();
-    run_provider_test(&materials, http_client, &state.url_validator).await
+    let client = outbound_client(&state, materials.options.proxy.as_deref())?;
+    run_provider_test(&materials, client, &state.url_validator).await
 }
 
 /// What a connection test connects with: the request's own values, and
@@ -1085,7 +1116,7 @@ fn test_materials(
         options: ProviderOptions {
             proxy: req
                 .proxy
-                .unwrap_or_else(|| stored.and_then(|s| s.options.proxy)),
+                .unwrap_or_else(|| stored.and_then(|s| s.options.proxy.clone())),
             ..Default::default()
         },
         aws,
@@ -1117,7 +1148,6 @@ pub(crate) async fn run_provider_test(
     // `redirect::Policy::none()` SSRF defense and the
     // `perf.http_client_secs` timeout knob, which a fresh client built
     // here would bypass.
-    let client = outbound_client(m.options.proxy, client)?;
     if m.provider_type == CHATGPT
         || (m.preset.is_some() && !matches!(m.provider_type.as_str(), "bedrock" | "google"))
     {
@@ -1211,7 +1241,7 @@ pub(crate) async fn run_provider_test(
         // key in the headers, or else SigV4 with the keys or the instance
         // role. The catalog is built to match.
         let endpoint = crate::bedrock_catalog::endpoint(&m.base_url)?;
-        let upstream = crate::gateway_adapters::build_upstream(m);
+        let upstream = crate::gateway_adapters::bedrock_upstream(m);
         started = std::time::Instant::now();
         match crate::bedrock_catalog::list_models(&client, &endpoint, &upstream).await {
             Ok(models) => Listing::Listed {

@@ -1,6 +1,7 @@
 pub mod bedrock;
 pub mod cache;
 pub mod call_ctx;
+pub mod chatgpt_account;
 pub mod content_filter;
 pub mod cost_tracker;
 pub mod error;
@@ -11,8 +12,9 @@ pub mod metadata;
 pub mod metrics_labels;
 pub mod model_mapping;
 pub mod protocol;
+mod provider_slots;
+mod provider_usage;
 pub mod proxy;
-pub mod chatgpt_account;
 pub mod redaction;
 pub mod route_caps;
 pub mod router;

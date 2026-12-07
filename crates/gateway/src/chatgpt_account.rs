@@ -151,6 +151,24 @@ impl Account {
         Ok(credential.headers(&access))
     }
 
+    /// Resolve the credential after ChatGPT refuses the one sent.
+    pub async fn headers_after_401(
+        &self,
+        client: &reqwest::Client,
+        headers: &[(String, String)],
+        sent_at: Instant,
+    ) -> Result<Vec<(String, String)>, GatewayError> {
+        let token = headers
+            .iter()
+            .find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.strip_prefix("Bearer "))
+                    .flatten()
+            })
+            .ok_or_else(credential_unavailable)?;
+        self.headers(client, Some((token, sent_at))).await
+    }
+
     fn cache_for(&self, value: &Value) -> Arc<oauth::Cache> {
         let mut entry = self.cache.lock().expect("account cache lock");
         if let Some((saved, cache)) = &*entry

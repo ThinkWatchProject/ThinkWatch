@@ -33,6 +33,7 @@ use crate::handlers;
 /// Shared state accessible by both gateway and console servers.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) provider_egress: crate::provider_egress::ProviderEgress,
     pub db: PgPool,
     pub redis: Client,
     pub jwt: Arc<JwtManager>,
@@ -762,6 +763,10 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::providers::list_providers).post(handlers::providers::create_provider),
         )
         .route(
+            "/api/admin/providers/proxies",
+            get(handlers::providers::list_proxy_names),
+        )
+        .route(
             "/api/admin/providers/account-login",
             post(handlers::providers::account::start),
         )
@@ -772,6 +777,10 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
         .route(
             "/api/admin/providers/{id}/balance",
             get(handlers::providers::read_balance),
+        )
+        .route(
+            "/api/admin/providers/{id}/subscription-quota",
+            get(handlers::providers::read_subscription_quota),
         )
         .route(
             "/api/admin/providers/test",
@@ -1412,8 +1421,15 @@ async fn load_providers_into_router(
     // One upstream per provider: the host and credentials are the same
     // whatever format a route speaks to it in.
     use think_watch_gateway::protocol::UpstreamProtocol;
-    let mut upstreams: HashMap<uuid::Uuid, Arc<think_watch_gateway::proxy::transport::Upstream>> =
-        HashMap::new();
+    let upstreams: HashMap<_, _> = provider_map.iter().filter_map(|(id, materials)| {
+        match build_upstream(materials, &state.provider_egress) {
+            Ok(upstream) => Some((*id, upstream)),
+            Err(error) => {
+                tracing::warn!(provider = %materials.name, %error, "Provider egress unavailable");
+                None
+            }
+        }
+    }).collect();
 
     for row in &route_rows {
         if let Some(materials) = provider_map.get(&row.provider_id) {
@@ -1431,10 +1447,9 @@ async fn load_providers_into_router(
                 .unwrap_or_else(|| {
                     UpstreamProtocol::default_for_provider_type(&materials.provider_type)
                 });
-            let upstream = upstreams
-                .entry(row.provider_id)
-                .or_insert_with(|| build_upstream(materials))
-                .clone();
+            let Some(upstream) = upstreams.get(&row.provider_id).cloned() else {
+                continue;
+            };
             // The dialects this route can fall back to when the upstream
             // rejects the configured one.
             let alternates = match materials.protocol {
@@ -1482,16 +1497,15 @@ async fn load_providers_into_router(
             let protocol = materials
                 .protocol
                 .unwrap_or_else(|| UpstreamProtocol::default_for_provider_type(provider_type));
-            let upstream = upstreams
-                .entry(*provider_id)
-                .or_insert_with(|| build_upstream(materials))
-                .clone();
+            let Some(upstream) = upstreams.get(provider_id) else {
+                continue;
+            };
             let prefixes = default_model_prefixes(provider_type);
             for prefix in &prefixes {
                 router.register_route(
                     prefix,
                     RouteEntry {
-                        upstream: Arc::clone(&upstream),
+                        upstream: Arc::clone(upstream),
                         provider_id: *provider_id,
                         // Synthetic route — derive a stable id from
                         // the provider so health entries cluster

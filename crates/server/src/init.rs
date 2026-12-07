@@ -127,6 +127,7 @@ pub async fn init_state(
     let blob_store = think_watch_common::blob_store::build_from_env(init_http_client.clone());
 
     let state = AppState {
+        provider_egress: crate::provider_egress::ProviderEgress::from_env()?,
         db: pool,
         redis,
         jwt,

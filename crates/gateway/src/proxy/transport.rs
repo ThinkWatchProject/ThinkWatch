@@ -42,29 +42,19 @@ fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderProxy {
-    #[default]
-    System,
-    Direct,
-}
-
-impl ProviderProxy {
-    pub fn client(self) -> Result<reqwest::Client, GatewayError> {
-        let provider = tw_config::Provider {
-            proxy: match self {
-                Self::System => tw_config::SYSTEM,
-                Self::Direct => tw_config::DIRECT,
-            }
-            .into(),
-            ..Default::default()
-        };
-        tw_gateway::with_provider_proxy(client_builder(), &tw_config::Config::default(), &provider)
-            .map_err(|error| GatewayError::ProviderError(error.message().to_owned()))?
-            .build()
-            .map_err(transport_error)
-    }
+/// Build an enterprise client with Core's named or built-in proxy settings.
+pub fn provider_client(
+    proxy: &str,
+    config: &tw_config::Config,
+) -> Result<reqwest::Client, GatewayError> {
+    let provider = tw_config::Provider {
+        proxy: proxy.into(),
+        ..Default::default()
+    };
+    tw_gateway::with_provider_proxy(client_builder(), config, &provider)
+        .map_err(|_| GatewayError::ProviderError("The provider proxy is unavailable".into()))?
+        .build()
+        .map_err(transport_error)
 }
 
 /// How one upstream spells its URLs.
@@ -102,6 +92,8 @@ pub struct Upstream {
     pub label: String,
     pub forward_client_identity: bool,
     pub extra_body: serde_json::Map<String, serde_json::Value>,
+    pub max_concurrent: Option<u32>,
+    pub usage_limits: Arc<[tw_config::KeyLimit]>,
     /// The models this upstream refused the cache breakpoints a
     /// conversion adds for (see `proxy::cache_marks`).
     pub(crate) cache_marks: crate::proxy::cache_marks::Refused,
@@ -123,6 +115,8 @@ impl Upstream {
             label: label.to_string(),
             forward_client_identity: false,
             extra_body: Default::default(),
+            max_concurrent: None,
+            usage_limits: Arc::from([]),
             cache_marks: Default::default(),
             history: Default::default(),
             response_modes: Default::default(),
@@ -244,20 +238,16 @@ impl Upstream {
             request.body(body.clone()).send()
         };
         let headers = account.headers(&self.client, None).await?;
-        let token = headers
-            .first()
-            .and_then(|(_, value)| value.strip_prefix("Bearer "))
-            .map(str::to_owned);
         let sent_at = std::time::Instant::now();
-        let mut response = send(headers).await.map_err(transport_error)?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(token) = token
-        {
-            drop(response);
-            let headers = account
-                .headers(&self.client, Some((&token, sent_at)))
+        let mut response = send(headers.clone()).await.map_err(transport_error)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let fresh = account
+                .headers_after_401(&self.client, &headers, sent_at)
                 .await?;
-            response = send(headers).await.map_err(transport_error)?;
+            if fresh != headers {
+                drop(response);
+                response = send(fresh).await.map_err(transport_error)?;
+            }
         }
         inspect_status(response, &self.label).await
     }
@@ -694,8 +684,7 @@ mod tests {
         assert!(matches!(e, GatewayError::ProviderError(_)), "{e:?}");
         assert!(!crate::proxy::retry::is_transient(&e));
 
-        let refused = ProviderProxy::Direct
-            .client()
+        let refused = provider_client(tw_config::DIRECT, &tw_config::Config::default())
             .unwrap()
             .post("http://127.0.0.1:1/v1")
             .send()
@@ -723,7 +712,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut upstream = up(&format!("http://{address}"), Shape::Standard);
-        upstream.client = ProviderProxy::Direct.client().unwrap();
+        upstream.client =
+            provider_client(tw_config::DIRECT, &tw_config::Config::default()).unwrap();
         upstream.extra_body = json!({ "metadata": { "custom": "value" } })
             .as_object()
             .unwrap()

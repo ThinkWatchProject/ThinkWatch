@@ -23,7 +23,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { toast } from 'sonner';
 import { ProviderAccountLogin, type AccountKind } from './provider-account-login';
 import type { Provider, TestResult } from './provider-types';
-import { ProviderOptionsFields, optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options';
+import { ProviderOptionsFields, SubscriptionQuotaPreview, optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options';
 import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
 
@@ -323,7 +323,7 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   });
   const config: ProviderConnectionConfig = {
     ...awsKeys,
-    ...(options && (options.proxy || options.forward_client_identity || Object.keys(options.extra_body).length || options.balance !== 'auto')
+    ...(options && (options.proxy || options.max_concurrent || options.limits.length || options.forward_client_identity || Object.keys(options.extra_body).length || options.balance !== 'auto')
       ? { options }
       : {}),
     ...(preset.id !== 'openai' && preset.id !== 'bedrock' ? { preset: preset.id } : {}),
@@ -801,6 +801,7 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
             <div className="space-y-2">
               <Label>{t(isChatgpt ? 'providers.chatgptAccount' : 'providers.zaiAccount')}</Label>
               <ProviderAccountLogin key={provider.id} kind={accountKind} providerId={provider.id} proxy={optionsForm.proxy} onAuthorized={setAccountLoginId} />
+              <SubscriptionQuotaPreview key={provider.id + "-quota"} providerId={provider.id} />
             </div>
           ) : (
           <div className="space-y-2">
@@ -897,6 +898,9 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
               presets={headerPresets(t)}
             />
           </div>
+          )}
+          {!accountKind && provider?.config_json?.preset === 'zai' && (
+            <SubscriptionQuotaPreview key={provider.id + "-quota"} providerId={provider.id} />
           )}
           <ProviderOptionsFields id="edit-prov" draft={optionsForm} onChange={setOptionsForm}
             forwardIdentity={canForwardIdentity} readBalance={!accountKind && type !== 'bedrock'}

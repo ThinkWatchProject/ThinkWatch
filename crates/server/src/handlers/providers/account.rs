@@ -29,7 +29,7 @@ pub struct Start {
     provider_id: Option<Uuid>,
     #[serde(default)]
     kind: Kind,
-    proxy: Option<think_watch_gateway::proxy::transport::ProviderProxy>,
+    proxy: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -134,7 +134,7 @@ pub async fn start(
         }
     }
 
-    let http = super::outbound_client(request.proxy, (**state.http_client.load()).clone())?;
+    let http = super::outbound_client(&state, request.proxy.as_deref())?;
     let endpoints = zai::Endpoints::default();
     let id = Uuid::new_v4();
     let mut login = tw_api::ChatgptLogin {

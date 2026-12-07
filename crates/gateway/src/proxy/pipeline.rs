@@ -178,6 +178,9 @@ pub(super) fn launch_stream_pump(
             deps.route.sel_record.started_at = sent.last_sent;
             deps.route.sel_record.retries = sent.retries;
         }
+        if let Some(started_ms) = sent.provider_started_ms {
+            deps.route.sel_record.provider_started_ms = started_ms;
+        }
         deps.route.sel_record.effort = sent.effort;
         // The client left while the stream waited to go out again: the
         // attempt that failed was counted against the route when the retry

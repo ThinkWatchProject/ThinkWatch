@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent, { type UserEvent } from '@testing-library/user-event'
@@ -35,7 +36,7 @@ async function pick(user: UserEvent, label: string, option: string) {
 }
 
 function renderCreate() {
-  render(<CreateProviderDialog open onOpenChange={vi.fn()} onSuccess={vi.fn(async () => {})} />)
+  render(<QueryClientProvider client={new QueryClient()}><CreateProviderDialog open onOpenChange={vi.fn()} onSuccess={vi.fn(async () => {})} /></QueryClientProvider>)
 }
 
 function bedrock(headers: { key: string; value: string; encrypted?: boolean }[]): Provider {
@@ -55,11 +56,33 @@ function bedrock(headers: { key: string; value: string; encrypted?: boolean }[])
 
 function renderEdit(provider: Provider) {
   render(
-    <EditProviderDialog open onOpenChange={vi.fn()} provider={provider} onSuccess={vi.fn(async () => {})} />,
+    <QueryClientProvider client={new QueryClient()}><EditProviderDialog open onOpenChange={vi.fn()} provider={provider} onSuccess={vi.fn(async () => {})} /></QueryClientProvider>,
   )
 }
 
 describe('CreateProviderDialog', () => {
+  it('saves a deployment proxy, concurrency, and a Core usage limit', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api).mockResolvedValueOnce(['office'])
+    renderCreate()
+
+    await user.type(screen.getByLabelText('API Key'), 'test-key')
+    await user.click(screen.getByText('Advanced settings'))
+    await user.click(screen.getByLabelText('Outbound proxy'))
+    await user.click(await screen.findByRole('option', { name: 'office' }))
+    await user.type(screen.getByLabelText('Maximum concurrent requests'), '2')
+    await user.click(screen.getByRole('button', { name: 'Add usage limit' }))
+    await user.type(screen.getByLabelText('Maximum', { exact: true }), '50')
+    await user.click(screen.getByRole('button', { name: 'Create Provider' }))
+    expect(apiPost).toHaveBeenLastCalledWith('/api/admin/providers', expect.objectContaining({
+      config: expect.objectContaining({ options: expect.objectContaining({
+        proxy: 'office',
+        max_concurrent: 2,
+        limits: [{ per: 'hour', requests: 50 }],
+      }) }),
+    }))
+  })
+
   it('uses the shared provider presets and saves an Azure v1 connection', async () => {
     const user = userEvent.setup()
     renderCreate()
@@ -273,6 +296,19 @@ describe('CreateProviderDialog', () => {
 })
 
 describe('EditProviderDialog', () => {
+  it('shows only quota data for a saved ChatGPT account', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api).mockResolvedValueOnce({
+      windows: [{ window: 'weekly', used_percent: 21, resets_at_ms: null }],
+      reset_credits: 2,
+    })
+    renderEdit({ ...bedrock([]), provider_type: 'chatgpt' })
+    await user.click(screen.getByRole('button', { name: 'Read subscription quota' }))
+    expect(api).toHaveBeenCalledWith('/api/admin/providers/prov-1/subscription-quota')
+    expect(await screen.findByText('21%')).toBeInTheDocument()
+    expect(screen.getByText('Available reset credits 2')).toBeInTheDocument()
+  })
+
   it('replaces a saved Bedrock API key', async () => {
     const user = userEvent.setup()
     renderEdit(bedrock([{ key: 'Authorization', value: '', encrypted: true }]))

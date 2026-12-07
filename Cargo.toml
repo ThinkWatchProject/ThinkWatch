@@ -71,14 +71,14 @@ opt-level = 3
 # never re-exported through a local shim. And the reverse: something only
 # this side uses (the at-rest crypto, IMDSv2 credentials, the gateway error)
 # lives here, not in core.
-tw-bedrock = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-breaker = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-dialect = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-guard = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-api = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-config = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-gateway = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
-tw-types = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "d0f6d2350ab30226bf989aeb7667cadcc3733c0c" }
+tw-bedrock = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-breaker = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-dialect = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-guard = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-api = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-config = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-gateway = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-types = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
 
 # Web framework
 axum = { version = "0.8", features = ["macros", "ws"] }

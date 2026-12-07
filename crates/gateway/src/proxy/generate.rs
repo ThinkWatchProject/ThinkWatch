@@ -58,8 +58,8 @@ use super::pipeline::{
 };
 use super::retry::Budget;
 use super::routing::{
-    Resend, build_selection_ctx, finalize_health, select_route_for_stream,
-    select_route_with_failover, set_affinity,
+    build_selection_ctx, finalize_health, select_route_for_stream, select_route_with_failover,
+    set_affinity,
 };
 use super::sealed::Conversation;
 use super::shaper::{StreamShaper, rewrite_model};
@@ -1611,6 +1611,7 @@ pub(super) async fn run(
             sel_record,
             caps: crate::route_caps::RouteCaps::of(route),
             min_speed: route.upstream.min_speed,
+            usage_limits: route.upstream.usage_limits.clone(),
         },
         cache_enabled: surface.caches,
     };
@@ -1626,10 +1627,13 @@ pub(super) async fn run(
         // sends to the same route again (see `build_chat_pump`).
         let sel_ctx =
             build_selection_ctx(&state, &mapped_model, identity.user_id.as_deref(), pin).await;
-        let (entry, sel_record) = select_route_for_stream(routes, &sel_ctx)
-            .await
-            .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
-        let resend = Resend::new(entry, &sel_ctx, Budget::new(request_started_at, retry_wait));
+        let (entry, sel_record, resend) = select_route_for_stream(
+            routes,
+            &sel_ctx,
+            Budget::new(request_started_at, retry_wait),
+        )
+        .await
+        .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
 
         set_affinity(
             &state.redis,
