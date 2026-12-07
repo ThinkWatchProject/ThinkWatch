@@ -11,6 +11,37 @@ target.
 
 ## [Unreleased]
 
+## [4.1.0] — 2026-12-07
+
+The admin console now uses the ThinkWatch Core provider catalog. Select a
+provider first, then configure its connection in a compact dialog.
+
+### Added
+
+- Connect OpenAI with an API key or ChatGPT account. Z.ai and BigModel
+  also support account authorization. Azure OpenAI v1 has its own
+  connection preset.
+- Configure outbound proxies, extra request fields, concurrent requests,
+  and request, token, and cost limits per provider. Supported accounts
+  and gateways expose subscription quota or balance in the console.
+- Fetch provider model catalogs and test saved connections using their
+  configured proxy.
+
+### Fixed
+
+- An authorized account remains available to retry a failed provider
+  save. Concurrent saves can claim the same approval only once.
+- Gateway replicas share provider usage reservations. Requests reserve
+  estimated input usage at admission and reconcile against actual usage
+  when they finish.
+
+### Changed
+
+- Identity fields are removed from upstream requests by default. Enable
+  client identity forwarding on providers that require those fields.
+- ThinkWatch Core dependencies move to `v0.102.0`. Source builds require Rust 1.97 or newer.
+
+
 ## [4.0.0] — 2026-11-24
 
 The console now translates the built-in security rule catalog. The shared
@@ -2901,7 +2932,9 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v3.12.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...HEAD
+[4.1.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.0.0...v4.1.0
+[4.0.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v3.12.0...v4.0.0
 [3.12.0]: https://github.com/ThinkWatchProject/ThinkWatch/releases/tag/v3.12.0
 [3.11.0]: https://github.com/ThinkWatchProject/ThinkWatch/releases/tag/v3.11.0
 [3.10.0]: https://github.com/ThinkWatchProject/ThinkWatch/releases/tag/v3.10.0
