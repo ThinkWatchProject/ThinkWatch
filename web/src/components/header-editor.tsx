@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,6 +15,9 @@ export interface HeaderEditorProps {
    * leave blank to keep it") without it bleeding onto freshly added rows.
    */
   valuePlaceholder?: string | ((index: number) => string | undefined);
+  heading?: string;
+  description?: string;
+  children?: ReactNode;
   /** Preset header buttons rendered after the "Add Header" button */
   presets?: { label: string; header: [string, string] }[];
 }
@@ -24,6 +28,9 @@ export function HeaderEditor({
   keyPlaceholder = 'Header-Name',
   valuePlaceholder,
   presets,
+  heading,
+  description,
+  children,
 }: HeaderEditorProps) {
   const { t } = useTranslation();
 
@@ -47,8 +54,36 @@ export function HeaderEditor({
     onChange([...headers, ['', '']]);
   };
 
+  const actions = (
+    <div className="flex flex-wrap gap-2">
+      <Button type="button" variant="outline" size="sm" onClick={add}>
+        <Plus className="mr-1 h-3 w-3" />{t('providers.addHeader')}
+      </Button>
+      {presets?.map((preset) => (
+        <Button
+          key={preset.label}
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="text-xs text-muted-foreground"
+          onClick={() => onChange([...headers, preset.header])}
+        >
+          + {preset.label}
+        </Button>
+      ))}
+    </div>
+  );
+
   return (
     <>
+      {heading && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">{heading}</h3>
+          {actions}
+        </div>
+      )}
+      {description && <p className="text-xs text-muted-foreground">{description}</p>}
+      {children}
       {headers.map(([k, v], i) => (
         <div key={i} className="flex gap-2 items-center">
           <Input
@@ -71,23 +106,7 @@ export function HeaderEditor({
           </Button>
         </div>
       ))}
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" size="sm" onClick={add}>
-          <Plus className="mr-1 h-3 w-3" />{t('providers.addHeader')}
-        </Button>
-        {presets?.map((preset) => (
-          <Button
-            key={preset.label}
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-xs text-muted-foreground"
-            onClick={() => onChange([...headers, preset.header])}
-          >
-            + {preset.label}
-          </Button>
-        ))}
-      </div>
+      {!heading && actions}
     </>
   );
 }
