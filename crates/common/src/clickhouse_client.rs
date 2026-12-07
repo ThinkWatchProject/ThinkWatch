@@ -62,7 +62,9 @@ pub fn create_client(config: &AuditConfig) -> Option<clickhouse::Client> {
     Some(client)
 }
 
-#[cfg(test)]
+// Filling the accept queue drops further SYNs on Linux. macOS can reset
+// the connection instead, which does not exercise the configured timeout.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -106,8 +108,7 @@ mod tests {
             matches!(result, Ok(Err(_))),
             "still waiting after {elapsed:?}, or answered"
         );
-        // The operating system gives up far later: about two minutes on
-        // Linux, some 8 s on macOS for a local address.
+        // Linux's TCP timeout gives up far later (about two minutes).
         assert!(
             elapsed < CONNECT_TIMEOUT + Duration::from_secs(1),
             "{elapsed:?}"
