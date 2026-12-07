@@ -18,7 +18,7 @@ edition = "2024"
 # dependency instead of "you need rustc >= 1.94.1". The project tracks
 # the toolchain in rust-toolchain.toml (currently `stable`); the floor
 # lets CI / `cargo install` callers fail fast on incompatible versions.
-rust-version = "1.96.0"
+rust-version = "1.97.0"
 license = "BUSL-1.1"
 
 # Release profile tuned for the production server binary. `lto = true`
@@ -71,14 +71,14 @@ opt-level = 3
 # never re-exported through a local shim. And the reverse: something only
 # this side uses (the at-rest crypto, IMDSv2 credentials, the gateway error)
 # lives here, not in core.
-tw-bedrock = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-breaker = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-dialect = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-guard = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-api = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-config = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-gateway = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
-tw-types = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "65a8f724548205e36472132c6a0ac8dffae899ff" }
+tw-bedrock = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-breaker = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-dialect = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-guard = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-api = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-config = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-gateway = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
+tw-types = { git = "https://github.com/ThinkWatchProject/ThinkWatch-Core.git", rev = "5a0cd2c89ed214895432fe6a5000fe6798c9d8a6" }
 
 # Web framework
 axum = { version = "0.8", features = ["macros", "ws"] }
