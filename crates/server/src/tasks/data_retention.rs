@@ -48,6 +48,10 @@ pub async fn run_retention_cleanup(
     _config: &DynamicConfig,
     audit: &AuditLogger,
 ) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM provider_account_login_sessions WHERE expires_at <= now()")
+        .execute(db)
+        .await?;
+
     // 1. Usage rows live in ClickHouse `gateway_logs` only; retention
     //    is enforced by the table's `TTL toDateTime(created_at)` clause
     //    (see deploy/clickhouse/initdb.d/01_init.sql). No Postgres

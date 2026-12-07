@@ -127,6 +127,7 @@ describe('CreateProviderDialog', () => {
       account_login_id: 'device-login',
       headers: [],
     }))
+    expect(vi.mocked(apiPost).mock.lastCall?.[1]).not.toHaveProperty('config.upstream_protocol')
   })
 
   it('cancels a pending authorization when changing the Z.ai site', async () => {

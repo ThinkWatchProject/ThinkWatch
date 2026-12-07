@@ -6,6 +6,7 @@
 
 use rand::RngExt;
 use std::str::FromStr;
+use tw_gateway::key_limits::Ask;
 use uuid::Uuid;
 
 use super::GatewayState;
@@ -13,7 +14,7 @@ use crate::call_ctx::CallCtx;
 use crate::error::GatewayError;
 use crate::health::{CircuitBreakerConfig, RouteHealth};
 use crate::provider_slots::{self, Slot};
-use crate::provider_usage::{self, RequestCharge};
+use crate::provider_usage::{self, ActiveCharge, RequestCharge};
 use crate::route_caps::{self, Admission, CappedRoutes, RouteCaps};
 use crate::router::{AffinityMode, RouteEntry};
 use crate::strategy::{self, RoutingStrategy};
@@ -314,7 +315,6 @@ fn pin_to_holder(group: &[&RouteEntry], excluded: &mut [bool], pin: Option<Pin>)
 /// record health for the picked route after the request completes.
 #[derive(Clone)]
 pub(crate) struct SelectionRecord {
-    pub provider_started_ms: i64,
     pub picked_route_id: Uuid,
     pub started_at: std::time::Instant,
     /// Per-attempt latency for the *picked* route in non-stream mode.
@@ -418,6 +418,17 @@ struct Picked<'a> {
     charge: Option<RequestCharge>,
 }
 
+async fn estimate_usage(routes: &[RouteEntry], ctx: &SelectionCtx<'_>, input: u64) -> Ask {
+    let priced = routes.iter().any(|entry| {
+        entry
+            .upstream
+            .usage_limits
+            .iter()
+            .any(|limit| limit.measure() == tw_config::LimitMeasure::Cost)
+    });
+    provider_usage::estimate(ctx.state, ctx.model_id, input, priced).await
+}
+
 /// Pick a candidate the request may be sent to: one the strategy picks
 /// among those not excluded, and under its caps — the pick is counted
 /// against them. A pick at a cap is added to `capped` and another is
@@ -427,6 +438,7 @@ async fn pick_admitted<'a>(
     tried: &[Uuid],
     capped: &mut CappedRoutes,
     ctx: &SelectionCtx<'_>,
+    ask: Ask,
 ) -> Result<Option<Picked<'a>>, GatewayError> {
     // Each pass excludes one more route, so this many passes see them all.
     for _ in 0..group.len() {
@@ -455,6 +467,8 @@ async fn pick_admitted<'a>(
             &ctx.state.redis,
             entry.provider_id,
             &entry.upstream.usage_limits,
+            ask,
+            None,
             ctx.fail_closed,
             chrono::Utc::now().timestamp_millis(),
         )
@@ -490,6 +504,9 @@ async fn pick_admitted<'a>(
                     "Route at its cap, trying next"
                 );
                 capped.add(entry.route_id, label, retry_after_secs);
+                if let Some(charge) = charge {
+                    charge.release().await;
+                }
             }
         }
     }
@@ -523,6 +540,7 @@ pub(super) async fn select_route_with_failover<'a>(
 ) -> Result<Answered<'a>, GatewayError> {
     let started_at = std::time::Instant::now();
     let candidates: Vec<&RouteEntry> = routes.iter().collect();
+    let ask = estimate_usage(routes, ctx, outbound.input_estimate).await;
 
     let mut last_error: Option<GatewayError> = None;
     let mut tried: Vec<Uuid> = Vec::new();
@@ -542,7 +560,7 @@ pub(super) async fn select_route_with_failover<'a>(
                 entry,
                 slot,
                 mut charge,
-            }) = pick_admitted(&candidates, &tried, &mut capped, ctx).await?
+            }) = pick_admitted(&candidates, &tried, &mut capped, ctx, ask).await?
             else {
                 break;
             };
@@ -623,13 +641,26 @@ pub(super) async fn select_route_with_failover<'a>(
             };
 
             if let Err(error) = &result
-                && provider_usage::should_refund(error)
                 && let Some(charge) = charge.take()
             {
-                charge.refund().await;
+                if provider_usage::should_refund(error) {
+                    charge.refund().await;
+                } else {
+                    charge.release().await;
+                }
             }
             match result {
                 Ok((response, ledger, effort)) => {
+                    provider_usage::settle(
+                        ctx.state,
+                        entry.provider_id,
+                        &entry.upstream.usage_limits,
+                        ctx.model_id,
+                        provider_started_ms,
+                        &response.usage,
+                        charge,
+                    )
+                    .await;
                     set_affinity(
                         &ctx.state.redis,
                         ctx.user_id,
@@ -646,7 +677,6 @@ pub(super) async fn select_route_with_failover<'a>(
                         SelectionRecord {
                             picked_route_id: entry.route_id,
                             started_at,
-                            provider_started_ms,
                             picked_latency_ms: Some(attempt_latency_ms),
                             retries: budget.retries(),
                             effort,
@@ -747,24 +777,23 @@ pub(super) async fn select_route_for_stream<'a>(
     routes: &'a [RouteEntry],
     ctx: &SelectionCtx<'_>,
     budget: Budget,
+    input_estimate: u64,
 ) -> Result<(&'a RouteEntry, SelectionRecord, Resend), GatewayError> {
     let started_at = std::time::Instant::now();
     let candidates: Vec<&RouteEntry> = routes.iter().collect();
+    let ask = estimate_usage(routes, ctx, input_estimate).await;
     let mut capped = CappedRoutes::default();
 
     if let Some(Picked {
         entry,
         slot,
         charge,
-    }) = pick_admitted(&candidates, &[], &mut capped, ctx).await?
+    }) = pick_admitted(&candidates, &[], &mut capped, ctx, ask).await?
     {
         return Ok((
             entry,
             SelectionRecord {
                 picked_route_id: entry.route_id,
-                provider_started_ms: charge
-                    .as_ref()
-                    .map_or_else(|| chrono::Utc::now().timestamp_millis(), RequestCharge::at),
                 started_at,
                 // Streams don't loop — finalize_health falls
                 // back to elapsed-from-started_at, which IS the
@@ -775,7 +804,7 @@ pub(super) async fn select_route_for_stream<'a>(
                 counted: false,
                 too_slow: None,
             },
-            Resend::new(entry, ctx, budget, slot, charge),
+            Resend::new(entry, ctx, budget, slot, charge, ask),
         ));
     }
 
@@ -803,6 +832,7 @@ pub(crate) struct Resend {
     provider_id: Uuid,
     limits: std::sync::Arc<[tw_config::KeyLimit]>,
     charge: Option<RequestCharge>,
+    ask: Ask,
 }
 
 impl Resend {
@@ -812,6 +842,7 @@ impl Resend {
         budget: Budget,
         slot: Option<Slot>,
         charge: Option<RequestCharge>,
+        ask: Ask,
     ) -> Self {
         Self {
             state: ctx.state.clone(),
@@ -826,19 +857,23 @@ impl Resend {
             provider_id: entry.provider_id,
             limits: entry.upstream.usage_limits.clone(),
             charge,
+            ask,
         }
     }
 
-    pub(crate) fn mark_provider_sent(&mut self) -> i64 {
-        if let Some(charge) = &mut self.charge {
-            charge.mark_sent();
-            return charge.at();
-        }
-        chrono::Utc::now().timestamp_millis()
+    pub(crate) fn mark_provider_sent(&mut self, active: &ActiveCharge) -> i64 {
+        let Some(mut charge) = self.charge.take() else {
+            return chrono::Utc::now().timestamp_millis();
+        };
+        charge.mark_sent();
+        let at = charge.at();
+        *active.lock().unwrap_or_else(|e| e.into_inner()) = Some(charge);
+        at
     }
 
-    pub(crate) async fn refund_provider_request(&mut self) {
-        if let Some(charge) = self.charge.take() {
+    pub(crate) async fn refund_provider_request(&self, active: &ActiveCharge) {
+        let charge = active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(charge) = charge {
             charge.refund().await;
         }
     }
@@ -849,7 +884,7 @@ impl Resend {
     /// that failed (`failed_ms` long) counts against the route, as a failed
     /// attempt in a failover does, and the retry is counted. When it may
     /// not, the failure is the answer and the stream's tail records it.
-    pub(crate) async fn admit(&mut self, failed_ms: u32) -> bool {
+    pub(crate) async fn admit(&mut self, failed_ms: u32, active: &ActiveCharge) -> bool {
         let health = self
             .state
             .health
@@ -858,10 +893,19 @@ impl Resend {
         if health.state == tw_breaker::State::Open && !self.pinned_only {
             return false;
         }
+        // Assess the retry without the failed attempt's input estimate.
+        // Its hold stays live if the retry cannot be sent.
+        let replaces = active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(RequestCharge::id);
         let usage = provider_usage::admit(
             &self.state.redis,
             self.provider_id,
             &self.limits,
+            self.ask,
+            replaces,
             self.fail_closed,
             chrono::Utc::now().timestamp_millis(),
         )
@@ -871,13 +915,22 @@ impl Resend {
         };
         match route_caps::admit(&self.state.redis, &self.caps, self.fail_closed).await {
             Ok(Admission::Admitted) => {}
-            Ok(Admission::Capped { .. }) | Err(_) => return false,
+            Ok(Admission::Capped { .. }) | Err(_) => {
+                if let Some(charge) = charge {
+                    charge.release().await;
+                }
+                return false;
+            }
         }
         let _ = self
             .state
             .health
             .record(self.route_id, failed_ms, true, self.breaker)
             .await;
+        let previous = active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(previous) = previous {
+            previous.release().await;
+        }
         self.charge = charge;
         self.budget.sent();
         super::retry::count(&self.provider);

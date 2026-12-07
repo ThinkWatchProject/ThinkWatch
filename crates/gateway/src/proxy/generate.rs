@@ -1631,6 +1631,7 @@ pub(super) async fn run(
             routes,
             &sel_ctx,
             Budget::new(request_started_at, retry_wait),
+            input_estimate,
         )
         .await
         .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;

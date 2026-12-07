@@ -6,12 +6,9 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use fred::{
-    interfaces::KeysInterface,
-    types::{Expiration, SetOptions},
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::{PgConnection, PgPool, types::Json as DbJson};
 use think_watch_common::errors::AppError;
 use think_watch_gateway::chatgpt_account::{Credential, PROVIDER_TYPE};
 use tw_gateway::{
@@ -92,10 +89,6 @@ pub struct Status {
     message: Option<String>,
 }
 
-fn key(user: Uuid, id: Uuid) -> String {
-    format!("provider:account-login:{user}:{id}")
-}
-
 fn permission(provider_id: Option<Uuid>) -> &'static str {
     if provider_id.is_some() {
         "providers:update"
@@ -108,9 +101,16 @@ fn expired() -> AppError {
     AppError::NotFound("The provider authorization session has expired".into())
 }
 
-async fn read(state: &AppState, key: &str) -> Result<Session, AppError> {
-    let json: Option<String> = state.redis.get(key).await?;
-    serde_json::from_str(&json.ok_or_else(expired)?).map_err(|e| anyhow::Error::from(e).into())
+async fn read(db: &PgPool, owner: Uuid, id: Uuid) -> Result<Session, AppError> {
+    let session: Option<DbJson<Session>> = sqlx::query_scalar(
+        "SELECT session FROM provider_account_login_sessions
+         WHERE id = $1 AND owner_id = $2 AND expires_at > now()",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(db)
+    .await?;
+    session.map(|DbJson(session)| session).ok_or_else(expired)
 }
 
 pub async fn start(
@@ -167,24 +167,23 @@ pub async fn start(
         login.verification_url = Some(chatgpt::device_page_url(chatgpt::ISSUER));
         Authorization::Chatgpt(code)
     };
-    let redis_key = key(auth.claims.sub, id);
     let pending = Session {
         provider_id: request.provider_id,
         kind: request.kind,
         outcome: Outcome::Pending,
     };
-    let json = serde_json::to_string(&pending).map_err(anyhow::Error::from)?;
-    let _: Option<String> = state
-        .redis
-        .set(
-            redis_key.as_str(),
-            json,
-            Some(Expiration::EX(TTL)),
-            None,
-            false,
-        )
-        .await?;
-    tokio::spawn(finish(state, redis_key, pending, http, authorization));
+    let ttl = i64::try_from(login.expires_in_secs).unwrap_or(TTL);
+    sqlx::query(
+        "INSERT INTO provider_account_login_sessions (id, owner_id, session, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4::bigint::double precision))",
+    )
+    .bind(id)
+    .bind(auth.claims.sub)
+    .bind(DbJson(&pending))
+    .bind(ttl)
+    .execute(&state.db)
+    .await?;
+    tokio::spawn(finish(state, id, pending, http, authorization));
     Ok(Json(login))
 }
 
@@ -204,7 +203,7 @@ enum AuthorizationError {
 
 async fn finish(
     state: AppState,
-    redis_key: String,
+    id: Uuid,
     mut session: Session,
     http: reqwest::Client,
     authorization: Authorization,
@@ -248,7 +247,14 @@ async fn finish(
     let cancelled = async {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            if matches!(state.redis.exists::<u32, _>(&redis_key).await, Ok(0)) {
+            let active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM provider_account_login_sessions
+                 WHERE id = $1 AND expires_at > now())",
+            )
+            .bind(id)
+            .fetch_one(&state.db)
+            .await;
+            if matches!(active, Ok(false)) {
                 return;
             }
         }
@@ -267,18 +273,19 @@ async fn finish(
                 .into(),
         },
     };
-    if let Ok(json) = serde_json::to_string(&session) {
-        // An already-cancelled or expired session cannot be recreated.
-        let _: Result<Option<String>, _> = state
-            .redis
-            .set(
-                redis_key,
-                json,
-                Some(Expiration::EX(TTL)),
-                Some(SetOptions::XX),
-                false,
-            )
-            .await;
+    // Updating only live rows keeps cancelled or expired sessions gone.
+    if let Err(error) = sqlx::query(
+        "UPDATE provider_account_login_sessions
+         SET session = $2, expires_at = now() + make_interval(secs => $3::bigint::double precision)
+         WHERE id = $1 AND expires_at > now()",
+    )
+    .bind(id)
+    .bind(DbJson(session))
+    .bind(TTL)
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(%id, %error, "Could not save provider authorization result");
     }
 }
 
@@ -287,7 +294,7 @@ pub async fn status(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Status>, AppError> {
-    let session = read(&state, &key(auth.claims.sub, id)).await?;
+    let session = read(&state.db, auth.claims.sub, id).await?;
     auth.require_global_permission(&state.db, permission(session.provider_id))
         .await?;
     Ok(Json(session.public_status()))
@@ -309,45 +316,39 @@ pub async fn cancel(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, AppError> {
-    let redis_key = key(auth.claims.sub, id);
-    let session = read(&state, &redis_key).await?;
+    let session = read(&state.db, auth.claims.sub, id).await?;
     auth.require_global_permission(&state.db, permission(session.provider_id))
         .await?;
-    let _: u32 = state.redis.del(redis_key).await?;
+    sqlx::query("DELETE FROM provider_account_login_sessions WHERE id = $1 AND owner_id = $2")
+        .bind(id)
+        .bind(auth.claims.sub)
+        .execute(&state.db)
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-pub(super) struct Approved {
-    redis_key: String,
-    pub credential: Value,
-}
-
-impl Approved {
-    pub async fn read(
-        state: &AppState,
-        user: Uuid,
-        id: Uuid,
-        provider_id: Option<Uuid>,
-        kind: Kind,
-    ) -> Result<Self, AppError> {
-        let redis_key = key(user, id);
-        let session = read(state, &redis_key).await?;
-        let credential = session.approved_for(provider_id, kind)?;
-        Ok(Self {
-            redis_key,
-            credential,
-        })
-    }
-
-    /// An approved session never changes. Cancel and competing saves can
-    /// remove it, so consume it atomically before committing the SQL write.
-    pub async fn consume(self, redis: &fred::clients::Client) -> Result<(), AppError> {
-        let consumed: u32 = redis.del(self.redis_key).await?;
-        if consumed != 1 {
-            return Err(expired());
-        }
-        Ok(())
-    }
+/// Claim the approval inside the provider write transaction. Rollback
+/// restores it, and competing saves can only claim it once.
+pub(super) async fn claim(
+    tx: &mut PgConnection,
+    owner: Uuid,
+    id: Uuid,
+    provider_id: Option<Uuid>,
+    kind: Kind,
+) -> Result<Value, AppError> {
+    let session: Option<DbJson<Session>> = sqlx::query_scalar(
+        "DELETE FROM provider_account_login_sessions
+         WHERE id = $1 AND owner_id = $2 AND expires_at > clock_timestamp()
+         RETURNING session",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(tx)
+    .await?;
+    session
+        .ok_or_else(expired)?
+        .0
+        .approved_for(provider_id, kind)
 }
 
 impl Session {
@@ -370,9 +371,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_approval_is_bound_to_the_user_provider_and_service() {
-        let user = Uuid::new_v4();
-        let id = Uuid::new_v4();
+    fn an_approval_is_bound_to_the_provider_and_service() {
         let provider_id = Some(Uuid::new_v4());
         let approved = || Session {
             provider_id,
@@ -381,7 +380,6 @@ mod tests {
                 credential: json!({"$enc": "test"}),
             },
         };
-        assert_ne!(key(user, id), key(Uuid::new_v4(), id));
         assert!(approved().approved_for(None, Kind::Bigmodel).is_err());
         assert!(approved().approved_for(provider_id, Kind::Zai).is_err());
         assert_eq!(
@@ -394,48 +392,6 @@ mod tests {
             serde_json::to_value(approved().public_status()).unwrap(),
             json!({"status":"approved"})
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a test Redis server"]
-    async fn a_session_can_be_consumed_once_and_cancellation_wins() {
-        use fred::interfaces::ClientLike;
-        let config = fred::types::config::Config::from_url(
-            &std::env::var("THINKWATCH_TEST_REDIS_URL").unwrap(),
-        )
-        .unwrap();
-        let redis = fred::clients::Client::new(config, None, None, None);
-        redis.init().await.unwrap();
-        let redis_key = key(Uuid::new_v4(), Uuid::new_v4());
-        let approval = || Approved {
-            redis_key: redis_key.clone(),
-            credential: json!({"$enc": "example"}),
-        };
-        let _: () = redis
-            .set(
-                &redis_key,
-                "approved",
-                Some(Expiration::EX(30)),
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-        let (first, second) = tokio::join!(approval().consume(&redis), approval().consume(&redis));
-        assert_ne!(first.is_ok(), second.is_ok());
-
-        let _: () = redis
-            .set(
-                &redis_key,
-                "approved",
-                Some(Expiration::EX(30)),
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-        let _: u32 = redis.del(&redis_key).await.unwrap();
-        assert!(approval().consume(&redis).await.is_err());
     }
 
     #[test]

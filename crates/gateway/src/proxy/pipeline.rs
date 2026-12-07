@@ -156,7 +156,28 @@ pub(super) fn launch_stream_pump(
         deps.route.min_speed,
     );
     tokio::spawn(async move {
-        let (invoked, sent) = tail.await;
+        let (invoked, sent, charge) = tail.await;
+        if let CapturedView::Streaming { captured, outcome } = &invoked.view
+            && !matches!(
+                outcome,
+                crate::lifecycle::StreamOutcome::UpstreamError {
+                    status_code: 429,
+                    ..
+                }
+            )
+            && let Some(started_ms) = sent.provider_started_ms
+        {
+            crate::provider_usage::settle(
+                &deps.state,
+                deps.route.provider_id,
+                &deps.route.usage_limits,
+                &deps.request.mapped_model,
+                started_ms,
+                &captured.usage,
+                charge,
+            )
+            .await;
+        }
         // Cut for generating too slowly: the session's next request is not
         // sent back to the same upstream by its affinity, and the row says
         // how fast it was going — only when that cut is how the stream
@@ -177,9 +198,6 @@ pub(super) fn launch_stream_pump(
         if sent.retries > 0 {
             deps.route.sel_record.started_at = sent.last_sent;
             deps.route.sel_record.retries = sent.retries;
-        }
-        if let Some(started_ms) = sent.provider_started_ms {
-            deps.route.sel_record.provider_started_ms = started_ms;
         }
         deps.route.sel_record.effort = sent.effort;
         // The client left while the stream waited to go out again: the

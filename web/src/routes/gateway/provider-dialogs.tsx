@@ -327,7 +327,7 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
       ? { options }
       : {}),
     ...(preset.id !== 'openai' && preset.id !== 'bedrock' ? { preset: preset.id } : {}),
-    ...(protocol && (protocolOptions.length > 0 || preset.id === 'deepseek' || preset.id === 'zai')
+    ...(!chatgpt && protocol && (protocolOptions.length > 0 || preset.id === 'deepseek' || preset.id === 'zai')
       ? { upstream_protocol: protocol }
       : {}),
   };

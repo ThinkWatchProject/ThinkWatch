@@ -407,8 +407,9 @@ pub async fn create_provider(
             .unwrap_or(i64::from(DEFAULT_MIN_SPEED_WINDOW_SECS)),
     )?;
 
+    let mut tx = state.db.begin().await?;
     let approval = authorize_save(
-        &state,
+        &mut tx,
         auth_user.claims.sub,
         req.account_login_id,
         None,
@@ -417,10 +418,9 @@ pub async fn create_provider(
     )
     .await?;
     if let Some((kind, approval)) = &approval {
-        set_account_credential(&mut config, *kind, &approval.credential)?;
+        set_account_credential(&mut config, *kind, approval)?;
     }
 
-    let mut tx = state.db.begin().await?;
     let mut provider = repo::insert(
         &mut tx,
         &req.name,
@@ -431,9 +431,6 @@ pub async fn create_provider(
         min_speed,
     )
     .await?;
-    if let Some((_, approval)) = approval {
-        approval.consume(&state.redis).await?;
-    }
     tx.commit().await?;
 
     state.audit.log(
@@ -451,13 +448,13 @@ pub async fn create_provider(
 }
 
 async fn authorize_save(
-    state: &AppState,
+    tx: &mut sqlx::PgConnection,
     user: Uuid,
     login_id: Option<Uuid>,
     provider_id: Option<Uuid>,
     provider_type: &str,
     base_url: &str,
-) -> Result<Option<(account::Kind, account::Approved)>, AppError> {
+) -> Result<Option<(account::Kind, serde_json::Value)>, AppError> {
     let Some(login_id) = login_id else {
         return Ok(None);
     };
@@ -469,7 +466,7 @@ async fn authorize_save(
     let kind = kind
         .filter(|kind| kind.matches_provider(provider_type, base_url))
         .ok_or_else(|| AppError::BadRequest("This account does not match the provider".into()))?;
-    let approval = account::Approved::read(state, user, login_id, provider_id, kind).await?;
+    let approval = account::claim(tx, user, login_id, provider_id, kind).await?;
     Ok(Some((kind, approval)))
 }
 
@@ -712,18 +709,17 @@ pub async fn update_provider(
     let base_url = req.base_url.as_deref().unwrap_or(&existing.base_url);
 
     let is_chatgpt = existing.provider_type == CHATGPT;
-    if is_chatgpt {
-        if base_url != tw_gateway::chatgpt::BASE_URL
+    if is_chatgpt
+        && (base_url != tw_gateway::chatgpt::BASE_URL
             || req
                 .headers
                 .as_ref()
                 .is_some_and(|headers| !headers.is_empty())
-            || req.upstream_protocol.is_some()
-        {
-            return Err(AppError::BadRequest(
-                "ChatGPT account connections manage their own endpoint and authentication".into(),
-            ));
-        }
+            || req.upstream_protocol.is_some())
+    {
+        return Err(AppError::BadRequest(
+            "ChatGPT account connections manage their own endpoint and authentication".into(),
+        ));
     }
     if existing.config_json.get("signed_in").is_some() && base_url != existing.base_url {
         return Err(AppError::BadRequest(
@@ -785,7 +781,7 @@ pub async fn update_provider(
     )?;
 
     let approval = authorize_save(
-        &state,
+        &mut tx,
         auth_user.claims.sub,
         req.account_login_id,
         Some(id),
@@ -797,14 +793,11 @@ pub async fn update_provider(
         if config_json.get("headers").is_none() {
             config_json["headers"] = serde_json::json!([]);
         }
-        set_account_credential(&mut config_json, *kind, &approval.credential)?;
+        set_account_credential(&mut config_json, *kind, approval)?;
     }
 
     let mut updated =
         repo::update(&mut tx, id, display_name, base_url, &config_json, min_speed).await?;
-    if let Some((_, approval)) = approval {
-        approval.consume(&state.redis).await?;
-    }
     tx.commit().await?;
 
     // A new base URL or credential can mean an entirely different

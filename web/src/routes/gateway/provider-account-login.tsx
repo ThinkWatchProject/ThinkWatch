@@ -101,13 +101,14 @@ export function ProviderAccountLogin({ kind, providerId, proxy, onAuthorized }: 
   return (
     <div className="space-y-2">
       {!isChatgpt && <p className="text-xs text-muted-foreground">{t('providers.zaiAccountHelp')}</p>}
-      {status?.status === 'approved' ? (
+      {status?.status === 'approved' && (
         <Alert><AlertDescription>{t('providers.accountApproved')}</AlertDescription></Alert>
-      ) : (
-        <Button type="button" variant="outline" disabled={starting || status?.status === 'pending'} onClick={() => void start()}>
-          {starting ? t('common.loading') : t(providerId ? 'providers.accountReconnect' : 'providers.accountSignIn')}
-        </Button>
       )}
+      <Button type="button" variant="outline" disabled={starting || status?.status === 'pending'} onClick={() => void start()}>
+        {starting ? t('common.loading') : t(providerId || status?.status === 'approved'
+          ? 'providers.accountReconnect'
+          : 'providers.accountSignIn')}
+      </Button>
       {status?.status === 'pending' && challenge && (
         <div className="space-y-2 rounded-md border p-3" aria-live="polite">
           {challenge.user_code && (
