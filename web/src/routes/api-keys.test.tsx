@@ -4,6 +4,11 @@ import userEvent from '@testing-library/user-event'
 import { renderWithQueryClient } from '@/test/render'
 import { ApiKeysPage } from './api-keys'
 
+const mockNavigate = vi.fn()
+vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => mockNavigate,
+}))
+
 vi.mock('@/lib/api', () => ({
   api: vi.fn(),
   apiPost: vi.fn(),
@@ -395,5 +400,28 @@ describe('ApiKeysPage', () => {
       expect.anything(),
     )
     frame?.remove()
+  })
+
+  it('提供按密钥直达用量分析与网关日志的快捷入口', async () => {
+    mockKeysFetch([makeKey({ id: 'key-42', name: 'codex-key' })])
+    const user = userEvent.setup()
+    renderWithQueryClient(<ApiKeysPage />)
+
+    await waitFor(() => {
+      expect(screen.getByText('codex-key')).toBeInTheDocument()
+    })
+
+    const row = screen.getByText('codex-key').closest('tr')!
+    await user.click(within(row).getByRole('button', { name: 'View usage' }))
+    expect(mockNavigate).toHaveBeenCalledWith({
+      to: '/analytics/usage',
+      search: { api_key_id: 'key-42' },
+    })
+
+    await user.click(within(row).getByRole('button', { name: 'View logs' }))
+    expect(mockNavigate).toHaveBeenCalledWith({
+      to: '/logs',
+      search: { category: 'gateway', q: 'api_key_id:key-42' },
+    })
   })
 })

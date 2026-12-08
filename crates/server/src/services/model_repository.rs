@@ -70,6 +70,8 @@ pub struct ModelRouteRow {
     pub provider_name: String,
     pub upstream_model: String,
     pub weight: i32,
+    /// 路由优先级分组（1–1000，数值越小优先级越高，默认 100）。
+    pub priority: i16,
     pub enabled: bool,
     /// Optional human-readable identifier (e.g. "EU-primary"). Pure
     /// metadata for the admin UI; ignored by the routing layer.
@@ -364,12 +366,12 @@ pub async fn set_enabled_many(pool: &PgPool, ids: &[Uuid], enabled: bool) -> Res
 pub async fn routes_of(pool: &PgPool, model_id: &str) -> Result<Vec<ModelRouteRow>, AppError> {
     Ok(sqlx::query_as::<_, ModelRouteRow>(
         r#"SELECT mr.id, mr.model_id, mr.provider_id, p.name AS provider_name,
-                  mr.upstream_model, mr.weight, mr.enabled,
+                  mr.upstream_model, mr.weight, mr.priority, mr.enabled,
                   mr.label, mr.notes, mr.rpm_cap, mr.tpm_cap
            FROM model_routes mr
            JOIN providers p ON p.id = mr.provider_id
            WHERE mr.model_id = $1 AND p.deleted_at IS NULL
-           ORDER BY mr.created_at, mr.id"#,
+           ORDER BY mr.priority ASC, mr.created_at, mr.id"#,
     )
     .bind(model_id)
     .fetch_all(pool)
@@ -404,6 +406,7 @@ pub struct NewRoute<'a> {
     pub provider_id: Uuid,
     pub upstream_model: &'a str,
     pub weight: i32,
+    pub priority: i16,
     pub enabled: bool,
     pub label: Option<&'a str>,
     pub notes: Option<&'a str>,
@@ -415,18 +418,19 @@ pub struct NewRoute<'a> {
 pub async fn insert_route(pool: &PgPool, r: &NewRoute<'_>) -> Result<ModelRouteRow, AppError> {
     Ok(sqlx::query_as::<_, ModelRouteRow>(
         r#"INSERT INTO model_routes
-              (model_id, provider_id, upstream_model, weight, enabled,
+              (model_id, provider_id, upstream_model, weight, priority, enabled,
                label, notes, rpm_cap, tpm_cap, upstream_protocol)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            RETURNING id, model_id, provider_id,
                      (SELECT name FROM providers WHERE id = provider_id) AS provider_name,
-                     upstream_model, weight, enabled,
+                     upstream_model, weight, priority, enabled,
                      label, notes, rpm_cap, tpm_cap"#,
     )
     .bind(r.model_id)
     .bind(r.provider_id)
     .bind(r.upstream_model)
     .bind(r.weight)
+    .bind(r.priority)
     .bind(r.enabled)
     .bind(r.label)
     .bind(r.notes)
@@ -442,6 +446,7 @@ pub async fn insert_route(pool: &PgPool, r: &NewRoute<'_>) -> Result<ModelRouteR
 pub struct RouteUpdate<'a> {
     pub upstream_model: Option<&'a str>,
     pub weight: Option<i32>,
+    pub priority: Option<i16>,
     pub enabled: Option<bool>,
     pub label: Option<Option<&'a str>>,
     pub notes: Option<Option<&'a str>>,
@@ -459,20 +464,22 @@ pub async fn update_route(
         r#"UPDATE model_routes SET
               upstream_model = COALESCE($2, upstream_model),
               weight   = COALESCE($3, weight),
-              enabled  = COALESCE($4, enabled),
-              label    = CASE WHEN $6  THEN $5  ELSE label    END,
-              notes    = CASE WHEN $8  THEN $7  ELSE notes    END,
-              rpm_cap  = CASE WHEN $10 THEN $9  ELSE rpm_cap  END,
-              tpm_cap  = CASE WHEN $12 THEN $11 ELSE tpm_cap  END
+              priority = COALESCE($4, priority),
+              enabled  = COALESCE($5, enabled),
+              label    = CASE WHEN $7  THEN $6  ELSE label    END,
+              notes    = CASE WHEN $9  THEN $8  ELSE notes    END,
+              rpm_cap  = CASE WHEN $11 THEN $10 ELSE rpm_cap  END,
+              tpm_cap  = CASE WHEN $13 THEN $12 ELSE tpm_cap  END
            WHERE id = $1
            RETURNING id, model_id, provider_id,
                      (SELECT name FROM providers WHERE id = provider_id) AS provider_name,
-                     upstream_model, weight, enabled,
+                     upstream_model, weight, priority, enabled,
                      label, notes, rpm_cap, tpm_cap"#,
     )
     .bind(route_id)
     .bind(u.upstream_model)
     .bind(u.weight)
+    .bind(u.priority)
     .bind(u.enabled)
     .bind(u.label.flatten())
     .bind(u.label.is_some())
@@ -512,12 +519,12 @@ pub async fn list_routes(
         .await?;
         let rows = sqlx::query_as::<_, ModelRouteRow>(
             r#"SELECT mr.id, mr.model_id, mr.provider_id, p.name AS provider_name,
-                      mr.upstream_model, mr.weight, mr.enabled,
+                      mr.upstream_model, mr.weight, mr.priority, mr.enabled,
                       mr.label, mr.notes, mr.rpm_cap, mr.tpm_cap
                FROM model_routes mr
                JOIN providers p ON p.id = mr.provider_id
                WHERE p.deleted_at IS NULL
-               ORDER BY mr.model_id, mr.weight DESC
+               ORDER BY mr.model_id, mr.priority ASC, mr.weight DESC
                LIMIT $1 OFFSET $2"#,
         )
         .bind(limit)
@@ -541,14 +548,14 @@ pub async fn list_routes(
     .await?;
     let rows = sqlx::query_as::<_, ModelRouteRow>(
         r#"SELECT mr.id, mr.model_id, mr.provider_id, p.name AS provider_name,
-                  mr.upstream_model, mr.weight, mr.enabled,
+                  mr.upstream_model, mr.weight, mr.priority, mr.enabled,
                   mr.label, mr.notes, mr.rpm_cap, mr.tpm_cap
            FROM model_routes mr
            JOIN providers p ON p.id = mr.provider_id
            WHERE p.deleted_at IS NULL
              AND ($1 = '' OR mr.model_id ILIKE $2 OR p.name ILIKE $2)
              AND ($3::UUID IS NULL OR mr.provider_id = $3)
-           ORDER BY mr.model_id, mr.weight DESC
+           ORDER BY mr.model_id, mr.priority ASC, mr.weight DESC
            LIMIT $4 OFFSET $5"#,
     )
     .bind(search)

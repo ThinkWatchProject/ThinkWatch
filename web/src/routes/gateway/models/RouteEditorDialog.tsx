@@ -89,6 +89,7 @@ export function RouteEditorDialog({
       setForm({
         provider_id: route.provider_id,
         upstream_model: route.upstream_model,
+        priority: String(route.priority ?? 100),
         enabled: route.enabled,
         label: route.label ?? '',
         notes: route.notes ?? '',
@@ -143,6 +144,11 @@ export function RouteEditorDialog({
       setError(t('models.errors.capMustBePositive'));
       return;
     }
+    const parsedPriority = Number(form.priority.trim() || '100');
+    if (!Number.isInteger(parsedPriority) || parsedPriority < 1 || parsedPriority > 1000) {
+      setError(t('models.routing.priorityInvalid'));
+      return;
+    }
     const upstream = form.upstream_model.trim();
     if (!upstream) {
       setError(t('models.col.upstreamModel') + ' is required');
@@ -155,6 +161,7 @@ export function RouteEditorDialog({
       if (route) {
         await apiPatch(`/api/admin/model-routes/${route.id}`, {
           upstream_model: upstream,
+          priority: parsedPriority,
           enabled: form.enabled,
           label,
           notes,
@@ -177,6 +184,7 @@ export function RouteEditorDialog({
           {
             provider_id: form.provider_id,
             upstream_model: upstream,
+            priority: parsedPriority,
             enabled: form.enabled,
             label,
             notes,
@@ -243,15 +251,28 @@ export function RouteEditorDialog({
                 optionClassName="font-mono text-xs"
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="route_label">{t('models.routing.labelLabel')}</Label>
-              <Input
-                id="route_label"
-                value={form.label}
-                onChange={(e) => setForm({ ...form, label: e.target.value })}
-                placeholder={t('models.routing.labelPlaceholder')}
-                maxLength={64}
-              />
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label htmlFor="route_priority">{t('models.routing.priorityLabel')}</Label>
+                <Input
+                  id="route_priority"
+                  value={form.priority}
+                  onChange={(e) => setForm({ ...form, priority: e.target.value })}
+                  placeholder="100"
+                  inputMode="numeric"
+                />
+                <p className="text-[11px] text-muted-foreground">{t('models.routing.priorityHint')}</p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="route_label">{t('models.routing.labelLabel')}</Label>
+                <Input
+                  id="route_label"
+                  value={form.label}
+                  onChange={(e) => setForm({ ...form, label: e.target.value })}
+                  placeholder={t('models.routing.labelPlaceholder')}
+                  maxLength={64}
+                />
+              </div>
             </div>
             <div className="space-y-2">
               <Label htmlFor="route_notes">{t('models.routing.notesLabel')}</Label>

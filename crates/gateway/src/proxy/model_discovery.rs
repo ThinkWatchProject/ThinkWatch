@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 use tw_config::{ModelSpec, ReasoningEffort, ReasoningLevel, ReportedSpec};
@@ -12,23 +12,24 @@ use uuid::Uuid;
 use super::transport::Shape;
 use super::{GatewayRequestIdentity, GatewayState};
 use crate::call_ctx::{CallCtx, substitute_template};
+use crate::health::{CircuitBreakerConfig, HealthTracker};
 use crate::model_mapping::ModelMapper;
 use crate::router::{ModelRouter, RouteEntry};
 use think_watch_common::resources;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelDiscovery {
     aliases: BTreeMap<String, Alias>,
     profiles: BTreeMap<Uuid, BTreeMap<String, ModelSpec>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Alias {
-    target: String,
+pub struct Alias {
+    pub targets: Vec<String>,
     #[serde(default)]
-    hide_original: bool,
+    pub hide_original: bool,
 }
 
 impl ModelDiscovery {
@@ -48,14 +49,22 @@ impl ModelDiscovery {
             return Err("Model discovery supports at most 256 aliases and 1024 profiles".into());
         }
         for (name, alias) in &cfg.aliases {
-            if !valid_name(name)
-                || !valid_name(&alias.target)
-                || cfg.aliases.contains_key(&alias.target)
-            {
-                return Err(
-                    "Aliases require exact model IDs and must point directly at a routed model"
-                        .into(),
-                );
+            if !valid_name(name) || alias.targets.is_empty() || alias.targets.len() > 16 {
+                return Err("Aliases require an exact name and 1 to 16 target models".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for target in &alias.targets {
+                if !valid_name(target) || cfg.aliases.contains_key(target) {
+                    return Err(
+                        "Alias targets require exact model IDs and cannot point to another alias"
+                            .into(),
+                    );
+                }
+                if !seen.insert(target.as_str()) {
+                    return Err(format!(
+                        "Alias '{name}' contains duplicate target '{target}'"
+                    ));
+                }
             }
         }
         for (provider, models) in &cfg.profiles {
@@ -80,42 +89,100 @@ impl ModelDiscovery {
             if existing.contains(name) || router.has_model_name(name) {
                 return Err(format!("Alias '{name}' conflicts with an existing model"));
             }
-            if !router.can_route_alias_target(&alias.target) {
-                return Err(format!(
-                    "Alias '{name}' target '{}' has no active route",
-                    alias.target
-                ));
+            for target in &alias.targets {
+                if !router.can_route_alias_target(target) {
+                    return Err(format!(
+                        "Alias '{name}' target '{target}' has no active route"
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    pub(super) async fn load(state: &GatewayState) -> Self {
-        let mut cfg = state
-            .dynamic_config
+    pub async fn load_from(
+        dynamic_config: &think_watch_common::dynamic_config::DynamicConfig,
+        router: &ModelRouter,
+    ) -> Self {
+        let mut cfg = dynamic_config
             .get(Self::KEY)
             .await
             .and_then(|v| Self::parse(v).ok())
             .unwrap_or_default();
-        let router = state.router.load();
         // A model created after an alias was saved always keeps its name.
         cfg.aliases.retain(|name, alias| {
-            !router.has_model_name(name) && router.can_route_alias_target(&alias.target)
+            if router.has_model_name(name) {
+                return false;
+            }
+            alias
+                .targets
+                .retain(|target| router.can_route_alias_target(target));
+            !alias.targets.is_empty()
         });
         cfg
     }
 
-    pub(super) fn resolve(&self, model: &str) -> String {
+    pub(super) async fn load(state: &GatewayState) -> Self {
+        let router = state.router.load();
+        Self::load_from(&state.dynamic_config, &router).await
+    }
+
+    /// 返回别名配置的有序候选目标列表；非别名返回 `None`。
+    pub fn alias_targets(&self, model: &str) -> Option<&[String]> {
+        self.aliases.get(model).map(|a| a.targets.as_slice())
+    }
+
+    /// 返回首选解析目标（供无状态列表/映射使用）。
+    pub fn resolve(&self, model: &str) -> String {
         self.aliases
             .get(model)
-            .map_or_else(|| model.into(), |a| a.target.clone())
+            .and_then(|a| a.targets.first())
+            .cloned()
+            .unwrap_or_else(|| model.into())
+    }
+
+    /// 按候选顺序解析多目标别名：优先选择首个调用者有权限且至少存在一条未熔断路由的目标模型；
+    /// 若全部候选目标均已熔断，则回落到首个有权限且存在路由的目标模型。
+    pub async fn resolve_best(
+        &self,
+        model: &str,
+        router: &ModelRouter,
+        health: &HealthTracker,
+        breaker: CircuitBreakerConfig,
+        identity: Option<&GatewayRequestIdentity>,
+    ) -> String {
+        let Some(alias) = self.aliases.get(model) else {
+            return model.into();
+        };
+        let mut first_routed: Option<&str> = None;
+        for target in &alias.targets {
+            if identity.is_some_and(|id| !id.may_call(target)) {
+                continue;
+            }
+            let Some(routes) = router.route(target) else {
+                continue;
+            };
+            if first_routed.is_none() {
+                first_routed = Some(target.as_str());
+            }
+            for route in routes {
+                let snap = health.snapshot(route.route_id, breaker).await;
+                if snap.state != tw_breaker::State::Open {
+                    return target.clone();
+                }
+            }
+        }
+        first_routed
+            .or_else(|| alias.targets.first().map(String::as_str))
+            .unwrap_or(model)
+            .to_string()
     }
 
     pub(super) fn mapper(&self) -> ModelMapper {
         ModelMapper::from_config(
             self.aliases
                 .iter()
-                .map(|(name, a)| (name.clone(), a.target.clone()))
+                .filter_map(|(name, a)| a.targets.first().map(|t| (name.clone(), t.clone())))
                 .collect(),
         )
     }
@@ -127,7 +194,11 @@ impl ModelDiscovery {
         identity: &GatewayRequestIdentity,
     ) {
         for (name, alias) in &self.aliases {
-            if identity.may_call(&alias.target) && router.route(&alias.target).is_some() {
+            let callable = alias
+                .targets
+                .iter()
+                .any(|target| identity.may_call(target) && router.route(target).is_some());
+            if callable {
                 models.push(name.clone());
             }
         }
@@ -135,7 +206,7 @@ impl ModelDiscovery {
             !self
                 .aliases
                 .values()
-                .any(|a| a.hide_original && a.target == *name)
+                .any(|a| a.hide_original && a.targets.iter().any(|target| target == name))
         });
         models.sort_unstable();
         models.dedup();

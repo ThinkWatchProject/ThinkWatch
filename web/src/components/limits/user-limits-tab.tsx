@@ -65,6 +65,7 @@ import {
   type ChartConfig,
 } from '@/components/ui/chart';
 import { api, apiPost } from '@/lib/api';
+import { bcp47Locale } from '@/i18n';
 import { toast } from 'sonner';
 
 // ----------------------------------------------------------------------------
@@ -700,7 +701,7 @@ function CapRow({
 /// and what is left or that it is exceeded.
 export function UsageMeter({ current, limit }: { current: number; limit: number }) {
   const { t, i18n } = useTranslation();
-  const locale = i18n.language === 'zh' ? 'zh-CN' : 'en-US';
+  const locale = bcp47Locale(i18n.language);
   const pct = limit > 0 ? Math.min(100, (current / limit) * 100) : 0;
   const toneClass =
     pct >= 100

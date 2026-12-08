@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use think_watch_gateway::chatgpt_account::{self, Account};
+use think_watch_gateway::oauth_account::{OAUTH_CREDENTIAL_FIELD, OAuthAccount};
 use think_watch_gateway::protocol::UpstreamProtocol;
 use think_watch_gateway::proxy::transport::{Credential, Shape, Signer, Upstream};
 
@@ -26,6 +27,10 @@ pub(crate) struct ProviderMaterials {
     pub(crate) protocol: Option<UpstreamProtocol>,
     pub(crate) preset: Option<String>,
     pub(crate) chatgpt: Option<Arc<Account>>,
+    /// 已持久化的通用自定义 OAuth 上游凭据句柄。
+    pub(crate) oauth: Option<Arc<OAuthAccount>>,
+    /// 连接测试时传入的未持久化临时 OAuth 配置。
+    pub(crate) ephemeral_oauth: Option<tw_config::OAuth>,
     pub(crate) options: ProviderOptions,
     /// What a Bedrock provider signs with: its access keys, the instance
     /// role (IMDSv2), or keys that cannot be used. A provider with a
@@ -124,6 +129,16 @@ impl ProviderMaterials {
                         encryption_key.to_string(),
                     ))
                 }),
+            oauth: db
+                .filter(|_| provider.config_json.get(OAUTH_CREDENTIAL_FIELD).is_some())
+                .map(|db| {
+                    Arc::new(OAuthAccount::new(
+                        db.clone(),
+                        provider.id,
+                        encryption_key.to_string(),
+                    ))
+                }),
+            ephemeral_oauth: None,
             aws,
             options: ProviderOptions::from_config(&provider.config_json),
             min_speed: think_watch_gateway::proxy::min_speed::MinSpeed::from_row(
@@ -188,7 +203,17 @@ pub(crate) fn build_upstream(
     if let Some(proxy) = m.options.proxy.as_deref() {
         upstream.client = egress.client(proxy)?;
     }
+    if m.options.on_proxy_fail == tw_config::OnProxyFail::Direct
+        && m.options.proxy.as_deref() != Some(tw_config::DIRECT)
+    {
+        upstream.direct_client = Some(egress.client(tw_config::DIRECT)?);
+    }
+    upstream.oauth = m.oauth.clone();
     upstream.forward_client_identity = m.options.forward_client_identity;
+    upstream.use_client_prompt_cache_key = m.options.use_client_prompt_cache_key;
+    upstream.reasoning_history = m.options.reasoning_history;
+    upstream.reasoning_history_group = m.options.reasoning_history_group.clone();
+    upstream.on_proxy_fail = m.options.on_proxy_fail;
     upstream.extra_body = m.options.extra_body.clone();
     upstream.max_concurrent = m.options.max_concurrent;
     upstream.usage_limits = m.options.limits.clone().into();

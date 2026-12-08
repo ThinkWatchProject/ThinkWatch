@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use axum::body::{Bytes, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -45,6 +46,11 @@ impl HostedWebSettings {
     pub const KEY: &str = "gateway.web_tools";
 
     pub fn parse(value: Value) -> Result<Self, String> {
+        Self::parse_with_proxies(value, &[])
+    }
+
+    /// 结合当前已注册的企业版自定义出站代理列表校验 Hosted Web Tools 配置。
+    pub fn parse_with_proxies(value: Value, proxies: &[tw_config::Proxy]) -> Result<Self, String> {
         let settings: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         if settings.enabled_lineages.len() > 256
             || (settings.execution.mode == WebToolsMode::Core
@@ -52,7 +58,7 @@ impl HostedWebSettings {
         {
             return Err("Hosted web tools require 1–256 authorized API key lineage IDs".into());
         }
-        core_config(&settings.execution)?;
+        core_config(&settings.execution, proxies)?;
         Ok(settings)
     }
 
@@ -105,13 +111,18 @@ impl HostedWebSettings {
     }
 }
 
-fn core_config(settings: &WebToolsConfig) -> Result<tw_config::Config, String> {
-    let config = serde_json::from_value(
-        json!({"version": tw_config::SCHEMA_VERSION, "web_tools": settings}),
-    )
+fn core_config(
+    settings: &WebToolsConfig,
+    proxies: &[tw_config::Proxy],
+) -> Result<tw_config::Config, String> {
+    let config = serde_json::from_value(json!({
+        "version": tw_config::SCHEMA_VERSION,
+        "proxies": proxies,
+        "web_tools": settings,
+    }))
     .map_err(|e| e.to_string())?;
     match tw_config::validate(&config) {
-        // This adapter only uses the executor; the enterprise gateway authenticates callers.
+        // 仅复用 Core 执行器，认证由企业版网关负责
         Ok(()) | Err(tw_config::ValidationError::NoClients) => Ok(config),
         Err(error) => Err(error.to_string()),
     }
@@ -121,14 +132,20 @@ async fn enabled(
     state: &GatewayState,
     identity: &GatewayRequestIdentity,
 ) -> Option<HostedWebSettings> {
-    let settings =
-        HostedWebSettings::parse(state.dynamic_config.get(HostedWebSettings::KEY).await?).ok()?;
+    let proxies = state.hosted_web.proxies();
+    let settings = HostedWebSettings::parse_with_proxies(
+        state.dynamic_config.get(HostedWebSettings::KEY).await?,
+        &proxies,
+    )
+    .ok()?;
     settings.permits(identity).then_some(settings)
 }
 
 pub struct HostedWebRuntime {
     search: Mutex<Option<(WebToolsConfig, Arc<WebTools>)>>,
     executors: Mutex<Vec<(WebToolsConfig, Arc<WebTools>)>>,
+    /// 当前生效的部署代理与控制台托管代理列表，变更时清空缓存的执行器以立刻生效。
+    proxies: ArcSwap<Vec<tw_config::Proxy>>,
     history: history::History,
     active: AtomicUsize,
 }
@@ -138,6 +155,7 @@ impl Default for HostedWebRuntime {
         Self {
             search: Mutex::default(),
             executors: Mutex::default(),
+            proxies: ArcSwap::from_pointee(Vec::new()),
             history: history::History::default(),
             active: AtomicUsize::new(0),
         }
@@ -145,6 +163,17 @@ impl Default for HostedWebRuntime {
 }
 
 impl HostedWebRuntime {
+    /// 同步最新的企业版出站代理列表并清空已缓存的 WebTools 客户端，确保代理变更立即生效。
+    pub async fn set_proxies(&self, proxies: Vec<tw_config::Proxy>) {
+        self.proxies.store(Arc::new(proxies));
+        *self.search.lock().await = None;
+        self.executors.lock().await.clear();
+    }
+
+    pub fn proxies(&self) -> Arc<Vec<tw_config::Proxy>> {
+        self.proxies.load_full()
+    }
+
     fn enter(&self, max: u32) -> Result<ToolSlot<'_>, GatewayError> {
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
@@ -159,7 +188,8 @@ impl HostedWebRuntime {
         if let Some((_, executor)) = entries.iter().find(|(settings, _)| *settings == options) {
             return Ok(executor.clone());
         }
-        let executor = make_executor(&options)?;
+        let proxies = self.proxies();
+        let executor = make_executor(&options, &proxies)?;
         if entries.len() >= 8 {
             entries.remove(0);
         }
@@ -179,14 +209,18 @@ impl HostedWebRuntime {
         {
             return Ok(executor.clone());
         }
-        let executor = make_executor(options)?;
+        let proxies = self.proxies();
+        let executor = make_executor(options, &proxies)?;
         *entry = Some((options.clone(), executor.clone()));
         Ok(executor)
     }
 }
 
-fn make_executor(options: &WebToolsConfig) -> Result<Arc<WebTools>, GatewayError> {
-    let config = core_config(options).map_err(GatewayError::TransformError)?;
+fn make_executor(
+    options: &WebToolsConfig,
+    proxies: &[tw_config::Proxy],
+) -> Result<Arc<WebTools>, GatewayError> {
+    let config = core_config(options, proxies).map_err(GatewayError::TransformError)?;
     WebTools::new(&config)
         .map(Arc::new)
         .map_err(|_| GatewayError::ProviderError("Could not build the hosted web client".into()))
@@ -209,7 +243,7 @@ fn validate_domains(domains: &[String]) -> Result<(), Msg> {
         allowed_domains: domains.to_vec(),
         ..WebToolsConfig::default()
     };
-    core_config(&options).map(|_| ()).map_err(error)
+    core_config(&options, &[]).map(|_| ()).map_err(error)
 }
 
 fn request_policy(

@@ -1,16 +1,11 @@
 #!/usr/bin/env node
-// Verifies that:
-//   1. en.json and zh.json have the exact same set of keys (parity)
-//   2. Every t('foo.bar') call in src/ refers to a key that exists in en.json
+// 校验控制台全部 6 种语言包（en / zh / zh-TW / ja / ko / es）与安全规则多语言目录：
+//   1. 6 份主语言包键集合与 en.json 100% 对称、值非空且 {{var}} 插值占位符集合一致
+//   2. 5 份非英文安全规则目录（guard.{zh,zh-TW,ja,ko,es}.json）键集合对称且值非空
+//   3. src/ 中静态引用与 DYNAMIC_ENUMS 展开键全部存在于 en.json
+//   4. en.json 中不存在未被引用的死键
 //
-// Exits with code 1 on any violation, so it can be wired into CI.
-//
-// Notes
-// - Dynamic keys built from template literals like  t(`foo.${x}`)  are
-//   resolved against DYNAMIC_ENUMS below — each pattern lists the enum
-//   values it can take, so we can expand+verify the full set. Patterns
-//   without an enum entry are reported as "skipped".
-// - This script is intentionally dependency-free so it runs anywhere Node 18+ is available.
+// 任意一项不通过即以退出码 1 退出，可直接接入 CI。
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -19,8 +14,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(__dirname, '..');
 const srcDir = join(webRoot, 'src');
+const LOCALES = ['en', 'zh', 'zh-TW', 'ja', 'ko', 'es'];
+const GUARD_LOCALES = ['zh', 'zh-TW', 'ja', 'ko', 'es'];
 const enPath = join(webRoot, 'src/i18n/en.json');
-const zhPath = join(webRoot, 'src/i18n/zh.json');
 
 // Dynamic template-literal patterns → list of enum values the variable(s)
 // can take. The pattern is the raw inside of the backticks, e.g.
@@ -121,7 +117,7 @@ const DYNAMIC_ENUMS = {
   // lowercased client-side. Keep in sync with the backend array.
   'usageLicense.tier.${_}': ['starter', 'growth', 'scale', 'enterprise', 'custom'],
   'analyticsCosts.range_${_}': ['24h', '7d', '30d', 'mtd'],
-  'analyticsCosts.group.${_}': ['model', 'user', 'cost_center', 'provider'],
+  'analyticsCosts.group.${_}': ['model', 'api_key', 'user', 'cost_center', 'provider'],
   'dashboard.range.${_}': ['24h', '7d', '30d'],
   'models.costPreview.${_}': ['input', 'output'],
   // Routing strategy / affinity / circuit-breaker enums — kept in
@@ -156,17 +152,22 @@ const GREEN = '\x1b[32m';
 const YELLOW = '\x1b[33m';
 const RESET = '\x1b[0m';
 
-function flatten(obj, prefix = '') {
-  const out = new Set();
+function flattenMap(obj, prefix = '', out = new Map()) {
   for (const [k, v] of Object.entries(obj)) {
     const path = prefix ? `${prefix}.${k}` : k;
     if (v && typeof v === 'object' && !Array.isArray(v)) {
-      for (const k2 of flatten(v, path)) out.add(k2);
+      flattenMap(v, path, out);
     } else {
-      out.add(path);
+      out.set(path, v);
     }
   }
   return out;
+}
+
+function extractPlaceholders(str) {
+  if (typeof str !== 'string') return [];
+  const matches = str.match(/\{\{[^}]+\}\}/g) || [];
+  return [...new Set(matches)].sort();
 }
 
 function walk(dir, exts = ['.ts', '.tsx']) {
@@ -217,31 +218,92 @@ function extractTKeys(file) {
 }
 
 // ---------------------------------------------------------------------------
-// Step 1: parity check
+// Step 1: 6 语言主包键对称、非空值与 {{var}} 插值占位符校验 + 安全规则目录校验
 // ---------------------------------------------------------------------------
 
 const en = JSON.parse(readFileSync(enPath, 'utf8'));
-const zh = JSON.parse(readFileSync(zhPath, 'utf8'));
-const enKeys = flatten(en);
-const zhKeys = flatten(zh);
-
-const missingInZh = [...enKeys].filter((k) => !zhKeys.has(k));
-const missingInEn = [...zhKeys].filter((k) => !enKeys.has(k));
+const enMap = flattenMap(en);
+const enKeys = new Set(enMap.keys());
 
 let failed = false;
 
-if (missingInZh.length > 0) {
-  console.error(`${RED}✗ Keys present in en.json but missing in zh.json:${RESET}`);
-  for (const k of missingInZh) console.error(`    ${k}`);
-  failed = true;
+for (const locale of LOCALES) {
+  const localePath = join(webRoot, `src/i18n/${locale}.json`);
+  const data = JSON.parse(readFileSync(localePath, 'utf8'));
+  const map = flattenMap(data);
+  const keys = new Set(map.keys());
+
+  const missing = [...enKeys].filter((k) => !keys.has(k));
+  const extra = [...keys].filter((k) => !enKeys.has(k));
+  const emptyVals = [];
+  const placeholderMismatches = [];
+
+  for (const [k, val] of map) {
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      emptyVals.push(k);
+      continue;
+    }
+    if (locale !== 'en' && enMap.has(k)) {
+      const expected = extractPlaceholders(enMap.get(k));
+      const actual = extractPlaceholders(val);
+      if (expected.join('|') !== actual.join('|')) {
+        placeholderMismatches.push({ key: k, expected, actual });
+      }
+    }
+  }
+
+  if (missing.length > 0) {
+    console.error(`${RED}✗ Keys present in en.json but missing in ${locale}.json:${RESET}`);
+    for (const k of missing) console.error(`    ${k}`);
+    failed = true;
+  }
+  if (extra.length > 0) {
+    console.error(`${RED}✗ Keys present in ${locale}.json but missing in en.json:${RESET}`);
+    for (const k of extra) console.error(`    ${k}`);
+    failed = true;
+  }
+  if (emptyVals.length > 0) {
+    console.error(`${RED}✗ Empty or non-string values in ${locale}.json:${RESET}`);
+    for (const k of emptyVals) console.error(`    ${k}`);
+    failed = true;
+  }
+  if (placeholderMismatches.length > 0) {
+    console.error(`${RED}✗ Placeholder mismatch in ${locale}.json:${RESET}`);
+    for (const { key, expected, actual } of placeholderMismatches) {
+      console.error(`    ${key}: expected [${expected.join(', ')}], got [${actual.join(', ')}]`);
+    }
+    failed = true;
+  }
 }
-if (missingInEn.length > 0) {
-  console.error(`${RED}✗ Keys present in zh.json but missing in en.json:${RESET}`);
-  for (const k of missingInEn) console.error(`    ${k}`);
-  failed = true;
+
+// 校验安全规则 5 份非英文目录与 guard.zh.json 键集合对称
+const baseGuardPath = join(webRoot, 'src/routes/gateway/security/guard.zh.json');
+const baseGuardMap = flattenMap(JSON.parse(readFileSync(baseGuardPath, 'utf8')));
+const baseGuardKeys = new Set(baseGuardMap.keys());
+
+for (const locale of GUARD_LOCALES) {
+  const guardPath = join(webRoot, `src/routes/gateway/security/guard.${locale}.json`);
+  const gMap = flattenMap(JSON.parse(readFileSync(guardPath, 'utf8')));
+  const gKeys = new Set(gMap.keys());
+  const missing = [...baseGuardKeys].filter((k) => !gKeys.has(k));
+  const extra = [...gKeys].filter((k) => !baseGuardKeys.has(k));
+  const emptyVals = [...gMap.entries()]
+    .filter(([, v]) => typeof v !== 'string' || v.trim().length === 0)
+    .map(([k]) => k);
+
+  if (missing.length > 0 || extra.length > 0 || emptyVals.length > 0) {
+    console.error(`${RED}✗ guard.${locale}.json parity check failed:${RESET}`);
+    for (const k of missing) console.error(`    missing: ${k}`);
+    for (const k of extra) console.error(`    extra: ${k}`);
+    for (const k of emptyVals) console.error(`    empty: ${k}`);
+    failed = true;
+  }
 }
+
 if (!failed) {
-  console.log(`${GREEN}✓${RESET} en/zh parity: ${enKeys.size} keys both sides`);
+  console.log(
+    `${GREEN}✓${RESET} ${LOCALES.length}-locale parity (${LOCALES.join('/')}): ${enKeys.size} keys & ${baseGuardKeys.size} guard entries`,
+  );
 }
 
 // ---------------------------------------------------------------------------

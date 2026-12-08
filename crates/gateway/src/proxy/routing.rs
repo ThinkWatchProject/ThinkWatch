@@ -143,7 +143,7 @@ async fn resolve_routing_config(
     (strategy, mode, ttl)
 }
 
-async fn resolve_breaker_config(state: &GatewayState) -> CircuitBreakerConfig {
+pub(super) async fn resolve_breaker_config(state: &GatewayState) -> CircuitBreakerConfig {
     CircuitBreakerConfig::load(&state.dynamic_config).await
 }
 
@@ -163,6 +163,10 @@ pub(super) struct SelectionCtx<'a> {
     /// the request carries some (see `super::sealed::decide`). Overrides
     /// the strategy and the affinity.
     pub(super) pin: Option<Pin>,
+    /// 条件路由规则指定的优先提供商名称集合。
+    pub(super) prefer_providers: Vec<String>,
+    /// 条件路由规则指定的排除提供商名称集合。
+    pub(super) exclude_providers: Vec<String>,
     pub(super) state: &'a GatewayState,
 }
 
@@ -171,6 +175,8 @@ pub(super) async fn build_selection_ctx<'a>(
     model_id: &'a str,
     user_id: Option<&'a str>,
     pin: Option<Pin>,
+    prefer_providers: Vec<String>,
+    exclude_providers: Vec<String>,
 ) -> SelectionCtx<'a> {
     let (strategy, affinity_mode, affinity_ttl_secs) =
         resolve_routing_config(state, model_id).await;
@@ -187,6 +193,8 @@ pub(super) async fn build_selection_ctx<'a>(
         breaker,
         fail_closed,
         pin,
+        prefer_providers,
+        exclude_providers,
         state,
     }
 }
@@ -229,7 +237,15 @@ async fn pick_with_strategy<'a>(
         // A provider that alone can read the history is asked even with
         // its breaker open: there is nowhere else to go.
         let broken = h.state == tw_breaker::State::Open && !matches!(ctx.pin, Some(Pin::Only(_)));
-        let excl = broken || tried.contains(&entry.provider_id) || capped.contains(&entry.route_id);
+        let ruled_out = !matches!(ctx.pin, Some(Pin::Only(_)))
+            && ctx
+                .exclude_providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&entry.provider_name));
+        let excl = broken
+            || ruled_out
+            || tried.contains(&entry.provider_id)
+            || capped.contains(&entry.route_id);
         excluded.push(excl);
         let success_rate = if h.total > 0 {
             Some((1.0 - h.error_pct / 100.0).clamp(0.0, 1.0))
@@ -245,6 +261,8 @@ async fn pick_with_strategy<'a>(
 
     let weights = strategy::compute_weights(ctx.strategy, &signals, ctx.latency_k);
     pin_to_holder(group, &mut excluded, ctx.pin);
+    apply_priority_tier(group, &mut excluded);
+    apply_provider_preferences(group, &mut excluded, &ctx.prefer_providers);
 
     // If affinity points to a still-eligible candidate, use it.
     if let Some(hit) = affinity {
@@ -309,6 +327,52 @@ fn pin_to_holder(group: &[&RouteEntry], excluded: &mut [bool], pin: Option<Pin>)
             *x = true;
         }
     }
+}
+
+/// 路由优先级分组：仅保留当前可用候选中 `priority` 最小（优先级最高）的一组。
+/// 当高优先级组全部熔断、达上限或失败被排除后，自动落入下一优先级组。
+pub fn apply_priority_tier(group: &[&RouteEntry], excluded: &mut [bool]) -> Option<u16> {
+    let best = group
+        .iter()
+        .zip(excluded.iter())
+        .filter(|(_, x)| !**x)
+        .map(|(e, _)| e.priority)
+        .min()?;
+    for (e, x) in group.iter().zip(excluded.iter_mut()) {
+        if !*x && e.priority > best {
+            *x = true;
+        }
+    }
+    Some(best)
+}
+
+/// 若条件路由规则指定了偏好提供商且当前可用候选中存在至少一条匹配的路由，则优先在这些路由中分流。
+pub fn apply_provider_preferences(
+    group: &[&RouteEntry],
+    excluded: &mut [bool],
+    prefer_providers: &[String],
+) -> bool {
+    if prefer_providers.is_empty() {
+        return false;
+    }
+    let has_preferred = group.iter().zip(excluded.iter()).any(|(e, x)| {
+        !*x && prefer_providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&e.provider_name))
+    });
+    if !has_preferred {
+        return false;
+    }
+    for (e, x) in group.iter().zip(excluded.iter_mut()) {
+        if !*x
+            && !prefer_providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&e.provider_name))
+        {
+            *x = true;
+        }
+    }
+    true
 }
 
 /// What the proxy handler needs back from a selection in order to
@@ -397,7 +461,8 @@ pub(crate) fn fails(error_tag: &str, status: i64) -> bool {
         | "PolicyBlocked"
         | "LocalRateLimited"
         | "SealedHistoryRefused"
-        | "SealedHistoryUnavailable" => false,
+        | "SealedHistoryUnavailable"
+        | "Aborted" => false,
         _ => true,
     }
 }
@@ -956,6 +1021,7 @@ mod tests {
             provider_name: "p".into(),
             upstream_model: None,
             weight: 100,
+            priority: 100,
             label: None,
             rpm_cap: None,
             tpm_cap: None,
@@ -996,6 +1062,36 @@ mod tests {
     fn sealed_refusals_and_refusing_up_front_do_not_count_against_the_route() {
         assert!(!fails("SealedHistoryRefused", 400));
         assert!(!fails("SealedHistoryUnavailable", 409));
+        assert!(!fails("Aborted", 499));
         assert!(fails("ProviderHttpError", 500));
+    }
+
+    #[test]
+    fn priority_tier_keeps_highest_available_and_falls_over_when_broken() {
+        let mut r1 = entry(Uuid::new_v4());
+        r1.priority = 10;
+        r1.provider_name = "primary-a".into();
+        let mut r2 = entry(Uuid::new_v4());
+        r2.priority = 10;
+        r2.provider_name = "primary-b".into();
+        let mut r3 = entry(Uuid::new_v4());
+        r3.priority = 50;
+        r3.provider_name = "backup".into();
+        let group = [&r1, &r2, &r3];
+
+        let mut excluded = [false, false, false];
+        assert_eq!(apply_priority_tier(&group, &mut excluded), Some(10));
+        assert_eq!(excluded, [false, false, true]);
+
+        assert!(apply_provider_preferences(
+            &group,
+            &mut excluded,
+            &["primary-b".into()]
+        ));
+        assert_eq!(excluded, [true, false, true]);
+
+        let mut excluded_down = [true, true, false];
+        assert_eq!(apply_priority_tier(&group, &mut excluded_down), Some(50));
+        assert_eq!(excluded_down, [true, true, false]);
     }
 }

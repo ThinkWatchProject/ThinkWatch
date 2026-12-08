@@ -310,7 +310,12 @@ export function ModelDetailSheet({
                               <tr key={r.id}>
                                 <td className="px-2 py-1.5">
                                   <div className="flex flex-col gap-0.5">
-                                    <span>{providerLabel(r.provider_id)}</span>
+                                    <div className="flex items-center gap-1.5">
+                                      <span>{providerLabel(r.provider_id)}</span>
+                                      <Badge variant="outline" className="px-1 py-0 font-mono text-[10px]">
+                                        P{r.priority ?? 100}
+                                      </Badge>
+                                    </div>
                                     {r.label && (
                                       <span className="text-[10px] text-muted-foreground italic">
                                         {r.label}

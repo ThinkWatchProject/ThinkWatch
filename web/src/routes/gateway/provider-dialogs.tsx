@@ -23,9 +23,9 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { toast } from 'sonner';
 import { ProviderAccountLogin, type AccountKind } from './provider-account-login';
-import type { Provider, TestResult } from './provider-types';
+import type { OAuthMeta, Provider, TestResult } from './provider-types';
 import { NetworkOptions, RequestOptions, SubscriptionQuotaPreview } from './provider-options';
-import { optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options-draft';
+import { hasCustomOptions, optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options-draft';
 import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
 import { ProviderPicker, ProviderPresetMark } from './provider-picker';
@@ -175,12 +175,187 @@ function TestConnectionButton({
   );
 }
 
+interface OAuthPayload {
+  clear?: boolean;
+  endpoint?: string;
+  refresh_token?: string;
+  access_token?: string;
+  client_id?: string;
+  client_secret?: string;
+  clear_client_secret?: boolean;
+  refresh_before?: string;
+}
+
+interface OAuthDraft {
+  endpoint: string;
+  refreshToken: string;
+  accessToken: string;
+  clientId: string;
+  clientSecret: string;
+  clearClientSecret: boolean;
+  refreshBefore: string;
+}
+
+function emptyOAuthDraft(): OAuthDraft {
+  return {
+    endpoint: '',
+    refreshToken: '',
+    accessToken: '',
+    clientId: '',
+    clientSecret: '',
+    clearClientSecret: false,
+    refreshBefore: '',
+  };
+}
+
+function oauthDraftFromMeta(meta?: OAuthMeta | null): OAuthDraft {
+  if (!meta) return emptyOAuthDraft();
+  return {
+    endpoint: meta.endpoint ?? '',
+    refreshToken: '',
+    accessToken: '',
+    clientId: meta.client_id ?? '',
+    clientSecret: '',
+    clearClientSecret: false,
+    refreshBefore: meta.refresh_before ?? '',
+  };
+}
+
+function isOAuthDraftMissing(draft: OAuthDraft, saved?: OAuthMeta | null): boolean {
+  if (!draft.endpoint.trim()) return true;
+  if (!draft.refreshToken.trim() && !saved?.has_refresh_token) return true;
+  return false;
+}
+
+function isOAuthDraftDirty(draft: OAuthDraft, saved?: OAuthMeta | null): boolean {
+  if (!saved) return true;
+  return draft.endpoint.trim() !== (saved.endpoint ?? '')
+    || Boolean(draft.refreshToken.trim())
+    || Boolean(draft.accessToken.trim())
+    || draft.clientId.trim() !== (saved.client_id ?? '')
+    || Boolean(draft.clientSecret.trim())
+    || draft.clearClientSecret
+    || draft.refreshBefore.trim() !== (saved.refresh_before ?? '');
+}
+
+function buildOAuthPayload(draft: OAuthDraft): OAuthPayload {
+  return {
+    endpoint: draft.endpoint.trim(),
+    ...(draft.refreshToken.trim() ? { refresh_token: draft.refreshToken.trim() } : {}),
+    ...(draft.accessToken.trim() ? { access_token: draft.accessToken.trim() } : {}),
+    ...(draft.clientId.trim() ? { client_id: draft.clientId.trim() } : {}),
+    ...(draft.clientSecret.trim() ? { client_secret: draft.clientSecret.trim() } : {}),
+    ...(draft.clearClientSecret ? { clear_client_secret: true } : {}),
+    ...(draft.refreshBefore.trim() ? { refresh_before: draft.refreshBefore.trim() } : {}),
+  };
+}
+
+function OAuthFields({
+  id,
+  draft,
+  savedMeta,
+  onChange,
+}: {
+  id: string;
+  draft: OAuthDraft;
+  savedMeta?: OAuthMeta | null;
+  onChange: (next: OAuthDraft) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-3 rounded-md border p-3 sm:col-span-2 sm:grid-cols-2">
+      {savedMeta?.needs_login && (
+        <Alert variant="destructive" className="sm:col-span-2">
+          <AlertCircle className="h-4 w-4" />
+          <AlertDescription>
+            {savedMeta.last_error
+              ? `${t('providers.oauthNeedsReauth')}: ${savedMeta.last_error}`
+              : t('providers.oauthNeedsReauth')}
+          </AlertDescription>
+        </Alert>
+      )}
+      <div className="space-y-1.5 sm:col-span-2">
+        <Label htmlFor={`${id}-oauth-endpoint`}>{t('providers.oauthEndpoint')}</Label>
+        <Input
+          id={`${id}-oauth-endpoint`}
+          value={draft.endpoint}
+          placeholder="https://auth.example.com/oauth/token"
+          onChange={(e) => onChange({ ...draft, endpoint: e.target.value })}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${id}-oauth-refresh`}>{t('providers.oauthRefreshToken')}</Label>
+        <Input
+          id={`${id}-oauth-refresh`}
+          type="password"
+          autoComplete="off"
+          value={draft.refreshToken}
+          placeholder={savedMeta?.has_refresh_token ? t('providers.headerValueStored') : t('providers.oauthRefreshTokenPlaceholder')}
+          onChange={(e) => onChange({ ...draft, refreshToken: e.target.value })}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${id}-oauth-access`}>{t('providers.oauthAccessToken')}</Label>
+        <Input
+          id={`${id}-oauth-access`}
+          type="password"
+          autoComplete="off"
+          value={draft.accessToken}
+          placeholder={t('providers.oauthOptionalPlaceholder')}
+          onChange={(e) => onChange({ ...draft, accessToken: e.target.value })}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${id}-oauth-client-id`}>{t('providers.oauthClientId')}</Label>
+        <Input
+          id={`${id}-oauth-client-id`}
+          value={draft.clientId}
+          placeholder={t('providers.oauthOptionalPlaceholder')}
+          onChange={(e) => onChange({ ...draft, clientId: e.target.value })}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${id}-oauth-client-secret`}>{t('providers.oauthClientSecret')}</Label>
+        <Input
+          id={`${id}-oauth-client-secret`}
+          type="password"
+          autoComplete="off"
+          disabled={draft.clearClientSecret}
+          value={draft.clientSecret}
+          placeholder={savedMeta?.has_client_secret ? t('providers.headerValueStored') : t('providers.oauthOptionalPlaceholder')}
+          onChange={(e) => onChange({ ...draft, clientSecret: e.target.value })}
+        />
+        {savedMeta?.has_client_secret && (
+          <label className="flex items-center gap-2 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={draft.clearClientSecret}
+              onChange={(e) => onChange({ ...draft, clearClientSecret: e.target.checked, clientSecret: '' })}
+            />
+            {t('providers.oauthClearClientSecret')}
+          </label>
+        )}
+      </div>
+      <div className="space-y-1.5 sm:col-span-2">
+        <Label htmlFor={`${id}-oauth-refresh-before`}>{t('providers.oauthRefreshBefore')}</Label>
+        <Input
+          id={`${id}-oauth-refresh-before`}
+          value={draft.refreshBefore}
+          placeholder="5m"
+          onChange={(e) => onChange({ ...draft, refreshBefore: e.target.value })}
+        />
+      </div>
+    </div>
+  );
+}
+
 interface TestRequest {
   provider_type: string;
   base_url: string;
   headers: [string, string][];
   /** Bedrock access keys, as the create request carries them. */
   config?: ProviderConnectionConfig;
+  oauth?: OAuthPayload;
   /**
    * Set when testing an already-saved provider: the server fills any
    * blank header value, and access keys the request has none of, from
@@ -279,6 +454,8 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   const [awsAccessKeyId, setAwsAccessKeyId] = useState('');
   const [awsSecretKey, setAwsSecretKey] = useState('');
   const [awsSessionToken, setAwsSessionToken] = useState('');
+  const [useOAuth, setUseOAuth] = useState(false);
+  const [oauthDraft, setOAuthDraft] = useState<OAuthDraft>(() => emptyOAuthDraft());
   const [optionsForm, setOptionsForm] = useState(() => optionsDraft());
   const [minSpeedRate, setMinSpeedRate] = useState('');
   const [minSpeedWindow, setMinSpeedWindow] = useState(String(DEFAULT_MIN_SPEED_WINDOW_SECS));
@@ -288,8 +465,10 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
   const accountKind: AccountKind | null = chatgpt ? 'chatgpt' : zaiAccount ? zaiSite : null;
+  const supportsOAuth = (preset.auth as readonly string[]).includes('oauth');
+  const oauthEnabled = supportsOAuth && useOAuth;
   const providerType = chatgpt ? 'chatgpt' : providerTypeFor(preset, protocol);
-  const apiKeyHeader = 'keyHeader' in preset ? preset.keyHeader : apiKeyHeaderFor(providerType, bedrockAuthMode === 'apikey');
+  const apiKeyHeader = oauthEnabled ? null : ('keyHeader' in preset ? preset.keyHeader : apiKeyHeaderFor(providerType, bedrockAuthMode === 'apikey'));
   const defaultAddress = 'defaultRegion' in preset ? preset.defaultRegion
     : 'sites' in preset ? preset.sites[zaiSite]
     : preset.baseUrl;
@@ -320,7 +499,7 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   });
   const config: ProviderConnectionConfig = {
     ...awsKeys,
-    ...(options && (options.proxy || options.max_concurrent || options.limits.length || options.forward_client_identity || Object.keys(options.extra_body).length || options.balance !== 'auto')
+    ...(options && hasCustomOptions(options)
       ? { options }
       : {}),
     ...(preset.id !== 'openai' && preset.id !== 'bedrock' ? { preset: preset.id } : {}),
@@ -332,9 +511,11 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
   // Until the chosen credential is filled in, a Bedrock test would be
   // signed with the instance role, and fail over something this form
   // never asked for.
-  const keyRequired = !accountKind && apiKeyHeader !== null && preset.key === 'required';
+  const keyRequired = !accountKind && !oauthEnabled && apiKeyHeader !== null && preset.key === 'required';
   const keyValue = apiKeyHeader ? unwrapAuthValue(apiKeyHeader, headers.find(([k]) => k === apiKeyHeader)?.[1] ?? '') : '';
-  const credentialMissing = (accountKind !== null && !accountLoginId) || (keyRequired && !keyValue.trim())
+  const credentialMissing = (accountKind !== null && !accountLoginId)
+    || (oauthEnabled && isOAuthDraftMissing(oauthDraft, undefined))
+    || (keyRequired && !keyValue.trim())
     || (providerType === 'bedrock' && bedrockAuthMode === 'aksk' && (!awsAccessKeyId || !awsSecretKey));
 
   const changeBedrockAuthMode = (mode: BedrockAuthMode) => {
@@ -360,6 +541,8 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
     setAwsAccessKeyId('');
     setAwsSecretKey('');
     setAwsSessionToken('');
+    setUseOAuth(false);
+    setOAuthDraft(emptyOAuthDraft());
     setMinSpeedRate('');
     setMinSpeedWindow(String(DEFAULT_MIN_SPEED_WINDOW_SECS));
     setFormError('');
@@ -404,7 +587,10 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
         display_name: displayName,
         provider_type: providerType,
         base_url: chatgpt ? '' : effectiveBaseUrl,
-        headers: (chatgpt ? [] : headers).filter(([k]) => k.trim() && (!zaiAccount || k !== apiKeyHeader)).map(([k, v]) => ({ key: k, value: v })),
+        headers: (chatgpt ? [] : headers)
+          .filter(([k]) => k.trim() && (!zaiAccount || k !== apiKeyHeader) && (!oauthEnabled || k.toLowerCase() !== 'authorization'))
+          .map(([k, v]) => ({ key: k, value: v })),
+        ...(oauthEnabled ? { oauth: buildOAuthPayload(oauthDraft) } : {}),
         ...(connectionConfig ? { config: connectionConfig } : {}),
         ...(accountLoginId ? { account_login_id: accountLoginId } : {}),
         ...minSpeed,
@@ -535,6 +721,24 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
                         </Select>
                       </div>
                     )}
+                    {supportsOAuth && (
+                      <div className="space-y-2">
+                        <Label htmlFor="prov-custom-auth">{t('providers.awsAuthMode')}</Label>
+                        <Select value={useOAuth ? 'oauth' : 'key'} onValueChange={(value) => {
+                          setUseOAuth(value === 'oauth');
+                          setTestResult(null);
+                        }}>
+                          <SelectTrigger id="prov-custom-auth"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
+                            <SelectItem value="oauth">{t('providers.oauthAuth')}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+                    {oauthEnabled && (
+                      <OAuthFields id="prov" draft={oauthDraft} onChange={setOAuthDraft} />
+                    )}
                     {accountKind && open && (
                       <div className="sm:col-span-2">
                         <ProviderAccountLogin key={accountKind} kind={accountKind} proxy={optionsForm.proxy} onAuthorized={setAccountLoginId} />
@@ -655,7 +859,14 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
                 testing={testing}
                 disabled={testing || submitting || !options || !effectiveBaseUrl || credentialMissing}
                 onClick={() => handleTestConnection(
-                  { provider_type: providerType, base_url: effectiveBaseUrl, headers, config: connectionConfig, ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}) },
+                  {
+                    provider_type: providerType,
+                    base_url: effectiveBaseUrl,
+                    headers: oauthEnabled ? headers.filter(([k]) => k.toLowerCase() !== 'authorization') : headers,
+                    config: connectionConfig,
+                    ...(oauthEnabled ? { oauth: buildOAuthPayload(oauthDraft) } : {}),
+                    ...(optionsForm.proxy ? { proxy: optionsForm.proxy } : {}),
+                  },
                   setTesting,
                   setTestResult,
                 )}
@@ -704,6 +915,8 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
   const [editAwsSecret, setEditAwsSecret] = useState('');
   const [editAwsToken, setEditAwsToken] = useState('');
   const [removeAwsToken, setRemoveAwsToken] = useState(false);
+  const [editUseOAuth, setEditUseOAuth] = useState(false);
+  const [editOAuthDraft, setEditOAuthDraft] = useState<OAuthDraft>(() => emptyOAuthDraft());
   const [editStoredKeys, setEditStoredKeys] = useState<Set<string>>(new Set());
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState('');
@@ -743,6 +956,8 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
       setEditAwsSecret('');
       setEditAwsToken('');
       setRemoveAwsToken(false);
+      setEditUseOAuth(Boolean(provider.config_json?.oauth_meta));
+      setEditOAuthDraft(oauthDraftFromMeta(provider.config_json?.oauth_meta));
       setEditHeaders(
         existing.map(h => [h.key, typeof h.value === 'string' ? h.value : ''] as [string, string]),
       );
@@ -797,8 +1012,21 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
         }
         : undefined;
 
+  const savedOAuthMeta = provider?.config_json?.oauth_meta;
+  const savedPreset = PROVIDER_PRESETS.find((preset) => preset.id === provider?.config_json?.preset);
+  const canUseOAuth = !accountKind && type !== 'bedrock' && (savedPreset?.id === 'custom' || type === 'custom' || Boolean(savedOAuthMeta));
+  const oauthActive = canUseOAuth && editUseOAuth;
+  const oauthMissing = oauthActive && isOAuthDraftMissing(editOAuthDraft, savedOAuthMeta);
+  const editOAuthPayload: OAuthPayload | undefined = !canUseOAuth
+    ? undefined
+    : oauthActive
+      ? (isOAuthDraftDirty(editOAuthDraft, savedOAuthMeta) ? buildOAuthPayload(editOAuthDraft) : undefined)
+      : savedOAuthMeta
+        ? { clear: true }
+        : undefined;
+
   const handleEdit = async () => {
-    if (!provider || !minSpeed || !options || bedrockMissing) return;
+    if (!provider || !minSpeed || !options || bedrockMissing || oauthMissing) return;
     setEditError('');
     setEditSaving(true);
     try {
@@ -806,11 +1034,14 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
         display_name: editDisplayName,
         base_url: editBaseUrl,
         ...(editBedrockAuth ? { bedrock_auth: editBedrockAuth } : {}),
+        ...(editOAuthPayload ? { oauth: editOAuthPayload } : {}),
         ...(JSON.stringify(options) !== JSON.stringify(providerOptions(optionsDraft(provider.config_json?.options))) ? { options } : {}),
         ...(editProtocol !== (provider.config_json?.upstream_protocol ?? '')
           ? { upstream_protocol: editProtocol || null }
           : {}),
-        headers: editHeaders.filter(([k]) => k.trim()).map(([k, v]) => ({ key: k, value: v })),
+        headers: editHeaders
+          .filter(([k]) => k.trim() && (!oauthActive || k.toLowerCase() !== 'authorization'))
+          .map(([k, v]) => ({ key: k, value: v })),
         ...(accountLoginId ? { account_login_id: accountLoginId } : {}),
         ...minSpeed,
       });
@@ -829,8 +1060,8 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
     onOpenChange(value);
   };
   // A Bedrock provider has an API key when it sends `Authorization`.
-  const savedPreset = PROVIDER_PRESETS.find((preset) => preset.id === provider?.config_json?.preset);
-  const defaultKeyHeader = savedPreset && 'keyHeader' in savedPreset ? savedPreset.keyHeader
+  const defaultKeyHeader = oauthActive ? null
+    : savedPreset && 'keyHeader' in savedPreset ? savedPreset.keyHeader
     : type === 'bedrock' && editBedrockMode === 'apikey'
       ? bedrockBearerHeader
       : apiKeyHeaderFor(type, false);
@@ -860,7 +1091,14 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
                 {accountKind && open && provider ? (
                   <div className="space-y-2 sm:col-span-2">
                     <Label>{t(isChatgpt ? 'providers.chatgptAccount' : 'providers.zaiAccount')}</Label>
-                    <ProviderAccountLogin key={provider.id} kind={accountKind} providerId={provider.id} proxy={optionsForm.proxy} onAuthorized={setAccountLoginId} />
+                    <ProviderAccountLogin
+                      key={provider.id}
+                      kind={accountKind}
+                      providerId={provider.id}
+                      proxy={optionsForm.proxy}
+                      accountMeta={provider.config_json?.account_meta}
+                      onAuthorized={setAccountLoginId}
+                    />
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -918,6 +1156,29 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
                     </Select>
                   </div>
                 )}
+                {canUseOAuth && (
+                  <div className="space-y-2">
+                    <Label htmlFor="edit-prov-custom-auth">{t('providers.awsAuthMode')}</Label>
+                    <Select value={editUseOAuth ? 'oauth' : 'key'} onValueChange={(value) => {
+                      setEditUseOAuth(value === 'oauth');
+                      setTestResult(null);
+                    }}>
+                      <SelectTrigger id="edit-prov-custom-auth"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
+                        <SelectItem value="oauth">{t('providers.oauthAuth')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {oauthActive && (
+                  <OAuthFields
+                    id="edit-prov"
+                    draft={editOAuthDraft}
+                    savedMeta={savedOAuthMeta}
+                    onChange={setEditOAuthDraft}
+                  />
+                )}
                 {apiKeyHeader && !accountKind && (
                   <div className="space-y-2">
                     <Label htmlFor="edit-prov-apikey">{t('providers.apiKey')}</Label>
@@ -957,7 +1218,30 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
                     }}
                     presets={headerPresets(t)}
                   >
-                    {apiKeyHeader && !accountKind && (keyValue || keyStored) && (
+                    {canUseOAuth && (
+                  <div className="space-y-2">
+                    <Label htmlFor="edit-prov-custom-auth">{t('providers.awsAuthMode')}</Label>
+                    <Select value={editUseOAuth ? 'oauth' : 'key'} onValueChange={(value) => {
+                      setEditUseOAuth(value === 'oauth');
+                      setTestResult(null);
+                    }}>
+                      <SelectTrigger id="edit-prov-custom-auth"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="key">{t('providers.apiKey')}</SelectItem>
+                        <SelectItem value="oauth">{t('providers.oauthAuth')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {oauthActive && (
+                  <OAuthFields
+                    id="edit-prov"
+                    draft={editOAuthDraft}
+                    savedMeta={savedOAuthMeta}
+                    onChange={setEditOAuthDraft}
+                  />
+                )}
+                {apiKeyHeader && !accountKind && (keyValue || keyStored) && (
                       <ApiKeyHeaderPreview header={apiKeyHeader} saved={!keyValue} />
                     )}
                   </HeaderEditor>
@@ -978,7 +1262,7 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
                 />
               </NetworkOptions>
               {provider && (accountKind || provider.config_json?.preset === 'zai') && (
-                <SubscriptionQuotaPreview key={provider.id} providerId={provider.id} />
+                <SubscriptionQuotaPreview key={provider.id} providerId={provider.id} isChatgpt={isChatgpt} />
               )}
             </aside>
           </div>
@@ -1000,21 +1284,22 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
               dialog: the server signs the test with the stored ones. */}
           <TestConnectionButton
             testing={testing}
-            disabled={testing || !editBaseUrl || bedrockMissing}
+            disabled={testing || !editBaseUrl || bedrockMissing || oauthMissing}
             onClick={() => handleTestConnection(
               {
                 provider_type: provider!.provider_type,
                 base_url: editBaseUrl,
-                headers: editHeaders,
+                headers: oauthActive ? editHeaders.filter(([k]) => k.toLowerCase() !== 'authorization') : editHeaders,
                 provider_id: provider!.id,
                 ...(testAwsConfig ? { config: testAwsConfig } : {}),
+                ...(oauthActive ? { oauth: buildOAuthPayload(editOAuthDraft) } : savedOAuthMeta ? { oauth: { clear: true } } : {}),
                 ...(optionsForm.proxy !== (provider?.config_json?.options?.proxy ?? null) ? { proxy: optionsForm.proxy } : {}),
               },
               setTesting,
               setTestResult,
             )}
           />
-          <Button onClick={handleEdit} disabled={editSaving || !minSpeed || !options || bedrockMissing}>
+          <Button onClick={handleEdit} disabled={editSaving || !minSpeed || !options || bedrockMissing || oauthMissing}>
             {editSaving ? t('common.loading') : t('common.save')}
           </Button>
         </DialogFooter>

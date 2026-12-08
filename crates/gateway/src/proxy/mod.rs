@@ -57,6 +57,7 @@ pub use identity::limits_for_ai_gateway;
 pub use model_discovery::ModelDiscovery;
 pub use models::{list_codex_models_handler, list_gemini_models_handler, list_models_handler};
 pub use responses_ws::proxy_responses_ws;
+pub use routing::{apply_priority_tier, apply_provider_preferences};
 pub use web_tools::{HostedWebRuntime, HostedWebSettings};
 
 /// How long the gateway port gives a handler to produce its response
@@ -120,6 +121,8 @@ pub struct GatewayState {
     /// strategy's weight calculation. Backed by Redis so all gateway
     /// replicas share the same view. See `crate::health` for details.
     pub health: Arc<HealthTracker>,
+    /// 跨副本在途请求注册表，支持控制台在线中止单个请求或整个会话。
+    pub in_flight: Arc<crate::in_flight::InFlightRegistry>,
     /// Body-offload store for the audit pipeline. Oversize request /
     /// response bodies get uploaded to S3-compatible storage instead
     /// of landing inline in CH; the audit row stores an `s3://...`

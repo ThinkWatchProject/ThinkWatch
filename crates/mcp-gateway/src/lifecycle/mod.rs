@@ -309,6 +309,9 @@ fn response_for_hooks(invoked: &Invoked<McpSurface>, deps: &McpPostInvokeDeps) -
                         StreamOutcome::ClientCancelled => {
                             "Client cancelled before upstream replied".to_string()
                         }
+                        StreamOutcome::Aborted => {
+                            "Request was aborted by an administrator".to_string()
+                        }
                     };
                     err_response(deps.original_request_id.clone(), INTERNAL_ERROR, msg)
                 },
