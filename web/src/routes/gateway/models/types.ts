@@ -106,6 +106,8 @@ export interface RouteHealthEntry {
   provider_name: string;
   upstream_model: string;
   weight: number;
+  /// 路由优先级分组（1–1000，数值越小优先级越高，默认 100）。
+  priority?: number;
   enabled: boolean;
   health: RouteHealth;
 }
@@ -131,6 +133,8 @@ export interface RouteRow {
   provider_name: string;
   upstream_model: string;
   weight: number;
+  /// 路由优先级分组（1–1000，数值越小优先级越高，默认 100）。
+  priority?: number;
   enabled: boolean;
   /// Optional human-readable identifier shown in the route table
   /// (e.g. "EU-primary"). Null when admin hasn't set one.
@@ -176,6 +180,7 @@ export interface ModelFormState {
 export interface RouteFormState {
   provider_id: string;
   upstream_model: string;
+  priority: string;
   enabled: boolean;
   /// Optional human-readable identifier — surfaced in the route table.
   label: string;
@@ -204,6 +209,7 @@ export const emptyModelForm: ModelFormState = {
 export const emptyRouteForm: RouteFormState = {
   provider_id: '',
   upstream_model: '',
+  priority: '100',
   enabled: true,
   label: '',
   notes: '',

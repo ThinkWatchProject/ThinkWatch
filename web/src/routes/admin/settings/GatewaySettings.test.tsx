@@ -61,7 +61,7 @@ it('edits model aliases and provider capabilities using controls', async () => {
   await user.click(screen.getByRole('button', { name: 'Add alias' }));
   await user.type(screen.getByRole('textbox', { name: 'Alias name' }), 'fast');
   await waitFor(() => expect(api).toHaveBeenCalledWith('/api/admin/models/ids', expect.anything()));
-  await user.click(screen.getByRole('combobox', { name: 'Target model' }));
+  await user.click(screen.getByRole('combobox', { name: 'Target models' }));
   await user.click(await screen.findByRole('option', { name: 'coding' }));
   await user.click(screen.getByRole('checkbox', { name: 'Hide the original in model lists' }));
 
@@ -75,7 +75,7 @@ it('edits model aliases and provider capabilities using controls', async () => {
   await user.click(screen.getByRole('button', { name: 'Save' }));
 
   await waitFor(() => expect(persist).toHaveBeenCalledWith({
-    aliases: { fast: { target: 'coding', hide_original: true } },
+    aliases: { fast: { targets: ['coding'], hide_original: true } },
     profiles: { 'provider-id': { 'upstream-code': { context_window: 128000 } } },
   }));
 });
@@ -106,10 +106,10 @@ it('tests the saved search settings and shows sources, warnings, and failures', 
 
 it('keeps stale alias edits until the administrator chooses to load the latest settings', async () => {
   const persist = vi.fn().mockRejectedValue(Object.assign(new Error('Conflict'), { status: 409 }));
-  const loadLatest = vi.fn().mockResolvedValue({ aliases: { newer: { target: 'coding' } } });
+  const loadLatest = vi.fn().mockResolvedValue({ aliases: { newer: { targets: ['coding'] } } });
   vi.mocked(api).mockResolvedValue([{ model_id: 'coding' }]);
   const user = userEvent.setup();
-  renderWithQueryClient(<ModelDiscoverySettings initial={{ aliases: { fast: { target: 'coding' } } }}
+  renderWithQueryClient(<ModelDiscoverySettings initial={{ aliases: { fast: { targets: ['coding'] } } }}
     persist={persist} loadLatest={loadLatest} />);
 
   const name = screen.getByRole('textbox', { name: 'Alias name' });
@@ -122,4 +122,26 @@ it('keeps stale alias edits until the administrator chooses to load the latest s
   expect(loadLatest).not.toHaveBeenCalled();
   await user.click(screen.getByRole('button', { name: 'Discard edits and load latest' }));
   await waitFor(() => expect(screen.getByRole('textbox', { name: 'Alias name' })).toHaveValue('newer'));
+});
+
+it('offers managed outbound proxies for hosted web tools', async () => {
+  const persist = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(api).mockImplementation(async (url) => {
+    if (url === '/api/admin/providers/proxies') return ['corp-socks'];
+    return { data: [], total: 0 };
+  });
+  const user = userEvent.setup();
+  renderWithQueryClient(
+    <HostedWebSettings initial={{ execution: { mode: 'core' }, enabled_lineages: ['key'] }} persist={persist} />,
+  );
+
+  await user.click(screen.getByText('Advanced options'));
+  await waitFor(() => expect(api).toHaveBeenCalledWith('/api/admin/providers/proxies', expect.anything()));
+  await user.click(screen.getByRole('combobox', { name: 'Outbound connection' }));
+  await user.click(await screen.findByRole('option', { name: 'corp-socks' }));
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+
+  await waitFor(() => expect(persist).toHaveBeenCalledWith(expect.objectContaining({
+    execution: expect.objectContaining({ proxy: 'corp-socks' }),
+  })));
 });

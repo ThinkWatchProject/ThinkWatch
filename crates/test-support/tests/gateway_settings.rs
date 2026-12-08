@@ -47,7 +47,7 @@ async fn concurrent_gateway_saves_detect_conflicts_and_reject_invalid_aliases() 
     let settings = "/api/admin/settings";
 
     for (name, target, message) in [
-        (MODEL, MODEL, "Aliases require exact model IDs"),
+        (MODEL, MODEL, "Alias targets require exact model IDs"),
         (MODEL, "missing-model", "conflicts with an existing model"),
         ("friendly", "missing-model", "has no active route"),
         (
@@ -57,15 +57,15 @@ async fn concurrent_gateway_saves_detect_conflicts_and_reject_invalid_aliases() 
         ),
     ] {
         let result = first
-            .patch(settings, json!({"settings":{DISCOVERY:{"aliases":{name:{"target":target}}}},"expected":{DISCOVERY:{}}}))
+            .patch(settings, json!({"settings":{DISCOVERY:{"aliases":{name:{"targets":[target]}}}},"expected":{DISCOVERY:{}}}))
             .await
             .unwrap();
         result.assert_status(400);
         assert!(result.text().contains(message), "{}", result.text());
     }
 
-    let change_a = json!({"settings":{DISCOVERY:{"aliases":{"fast":{"target":MODEL}}}},"expected":{DISCOVERY:{}}});
-    let change_b = json!({"settings":{DISCOVERY:{"aliases":{"code":{"target":MODEL}}}},"expected":{DISCOVERY:{}}});
+    let change_a = json!({"settings":{DISCOVERY:{"aliases":{"fast":{"targets":[MODEL]}}}},"expected":{DISCOVERY:{}}});
+    let change_b = json!({"settings":{DISCOVERY:{"aliases":{"code":{"targets":[MODEL]}}}},"expected":{DISCOVERY:{}}});
     let (a, b) = tokio::join!(
         first.patch(settings, change_a),
         second.patch(settings, change_b)
@@ -84,7 +84,7 @@ async fn concurrent_gateway_saves_detect_conflicts_and_reject_invalid_aliases() 
         .fetch_one(&app.db)
         .await
         .unwrap();
-    assert_eq!(saved, json!({"aliases":{winning_name:{"target":MODEL}}}));
+    assert_eq!(saved, json!({"aliases":{winning_name:{"targets":[MODEL]}}}));
 
     let models: Json = gw
         .get("/v1/models")

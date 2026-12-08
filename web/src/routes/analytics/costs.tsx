@@ -1,6 +1,7 @@
 import { useCallback, useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
+import { useNavigate, useSearch } from '@tanstack/react-router';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -23,7 +24,9 @@ import {
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 import { useTeams } from '@/hooks/use-teams';
+import { useAnalyticsKeys } from '@/hooks/use-analytics-keys';
 import { TeamFilter } from '@/components/filters/team-filter';
+import { ApiKeyFilter } from '@/components/filters/api-key-filter';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
@@ -48,8 +51,8 @@ interface CostRow {
   total_cost: string;
 }
 
-type CostDimension = 'model' | 'user' | 'cost_center' | 'provider';
-const DIMENSION_OPTIONS: readonly CostDimension[] = ['model', 'user', 'cost_center', 'provider'] as const;
+type CostDimension = 'model' | 'api_key' | 'user' | 'cost_center' | 'provider';
+const DIMENSION_OPTIONS: readonly CostDimension[] = ['model', 'api_key', 'user', 'cost_center', 'provider'] as const;
 const MAX_DIMENSIONS = 2;
 
 // `var(--color-cost)` resolves through ChartContainer to `var(--chart-2)`
@@ -80,12 +83,14 @@ function getDimensionValue(row: CostRow, dim: CostDimension): string {
 /** Query string for `/api/analytics/costs`; `extra` adds export-only params. */
 function costsQueryString(
   teamId: string,
+  apiKeyId: string,
   dimensions: CostDimension[],
   range: TimeRange,
   extra?: Record<string, string>,
 ): string {
   const params = new URLSearchParams();
   if (teamId) params.set('team_id', teamId);
+  if (apiKeyId) params.set('api_key_id', apiKeyId);
   params.set('group_by', dimensions.join(','));
   if (range !== 'mtd') params.set('range', range);
   if (extra) for (const [k, v] of Object.entries(extra)) params.set(k, v);
@@ -93,35 +98,79 @@ function costsQueryString(
   return qs ? `?${qs}` : '';
 }
 
+function parseGroupByParam(raw: string | undefined): CostDimension[] {
+  if (!raw) return ['model'];
+  const parsed = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s): s is CostDimension => (DIMENSION_OPTIONS as readonly string[]).includes(s));
+  const unique = [...new Set(parsed)].slice(0, MAX_DIMENSIONS);
+  return unique.length > 0 ? unique : ['model'];
+}
+
 const NO_COST_ROWS: CostRow[] = [];
 const NO_COST_STATS: CostStats = { total_cost_mtd: '0', budget_usage_pct: null };
 
 export function CostsPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const search = useSearch({ from: '/analytics/costs' });
 
-  // Team filter
+  // Team & API Key 筛选
   const { teams } = useTeams();
   const [selectedTeam, setSelectedTeam] = useState<string>('');
-  const [selectedDimensions, setSelectedDimensions] = useState<CostDimension[]>(['model']);
-  const [timeRange, setTimeRange] = useState<TimeRange>('mtd');
+  const selectedApiKey = search.api_key_id ?? '';
+  const selectedDimensions = useMemo(() => parseGroupByParam(search.group_by), [search.group_by]);
+  const timeRange: TimeRange = search.range ?? 'mtd';
   const [exporting, setExporting] = useState(false);
+  const { keys: analyticsKeys } = useAnalyticsKeys(selectedTeam);
 
   const isSingleDimension = selectedDimensions.length === 1;
 
-  const toggleDimension = useCallback((dim: CostDimension) => {
-    setSelectedDimensions((prev) => {
-      if (prev.includes(dim)) {
-        // Don't allow deselecting the last dimension
-        if (prev.length === 1) return prev;
-        return prev.filter((d) => d !== dim);
+  const updateSearch = useCallback(
+    (patch: { api_key_id?: string; range?: TimeRange; dimensions?: CostDimension[] }) => {
+      const nextKey = patch.api_key_id !== undefined ? patch.api_key_id : selectedApiKey;
+      const nextRange = patch.range ?? timeRange;
+      const nextDims = patch.dimensions ?? selectedDimensions;
+      const groupByStr = nextDims.join(',');
+      void navigate({
+        to: '/analytics/costs',
+        search: {
+          ...(nextKey ? { api_key_id: nextKey } : {}),
+          ...(nextRange !== 'mtd' ? { range: nextRange } : {}),
+          ...(groupByStr !== 'model' ? { group_by: groupByStr } : {}),
+        },
+        replace: true,
+      });
+    },
+    [navigate, selectedApiKey, selectedDimensions, timeRange],
+  );
+
+  const setSelectedApiKey = useCallback(
+    (apiKeyId: string) => updateSearch({ api_key_id: apiKeyId }),
+    [updateSearch],
+  );
+
+  const setTimeRange = useCallback(
+    (nextRange: TimeRange) => updateSearch({ range: nextRange }),
+    [updateSearch],
+  );
+
+  const toggleDimension = useCallback(
+    (dim: CostDimension) => {
+      let next: CostDimension[];
+      if (selectedDimensions.includes(dim)) {
+        if (selectedDimensions.length === 1) return;
+        next = selectedDimensions.filter((d) => d !== dim);
+      } else if (selectedDimensions.length >= MAX_DIMENSIONS) {
+        next = [selectedDimensions[0], dim];
+      } else {
+        next = [...selectedDimensions, dim];
       }
-      if (prev.length >= MAX_DIMENSIONS) {
-        // Replace the second dimension
-        return [prev[0], dim];
-      }
-      return [...prev, dim];
-    });
-  }, []);
+      updateSearch({ dimensions: next });
+    },
+    [selectedDimensions, updateSearch],
+  );
 
   // Each filter combination is its own cache entry, so rapid toggling
   // (e.g. clicking time-range chips fast) can never let a stale response
@@ -130,16 +179,16 @@ export function CostsPage() {
     queryKey: [
       'analytics',
       'costs',
-      { team_id: selectedTeam, group_by: selectedDimensions, range: timeRange },
+      { team_id: selectedTeam, api_key_id: selectedApiKey, group_by: selectedDimensions, range: timeRange },
     ],
     queryFn: ({ signal }) =>
       api<{ items: CostRow[]; total: { request_count: number; input_tokens: number; output_tokens: number; total_cost: string } }>(
-        `/api/analytics/costs${costsQueryString(selectedTeam, selectedDimensions, timeRange)}`,
+        `/api/analytics/costs${costsQueryString(selectedTeam, selectedApiKey, selectedDimensions, timeRange)}`,
         { signal },
       ),
   });
   const statsQuery = useQuery({
-    queryKey: ['analytics', 'costs', 'stats', { team_id: selectedTeam, range: timeRange }],
+    queryKey: ['analytics', 'costs', 'stats', { team_id: selectedTeam, api_key_id: selectedApiKey, range: timeRange }],
     queryFn: ({ signal }) => {
       // Cost-stats endpoint accepts `range=24h|7d|30d` (anything else
       // — including `mtd` — falls back to 24h server-side). Forward the
@@ -147,6 +196,7 @@ export function CostsPage() {
       // request `compare=true` to populate `prev_total_cost`.
       const statsParams = new URLSearchParams();
       if (selectedTeam) statsParams.set('team_id', selectedTeam);
+      if (selectedApiKey) statsParams.set('api_key_id', selectedApiKey);
       if (timeRange !== 'mtd') {
         statsParams.set('range', timeRange);
         statsParams.set('compare', 'true');
@@ -165,9 +215,10 @@ export function CostsPage() {
   const handleExport = useCallback(async () => {
     setExporting(true);
     try {
-      const res = await fetch(`/api/analytics/costs${costsQueryString(selectedTeam, selectedDimensions, timeRange, { format: 'csv', limit: '1000' })}`, {
-        credentials: 'include',
-      });
+      const res = await fetch(
+        `/api/analytics/costs${costsQueryString(selectedTeam, selectedApiKey, selectedDimensions, timeRange, { format: 'csv', limit: '1000' })}`,
+        { credentials: 'include' },
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -187,7 +238,7 @@ export function CostsPage() {
     } finally {
       setExporting(false);
     }
-  }, [selectedTeam, selectedDimensions, timeRange, t]);
+  }, [selectedTeam, selectedApiKey, selectedDimensions, timeRange, t]);
 
   // Chart: top N rows by cost for single-dimension mode. Sort via
   // Decimal so extreme values don't get compared as f64. The full
@@ -362,6 +413,7 @@ export function CostsPage() {
             <Download className="mr-1.5 h-3.5 w-3.5" />
             {t('analyticsCosts.export')}
           </Button>
+          <ApiKeyFilter keys={analyticsKeys} value={selectedApiKey} onChange={setSelectedApiKey} />
           <TeamFilter teams={teams} value={selectedTeam} onChange={setSelectedTeam} />
         </div>
       </div>

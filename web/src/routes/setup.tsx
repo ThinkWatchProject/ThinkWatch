@@ -24,6 +24,7 @@ import { ThinkWatchMark } from '@/components/brand/think-watch-mark';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AddToLite } from '@/components/add-to-lite';
 import { API_BASE, registerKeyPair } from '@/lib/api';
+import { SUPPORTED_LANGUAGES } from '@/i18n';
 
 const STEPS = ['welcome', 'admin', 'settings', 'complete'] as const;
 type Step = (typeof STEPS)[number];
@@ -266,8 +267,11 @@ export function SetupPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="en">English</SelectItem>
-              <SelectItem value="zh">中文</SelectItem>
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <SelectItem key={lang.code} value={lang.code}>
+                  {lang.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>

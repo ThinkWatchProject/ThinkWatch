@@ -1229,9 +1229,70 @@ pub(super) async fn run(
     let client_sse = surface.dialect != Dialect::Gemini
         || query.is_some_and(|q| q.split('&').any(|kv| kv == GEMINI_SSE));
 
-    // 1. Model aliases
+    // 1. 条件路由规则求值 + 多目标模型别名解析
+    let router_snapshot = state.router.load();
+    let client_type = match surface.dialect {
+        Dialect::Chat => "chat",
+        Dialect::Responses => "responses",
+        Dialect::Anthropic => "anthropic",
+        Dialect::Gemini => "gemini",
+        Dialect::Bedrock => "bedrock",
+    };
+    let rule_ctx = crate::routing_rules::RuleEvalContext {
+        model: &model,
+        client_type,
+        user_agent: headers.get("user-agent").and_then(|v| v.to_str().ok()),
+        user_email: identity.user_email.as_deref(),
+        utc_hour: chrono::Timelike::hour(&chrono::Utc::now()) as u8,
+        auxiliary: crate::routing_rules::detect_auxiliary_request(&headers, &raw),
+    };
+    let rule_match = router_snapshot.evaluate_rules(&rule_ctx);
+    let (effective_model, rule_prefer_providers, rule_exclude_providers, rule_reasoning_override) =
+        if let Some(hit) = rule_match {
+            if let Some(reject_msg) = hit
+                .actions
+                .reject_message
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Err(early_ctx
+                    .emit(GatewayError::PolicyBlocked(reject_msg.to_string()))
+                    .into());
+            }
+            let rewritten = hit
+                .actions
+                .rewrite_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| model.clone());
+            let reasoning_override = hit
+                .actions
+                .reasoning_effort
+                .as_deref()
+                .and_then(effort::ReasoningSetting::parse);
+            (
+                rewritten,
+                hit.actions.prefer_providers,
+                hit.actions.exclude_providers,
+                reasoning_override,
+            )
+        } else {
+            (model.clone(), Vec::new(), Vec::new(), None)
+        };
+
     let discovery = ModelDiscovery::load(&state).await;
-    let mapped_model = discovery.resolve(&model);
+    let breaker_cfg = super::routing::resolve_breaker_config(&state).await;
+    let mapped_model = discovery
+        .resolve_best(
+            &effective_model,
+            &router_snapshot,
+            &state.health,
+            breaker_cfg,
+            Some(&identity),
+        )
+        .await;
     if let Some(c) = &cancel {
         c.model(&mapped_model);
     }
@@ -1346,7 +1407,11 @@ pub(super) async fn run(
     let router = state.router.load();
     let model_config = router.config_for(&mapped_model);
     let max_output_tokens = model_config.max_output_tokens;
-    let reasoning = effort::Asked::of(model_config.reasoning, surface.dialect, &outbound_body);
+    let reasoning = effort::Asked::of(
+        rule_reasoning_override.or(model_config.reasoning),
+        surface.dialect,
+        &outbound_body,
+    );
 
     let mut call_ctx = CallCtx::new(
         Some(trace_id.clone()),
@@ -1354,6 +1419,12 @@ pub(super) async fn run(
         identity.user_email.clone(),
     );
     call_ctx.client_headers = headers.clone();
+    call_ctx.client_prompt_cache_key = outbound_body
+        .get("prompt_cache_key")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     // 7. Cache. A hit counts its tokens toward the token limits and
     //    budgets like a real call would — the caller received them, and
@@ -1361,7 +1432,9 @@ pub(super) async fn run(
     //    limit.
     let route_changes_request = router.route(&mapped_model).is_some_and(|routes| {
         routes.iter().any(|route| {
-            route.upstream.forward_client_identity || !route.upstream.extra_body.is_empty()
+            route.upstream.forward_client_identity
+                || !route.upstream.extra_body.is_empty()
+                || route.upstream.use_client_prompt_cache_key
         })
     });
     let cache_fingerprint = resources::cpu(body.len(), || {
@@ -1620,13 +1693,32 @@ pub(super) async fn run(
     // upstreams that failed for the moment (see `super::retry`).
     let retry_wait = std::time::Duration::from_secs(state.dynamic_config.retry_wait_secs().await);
 
+    // 登记在途请求以支持跨副本在线中止（Drop 时自动清理本地表与 Redis）。
+    let in_flight_guard = state.in_flight.enter(
+        metadata.request_id.clone(),
+        session_id.clone(),
+        mapped_model.clone(),
+        None,
+        identity.user_id.clone(),
+        identity.user_email.clone(),
+        Some(state.redis.clone()),
+    );
+    let abort_switch = in_flight_guard.switch();
+
     if outbound.stream {
         // One pick, no failover once bytes have gone to the client. A
         // dialect rejection still gets its retry: it arrives before any
         // body. A transient failure before any of the answer went out
         // sends to the same route again (see `build_chat_pump`).
-        let sel_ctx =
-            build_selection_ctx(&state, &mapped_model, identity.user_id.as_deref(), pin).await;
+        let sel_ctx = build_selection_ctx(
+            &state,
+            &mapped_model,
+            identity.user_id.as_deref(),
+            pin,
+            rule_prefer_providers,
+            rule_exclude_providers,
+        )
+        .await;
         let (entry, sel_record, resend) = select_route_for_stream(
             routes,
             &sel_ctx,
@@ -1635,6 +1727,7 @@ pub(super) async fn run(
         )
         .await
         .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
+        in_flight_guard.set_provider(&entry.provider_name);
 
         set_affinity(
             &state.redis,
@@ -1685,12 +1778,20 @@ pub(super) async fn run(
             shaper,
             surface.dialect,
             client_sse,
+            in_flight_guard,
         ));
     }
 
     // Buffered: full failover across healthy candidates.
-    let sel_ctx =
-        build_selection_ctx(&state, &mapped_model, identity.user_id.as_deref(), pin).await;
+    let sel_ctx = build_selection_ctx(
+        &state,
+        &mapped_model,
+        identity.user_id.as_deref(),
+        pin,
+        rule_prefer_providers,
+        rule_exclude_providers,
+    )
+    .await;
     // Built before failover so the synchronous error closure can move it
     // in. Error paths capture the request only — nothing succeeded.
     let error_capture = prepare_body_capture(
@@ -1711,16 +1812,19 @@ pub(super) async fn run(
     if let Some(arrived) = arrived {
         budget = budget.within(super::retry::hard_deadline(arrived));
     }
-    let (entry, completed, answer_ledger, sel_record) = select_route_with_failover(
-        routes,
-        &outbound,
-        &call_ctx,
-        &sel_ctx,
-        &mapped_model,
-        &mut budget,
-    )
-    .await
-    .map_err(|e| {
+    let failover_res = tokio::select! {
+        biased;
+        _ = abort_switch.wait() => Err(GatewayError::Aborted),
+        res = select_route_with_failover(
+            routes,
+            &outbound,
+            &call_ctx,
+            &sel_ctx,
+            &mapped_model,
+            &mut budget,
+        ) => res,
+    };
+    let (entry, completed, answer_ledger, sel_record) = failover_res.map_err(|e| {
         // Every candidate failed — no winning provider to name.
         emit_gateway_error_log(
             &state.audit,
@@ -1990,6 +2094,7 @@ data: [DONE]
             provider_name: "test".into(),
             upstream_model: None,
             weight: 1,
+            priority: 100,
             label: None,
             rpm_cap: None,
             tpm_cap: None,

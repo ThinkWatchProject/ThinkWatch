@@ -3,7 +3,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { TableCell, TableRow } from '@/components/ui/table';
-import { Pencil, Trash2 } from 'lucide-react';
+import { Pencil, Tag, Trash2 } from 'lucide-react';
 import { hasPermission } from '@/lib/api';
 import { type ModelRow, modelStatus } from './types';
 
@@ -16,12 +16,14 @@ export function ModelRowCell({
   selected,
   onToggleSelect,
   onOpen,
+  onAddToAlias,
   onDelete,
 }: {
   model: ModelRow;
   selected: boolean;
   onToggleSelect: () => void;
   onOpen: () => void;
+  onAddToAlias: () => void;
   onDelete: () => void;
 }) {
   const { t } = useTranslation();
@@ -100,6 +102,16 @@ export function ModelRowCell({
         )}
       </TableCell>
       <TableCell className="text-right whitespace-nowrap">
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={onAddToAlias}
+          title={t('models.addToAlias.action')}
+          aria-label={t('models.addToAlias.action')}
+          disabled={!hasPermission('settings:write')}
+        >
+          <Tag className="h-4 w-4" />
+        </Button>
         <Button
           variant="ghost"
           size="icon"

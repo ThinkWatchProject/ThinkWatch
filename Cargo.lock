@@ -5164,6 +5164,7 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "data-encoding",
  "fred",
  "futures",
  "hex",

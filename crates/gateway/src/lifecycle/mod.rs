@@ -270,7 +270,10 @@ pub(crate) fn build_chat_pump(
     request: &ChatRequestSnapshot,
     provider: &str,
     min_speed: Option<MinSpeed>,
+    in_flight: crate::in_flight::InFlightGuard,
 ) -> (axum::response::Response, StreamTail) {
+    let abort_switch = in_flight.switch();
+    let abort_for_tail = abort_switch.clone();
     let memory = request.memory.clone();
     let readers = Arc::new(Mutex::new(Readers::default()));
     let readers_for_tail = Arc::clone(&readers);
@@ -319,6 +322,7 @@ pub(crate) fn build_chat_pump(
     let active_charge = Arc::new(ActiveCharge::new(None));
     let charge_for_tail = Arc::clone(&active_charge);
     let body = async_stream::stream! {
+        let _in_flight_guard = in_flight;
         let mut done_tx = Some(done_tx);
         let mut open = open;
         let mut resend = resend;
@@ -329,16 +333,51 @@ pub(crate) fn build_chat_pump(
         let mut backoff: Option<std::time::Duration> = None;
 
         'attempt: loop {
+            if abort_switch.thrown() {
+                let err = GatewayError::Aborted;
+                let mut out = shaper.process(&error_frame(client, err.status_code(), &err.to_string()));
+                out.extend(shaper.finish());
+                tell(&mut done_tx, StreamOutcome::Aborted);
+                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(out));
+                return;
+            }
             if let Some(wait) = backoff.take() {
                 let until = tokio::time::Instant::now() + wait;
                 if keep_alive {
                     let mut ticks = std::pin::pin!(keep_alives(quiet_since, until));
-                    while ticks.next().await.is_some() {
-                        quiet_since = tokio::time::Instant::now();
-                        yield Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(KEEP_ALIVE_FRAME));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = abort_switch.wait() => {
+                                let err = GatewayError::Aborted;
+                                let mut out = shaper.process(&error_frame(client, err.status_code(), &err.to_string()));
+                                out.extend(shaper.finish());
+                                tell(&mut done_tx, StreamOutcome::Aborted);
+                                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(out));
+                                return;
+                            }
+                            tick = ticks.next() => {
+                                if tick.is_none() {
+                                    break;
+                                }
+                                quiet_since = tokio::time::Instant::now();
+                                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(KEEP_ALIVE_FRAME));
+                            }
+                        }
                     }
                 } else {
-                    tokio::time::sleep_until(until).await;
+                    tokio::select! {
+                        biased;
+                        _ = abort_switch.wait() => {
+                            let err = GatewayError::Aborted;
+                            let mut out = shaper.process(&error_frame(client, err.status_code(), &err.to_string()));
+                            out.extend(shaper.finish());
+                            tell(&mut done_tx, StreamOutcome::Aborted);
+                            yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(out));
+                            return;
+                        }
+                        _ = tokio::time::sleep_until(until) => {}
+                    }
                 }
             }
             let sent_at = std::time::Instant::now();
@@ -358,12 +397,23 @@ pub(crate) fn build_chat_pump(
             let opened = loop {
                 let tick = tokio::time::sleep_until(quiet_since + KEEP_ALIVE);
                 let next = tokio::select! {
-                    opened = &mut opening => Some(opened),
-                    _ = tick, if resent && keep_alive => None,
+                    biased;
+                    _ = abort_switch.wait() => None,
+                    opened = &mut opening => Some(Some(opened)),
+                    _ = tick, if resent && keep_alive => Some(None),
                 };
                 match next {
-                    Some(opened) => break opened,
                     None => {
+                        drop(opening);
+                        let err = GatewayError::Aborted;
+                        let mut out = shaper.process(&error_frame(client, err.status_code(), &err.to_string()));
+                        out.extend(shaper.finish());
+                        tell(&mut done_tx, StreamOutcome::Aborted);
+                        yield Ok(Bytes::from(out));
+                        return;
+                    }
+                    Some(Some(opened)) => break opened,
+                    Some(None) => {
                         quiet_since = tokio::time::Instant::now();
                         yield Ok(Bytes::from_static(KEEP_ALIVE_FRAME));
                     }
@@ -435,11 +485,23 @@ pub(crate) fn build_chat_pump(
             judge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let next = tokio::select! {
+                    biased;
+                    _ = abort_switch.wait() => Pulled::Aborted,
                     item = source.next() => Pulled::Item(item),
                     _ = tokio::time::sleep_until(quiet_since + KEEP_ALIVE), if hold.is_some() && keep_alive => Pulled::KeepAlive,
                     _ = judge.tick(), if speed.as_ref().is_some_and(SpeedWatch::started) => Pulled::Judge,
                 };
                 let item = match next {
+                    Pulled::Aborted => {
+                        // 管理员手动中止：立刻丢弃上游连接，停止生成，按客户端协议返回 499 错误帧。
+                        drop(source);
+                        let err = GatewayError::Aborted;
+                        let mut out = shaper.process(&error_frame(client, err.status_code(), &err.to_string()));
+                        out.extend(shaper.finish());
+                        tell(&mut done_tx, StreamOutcome::Aborted);
+                        yield Ok(Bytes::from(out));
+                        return;
+                    }
                     Pulled::Item(item) => item,
                     Pulled::KeepAlive => {
                         quiet_since = tokio::time::Instant::now();
@@ -703,6 +765,7 @@ pub(crate) fn build_chat_pump(
                 Some(said) => failed_partway(&provider_for_tail, &said),
                 // After the answer's last frame went out: the client left
                 // having read all of it.
+                None if abort_for_tail.thrown() => StreamOutcome::Aborted,
                 None if delivered_for_tail.load(Ordering::Acquire) => StreamOutcome::Natural,
                 None => StreamOutcome::ClientCancelled,
             },
@@ -1329,6 +1392,7 @@ enum Pulled<T> {
     Item(T),
     KeepAlive,
     Judge,
+    Aborted,
 }
 
 /// A stream cut for generating at `rate` tokens per second, below `min`:
@@ -1510,12 +1574,24 @@ impl Surface for ChatCompletionSurface {
     }
 
     async fn record_outcome(deps: &Self::PostInvokeDeps, invoked: &Invoked<Self>) {
+        // 管理员手动中止不属于上游故障，既不计入熔断器也不污染路由延迟统计。
+        if matches!(
+            &invoked.view,
+            CapturedView::Streaming {
+                outcome: StreamOutcome::Aborted,
+                ..
+            }
+        ) {
+            return;
+        }
         // A client that leaves did nothing wrong to the upstream, and
         // neither did one that refused the request (see
         // `routing::is_upstream_failure`).
         let success = match &invoked.view {
             CapturedView::Streaming { outcome, .. } => match outcome {
-                StreamOutcome::Natural | StreamOutcome::ClientCancelled => true,
+                StreamOutcome::Natural
+                | StreamOutcome::ClientCancelled
+                | StreamOutcome::Aborted => true,
                 StreamOutcome::UpstreamError {
                     error_type,
                     status_code,

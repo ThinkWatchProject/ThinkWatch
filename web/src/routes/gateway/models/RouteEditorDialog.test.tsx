@@ -192,4 +192,20 @@ describe('RouteEditorDialog', () => {
     expect(field).toHaveValue('amazon.nova-lite-v1:0')
     expect(apiPatch).not.toHaveBeenCalled()
   })
+
+  it('saves an updated priority tier on an existing route', async () => {
+    const user = userEvent.setup()
+    renderEditor()
+
+    const priorityField = screen.getByLabelText('Priority')
+    expect(priorityField).toHaveValue('100')
+    await user.clear(priorityField)
+    await user.type(priorityField, '10')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(apiPatch).toHaveBeenCalledWith(
+      '/api/admin/model-routes/route-1',
+      expect.objectContaining({ priority: 10 }),
+    )
+  })
 })

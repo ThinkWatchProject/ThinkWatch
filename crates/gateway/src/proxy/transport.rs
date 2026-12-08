@@ -16,6 +16,7 @@ pub use crate::bedrock::sigv4::{Credential, Signer};
 use crate::call_ctx::CallCtx;
 use crate::chatgpt_account::Account;
 use crate::error::GatewayError;
+use crate::oauth_account::OAuthAccount;
 
 /// The HTTP client every upstream call goes through.
 ///
@@ -87,16 +88,28 @@ pub enum Shape {
 /// One upstream, ready to be sent to.
 pub struct Upstream {
     pub client: reqwest::Client,
+    /// 配置代理且 `on_proxy_fail = direct` 时持有的直连客户端。
+    pub direct_client: Option<reqwest::Client>,
     /// Trailing slashes trimmed on construction — a pasted URL often
     /// carries one, and `https://host//v1/…` is a bare 404.
     pub base_url: String,
     /// Header templates from the provider row, `{{…}}` unresolved.
     pub headers: Vec<(String, String)>,
     pub shape: Shape,
+    /// 通用自定义 OAuth 上游的分布式凭据句柄（与静态 API Key 互斥）。
+    pub oauth: Option<Arc<OAuthAccount>>,
     /// Names the upstream in error messages.
     pub label: String,
     pub forward_client_identity: bool,
     pub extra_body: serde_json::Map<String, serde_json::Value>,
+    /// 跨协议转换时是否恢复客户端原始请求中的 `prompt_cache_key`。
+    pub use_client_prompt_cache_key: bool,
+    /// 提供商级默认思考历史格式（模型级 Profile 可覆盖）。
+    pub reasoning_history: tw_config::ReasoningHistory,
+    /// 允许跨兼容上游共享加密/签名思考历史的分组标识。
+    pub reasoning_history_group: Option<String>,
+    /// 代理不可达时的策略（默认失败拒绝，或切换直连）。
+    pub on_proxy_fail: tw_config::OnProxyFail,
     pub max_concurrent: Option<u32>,
     pub usage_limits: Arc<[tw_config::KeyLimit]>,
     /// The models this upstream refused the cache breakpoints a
@@ -114,12 +127,18 @@ impl Upstream {
     pub fn new(base_url: &str, headers: Vec<(String, String)>, shape: Shape, label: &str) -> Self {
         Self {
             client: client(),
+            direct_client: None,
             base_url: base_url.trim_end_matches('/').to_string(),
             headers,
             shape,
+            oauth: None,
             label: label.to_string(),
             forward_client_identity: false,
             extra_body: Default::default(),
+            use_client_prompt_cache_key: false,
+            reasoning_history: tw_config::ReasoningHistory::Auto,
+            reasoning_history_group: None,
+            on_proxy_fail: tw_config::OnProxyFail::Fail,
             max_concurrent: None,
             usage_limits: Arc::from([]),
             cache_marks: Default::default(),
@@ -186,14 +205,118 @@ impl Upstream {
         } else {
             tw_gateway::egress::strip_body_identity(dialect, &body).unwrap_or(body)
         };
-        let body = tw_gateway::forward::apply_extra_body_fields(&body, None, &self.extra_body);
+        let cache_key = self
+            .use_client_prompt_cache_key
+            .then_some(ctx.client_prompt_cache_key.as_deref())
+            .flatten();
+        let body = tw_gateway::forward::apply_extra_body_fields(&body, cache_key, &self.extra_body);
+        let payload: Vec<u8> = body.into();
+
+        // 若绑定了自定义 OAuth 凭据，动态注入 Bearer 令牌并在 401 时串行刷新重试一次
+        if let Some(oauth) = &self.oauth {
+            let oauth_headers = oauth.headers(&self.client, None).await?;
+            let sent_at = std::time::Instant::now();
+            let mut merged_extra = extra.to_vec();
+            merged_extra.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            merged_extra.extend(oauth_headers.clone());
+            let mut resp = self
+                .send_with_proxy_policy(
+                    payload.clone(),
+                    path,
+                    query,
+                    dialect,
+                    &merged_extra,
+                    ctx,
+                    true,
+                )
+                .await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                let fresh = oauth
+                    .headers_after_401(&self.client, &oauth_headers, sent_at)
+                    .await?;
+                if fresh != oauth_headers {
+                    drop(resp);
+                    let mut retry_extra = extra.to_vec();
+                    retry_extra.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                    retry_extra.extend(fresh);
+                    resp = self
+                        .send_with_proxy_policy(
+                            payload,
+                            path,
+                            query,
+                            dialect,
+                            &retry_extra,
+                            ctx,
+                            true,
+                        )
+                        .await?;
+                }
+            }
+            return inspect_status(resp, &self.label).await;
+        }
+
         let resp = self
-            .request(body.into(), path, query, dialect, extra, ctx)
+            .send_with_proxy_policy(payload, path, query, dialect, extra, ctx, false)
+            .await?;
+        inspect_status(resp, &self.label).await
+    }
+
+    /// 按 `on_proxy_fail` 策略发送 HTTP 请求：仅当代理建连阶段失败且配置了 `direct` 时切换直连重发一次。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_with_proxy_policy(
+        &self,
+        body: Vec<u8>,
+        path: &str,
+        query: Option<&str>,
+        dialect: tw_dialect::ir::Dialect,
+        extra: &[(String, String)],
+        ctx: &CallCtx,
+        skip_static_auth: bool,
+    ) -> Result<reqwest::Response, Refusal> {
+        let primary = self
+            .request_with_client(
+                &self.client,
+                body.clone(),
+                path,
+                query,
+                dialect,
+                extra,
+                ctx,
+                skip_static_auth,
+            )
             .await?
             .send()
-            .await
-            .map_err(transport_error)?;
-        inspect_status(resp, &self.label).await
+            .await;
+        match primary {
+            Ok(resp) => Ok(resp),
+            Err(error)
+                if self.on_proxy_fail == tw_config::OnProxyFail::Direct
+                    && error.is_connect()
+                    && self.direct_client.is_some() =>
+            {
+                let direct = self.direct_client.as_ref().expect("direct client checked");
+                tracing::warn!(
+                    provider = %self.label,
+                    "出站代理建连失败，按 on_proxy_fail=direct 策略改用直连发送"
+                );
+                metrics::counter!("gateway_proxy_fail_direct_total").increment(1);
+                self.request_with_client(
+                    direct,
+                    body,
+                    path,
+                    query,
+                    dialect,
+                    extra,
+                    ctx,
+                    skip_static_auth,
+                )
+                .await?
+                .send()
+                .await
+                .map_err(|err| transport_error(err).into())
+            }
+            Err(error) => Err(transport_error(error).into()),
+        }
     }
 
     async fn send_chatgpt(
@@ -212,9 +335,13 @@ impl Upstream {
             )
             .into());
         }
+        let cache_key = self
+            .use_client_prompt_cache_key
+            .then_some(ctx.client_prompt_cache_key.as_deref())
+            .flatten();
         let body = tw_gateway::forward::apply_extra_body_fields(
             &bytes::Bytes::from(body),
-            None,
+            cache_key,
             &self.extra_body,
         );
         let (body, _) = chatgpt::shape_passthrough(&body);
@@ -226,12 +353,9 @@ impl Upstream {
             harness_to_deepseek: false,
             harness_elsewhere: false,
         };
-        let send = |headers: Vec<(String, String)>| {
+        let send_on = |client: &reqwest::Client, headers: Vec<(String, String)>| {
             let identity = chatgpt::identity_headers(&ctx.client_headers, &headers);
-            let mut request = self
-                .client
-                .post(&url)
-                .header("content-type", "application/json");
+            let mut request = client.post(&url).header("content-type", "application/json");
             for (name, value) in &ctx.client_headers {
                 if tw_gateway::egress::takes_from_client(&hop, name.as_str()) {
                     request = request.header(name, value);
@@ -242,16 +366,35 @@ impl Upstream {
             }
             request.body(body.clone()).send()
         };
+        let send = |headers: Vec<(String, String)>| async {
+            match send_on(&self.client, headers.clone()).await {
+                Ok(resp) => Ok(resp),
+                Err(error)
+                    if self.on_proxy_fail == tw_config::OnProxyFail::Direct
+                        && error.is_connect()
+                        && self.direct_client.is_some() =>
+                {
+                    let direct = self.direct_client.as_ref().expect("direct client checked");
+                    tracing::warn!(
+                        provider = %self.label,
+                        "ChatGPT 出站代理建连失败，按 on_proxy_fail=direct 策略改用直连发送"
+                    );
+                    metrics::counter!("gateway_proxy_fail_direct_total").increment(1);
+                    send_on(direct, headers).await.map_err(transport_error)
+                }
+                Err(error) => Err(transport_error(error)),
+            }
+        };
         let headers = account.headers(&self.client, None).await?;
         let sent_at = std::time::Instant::now();
-        let mut response = send(headers.clone()).await.map_err(transport_error)?;
+        let mut response = send(headers.clone()).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let fresh = account
                 .headers_after_401(&self.client, &headers, sent_at)
                 .await?;
             if fresh != headers {
                 drop(response);
-                response = send(fresh).await.map_err(transport_error)?;
+                response = send(fresh).await?;
             }
         }
         inspect_status(response, &self.label).await
@@ -273,32 +416,38 @@ impl Upstream {
                 hash.update(field);
             }
         }
-        serde_json::from_value(serde_json::json!({
+        let mut provider: tw_config::Provider = serde_json::from_value(serde_json::json!({
             "name": format!("{id}:{}", hex::encode(hash.finalize())),
             "base_url": self.base_url,
         }))
-        .expect("Core provider identity has the required fields")
+        .expect("Core provider identity has the required fields");
+        provider.reasoning_history = self.reasoning_history;
+        provider.reasoning_history_group = self.reasoning_history_group.clone();
+        provider
     }
 
     /// The request [`send`](Self::send) sends, built but not sent.
     ///
     /// Signing happens last, over the exact bytes being sent.
-    async fn request(
+    #[allow(clippy::too_many_arguments)]
+    async fn request_with_client(
         &self,
+        http: &reqwest::Client,
         body: Vec<u8>,
         path: &str,
         query: Option<&str>,
         dialect: tw_dialect::ir::Dialect,
         extra: &[(String, String)],
         ctx: &CallCtx,
+        skip_static_auth: bool,
     ) -> Result<reqwest::RequestBuilder, GatewayError> {
         let url = self.url(&body, path, query);
 
-        let mut req = self
-            .client
-            .post(&url)
-            .header("content-type", "application/json");
+        let mut req = http.post(&url).header("content-type", "application/json");
         for (k, v) in &self.headers {
+            if skip_static_auth && k.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
             req = req.header(k, crate::call_ctx::substitute_template(v, &ctx.attrs));
         }
         for (k, v) in extra {
@@ -346,7 +495,7 @@ impl Upstream {
         }
         if let Some(signer) = self.signer() {
             let signed = signer
-                .sign(&self.client, &reqwest::Method::POST, &url, Some(&body))
+                .sign(http, &reqwest::Method::POST, &url, Some(&body))
                 .await
                 .map_err(|e| GatewayError::ProviderError(e.to_string()))?;
             for (k, v) in signed {
@@ -573,13 +722,15 @@ mod tests {
             "azure",
         );
         let request = upstream
-            .request(
+            .request_with_client(
+                &upstream.client,
                 br#"{"model":"example-deployment","input":"hello"}"#.to_vec(),
                 "/v1/responses",
                 None,
                 tw_dialect::ir::Dialect::Responses,
                 &[],
                 &CallCtx::default(),
+                false,
             )
             .await
             .unwrap()
@@ -837,13 +988,15 @@ mod tests {
     /// whether SigV4 touched it.
     async fn auth_headers(u: &Upstream) -> (Vec<String>, bool) {
         let req = u
-            .request(
+            .request_with_client(
+                &u.client,
                 b"{}".to_vec(),
                 "/model/m/converse",
                 None,
                 tw_dialect::ir::Dialect::Bedrock,
                 &[],
                 &CallCtx::default(),
+                false,
             )
             .await
             .unwrap()
@@ -884,5 +1037,18 @@ mod tests {
         assert_eq!(auth.len(), 1, "{auth:?}");
         assert!(auth[0].starts_with("AWS4-HMAC-SHA256 "), "{auth:?}");
         assert!(signed);
+    }
+
+    #[test]
+    fn negotiation_provider_carries_reasoning_history_settings() {
+        let mut u = up("https://api.example.com", Shape::Standard);
+        u.reasoning_history = tw_config::ReasoningHistory::ContentBlocks;
+        u.reasoning_history_group = Some("cluster-alpha".into());
+        let p = u.negotiation_provider(uuid::Uuid::nil(), &CallCtx::default());
+        assert_eq!(
+            p.reasoning_history,
+            tw_config::ReasoningHistory::ContentBlocks
+        );
+        assert_eq!(p.reasoning_history_group.as_deref(), Some("cluster-alpha"));
     }
 }

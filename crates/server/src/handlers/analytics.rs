@@ -82,6 +82,143 @@ async fn analytics_user_id_filter(
     Ok(Some(intersected))
 }
 
+/// 轮换透明的 API 密钥筛选条件：若密钥存在则按 `api_key_lineage_id` 合并全部轮换代次，
+/// 若密钥已硬删除则回退按原始 `api_key_id` 保留历史账单查询。
+#[derive(Debug, Clone)]
+struct ApiKeyFilter {
+    column: &'static str,
+    value: String,
+    lineage_id: Option<uuid::Uuid>,
+}
+
+/// 统一拼装分析查询中的权限与 API 密钥过滤片段（所有列名均来自编译期白名单常量）。
+struct ScopeSql<'a> {
+    user_ids: Option<&'a [String]>,
+    api_key: Option<&'a ApiKeyFilter>,
+}
+
+impl<'a> ScopeSql<'a> {
+    fn sql_fragment(&self) -> String {
+        let mut buf = String::new();
+        if self.user_ids.is_some() {
+            buf.push_str(" AND has(?, user_id)");
+        }
+        if let Some(kf) = self.api_key {
+            buf.push_str(" AND ");
+            buf.push_str(kf.column);
+            buf.push_str(" = ?");
+        }
+        buf
+    }
+
+    fn bind(&self, mut q: clickhouse::query::Query) -> clickhouse::query::Query {
+        if let Some(ids) = self.user_ids {
+            q = q.bind(ids);
+        }
+        if let Some(kf) = self.api_key {
+            q = q.bind(kf.value.as_str());
+        }
+        q
+    }
+}
+
+async fn resolve_api_key_filter(
+    pool: &sqlx::PgPool,
+    api_key_id: Option<uuid::Uuid>,
+) -> Result<Option<ApiKeyFilter>, AppError> {
+    let Some(key_id) = api_key_id else {
+        return Ok(None);
+    };
+    let lineage_id = repo::api_key_lineage_id(pool, key_id)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("api key lineage lookup: {e}")))?;
+    Ok(Some(match lineage_id {
+        Some(lid) => ApiKeyFilter {
+            column: "api_key_lineage_id",
+            value: lid.to_string(),
+            lineage_id: Some(lid),
+        },
+        None => ApiKeyFilter {
+            column: "api_key_id",
+            value: key_id.to_string(),
+            lineage_id: None,
+        },
+    }))
+}
+
+/// 格式化分析报表中的 API 密钥可读标签，例如 `codex (tw-a91f…)`。
+fn format_api_key_label(name: &str, key_prefix: &str) -> String {
+    let trimmed_name = name.trim();
+    let trimmed_prefix = key_prefix.trim();
+    match (trimmed_name.is_empty(), trimmed_prefix.is_empty()) {
+        (false, false) => format!("{trimmed_name} ({trimmed_prefix}…)"),
+        (false, true) => trimmed_name.to_string(),
+        (true, false) => format!("{trimmed_prefix}…"),
+        (true, true) => "(none)".to_string(),
+    }
+}
+
+/// 供分析页筛选下拉框使用的 API 密钥摘要项。
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AnalyticsKeyOption {
+    pub id: uuid::Uuid,
+    pub lineage_id: uuid::Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    pub user_email: Option<String>,
+    pub cost_center: Option<String>,
+    pub is_active: bool,
+    pub disabled_reason: Option<String>,
+    pub archived: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct AnalyticsKeysQuery {
+    pub team_id: Option<uuid::Uuid>,
+}
+
+/// 列出当前调用方分析权限范围内可见的 API 密钥（按 lineage_id 去重，含已停用/已吊销密钥以便查历史用量）。
+#[utoipa::path(
+    get,
+    path = "/api/analytics/keys",
+    tag = "Analytics",
+    params(AnalyticsKeysQuery),
+    responses(
+        (status = 200, description = "Visible API keys for analytics filtering", body = Vec<AnalyticsKeyOption>),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn list_analytics_keys(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<AnalyticsKeysQuery>,
+) -> Result<Json<Vec<AnalyticsKeyOption>>, AppError> {
+    let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
+    let user_uuids: Option<Vec<uuid::Uuid>> = user_filter.map(|ids| {
+        ids.into_iter()
+            .filter_map(|s| uuid::Uuid::parse_str(&s).ok())
+            .collect()
+    });
+    let rows = repo::list_analytics_keys(&state.db, user_uuids.as_deref()).await?;
+    let items = rows
+        .into_iter()
+        .map(|r| AnalyticsKeyOption {
+            id: r.id,
+            lineage_id: r.lineage_id,
+            name: r.name,
+            key_prefix: r.key_prefix,
+            user_email: r.user_email,
+            cost_center: r.cost_center,
+            is_active: r.is_active,
+            disabled_reason: r.disabled_reason,
+            archived: r.archived,
+        })
+        .collect();
+    Ok(Json(items))
+}
+
 /// ClickHouse bucket-start expression for the selected range — mirrors
 /// what `TimeRange::trunc_unit` gives PG. Hourly buckets on 24h,
 /// daily buckets on 7d/30d.
@@ -137,6 +274,7 @@ pub async fn get_usage_stats(
     let now = chrono::Utc::now();
     let window_start = range.window_start(now);
     let user_filter = analytics_user_id_filter(&auth_user, &state.db, q.team_id).await?;
+    let key_filter = resolve_api_key_filter(&state.db, q.api_key_id).await?;
 
     // Empty visible-user set short-circuits. CH rejects an empty IN
     // list at parse time, and the answer is zeros anyway.
@@ -153,6 +291,11 @@ pub async fn get_usage_stats(
 
     let ch = ch_client(&state)?;
     let window_start_str = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: key_filter.as_ref(),
+    };
+    let scope_sql = scope.sql_fragment();
 
     // Fold SUM(tokens) + COUNT(*) into one scan. Total tokens =
     // input + output summed across the window.
@@ -161,34 +304,18 @@ pub async fn get_usage_stats(
         total_tokens: u64,
         total_requests: u64,
     }
-    let totals = match &user_filter {
-        None => ch
-            .query(
-                "SELECT \
-                    toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
-                    toUInt64(count()) AS total_requests \
-                 FROM gateway_logs \
-                 PREWHERE created_at >= parseDateTimeBestEffort(?)",
-            )
-            .bind(&window_start_str)
-            .fetch_one::<Totals>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("usage_stats totals: {e}")))?,
-        Some(ids) => ch
-            .query(
-                "SELECT \
-                    toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
-                    toUInt64(count()) AS total_requests \
-                 FROM gateway_logs \
-                 PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                   AND has(?, user_id)",
-            )
-            .bind(&window_start_str)
-            .bind(ids)
-            .fetch_one::<Totals>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("usage_stats totals: {e}")))?,
-    };
+    let totals_sql = format!(
+        "SELECT \
+            toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
+            toUInt64(count()) AS total_requests \
+         FROM gateway_logs \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql}"
+    );
+    let totals = scope
+        .bind(ch.query(&totals_sql).bind(&window_start_str))
+        .fetch_one::<Totals>()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("usage_stats totals: {e}")))?;
 
     // Per-bucket token totals. CH emits `toStartOfHour / toStartOfDay`
     // as the bucket; we align to `range.bucket_starts` in Rust so the
@@ -199,36 +326,18 @@ pub async fn get_usage_stats(
         tokens: u64,
     }
     let bucket_expr = ch_bucket_expr(range);
-    let bucket_sql_no_filter = format!(
+    let bucket_sql = format!(
         "SELECT toString({bucket_expr}) AS bucket, \
                 toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS tokens \
            FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?) \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
           GROUP BY bucket ORDER BY bucket ASC"
     );
-    let bucket_sql_scoped = format!(
-        "SELECT toString({bucket_expr}) AS bucket, \
-                toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS tokens \
-           FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?) \
-            AND has(?, user_id) \
-          GROUP BY bucket ORDER BY bucket ASC"
-    );
-    let bucket_rows: Vec<Bucket> = match &user_filter {
-        None => ch
-            .query(&bucket_sql_no_filter)
-            .bind(&window_start_str)
-            .fetch_all::<Bucket>()
-            .await
-            .map_err(ch_read_failed("usage_stats buckets"))?,
-        Some(ids) => ch
-            .query(&bucket_sql_scoped)
-            .bind(&window_start_str)
-            .bind(ids)
-            .fetch_all::<Bucket>()
-            .await
-            .map_err(ch_read_failed("usage_stats buckets"))?,
-    };
+    let bucket_rows: Vec<Bucket> = scope
+        .bind(ch.query(&bucket_sql).bind(&window_start_str))
+        .fetch_all::<Bucket>()
+        .await
+        .map_err(ch_read_failed("usage_stats buckets"))?;
     let lookup: std::collections::HashMap<i64, i64> = bucket_rows
         .into_iter()
         .filter_map(|b| {
@@ -248,38 +357,23 @@ pub async fn get_usage_stats(
         let (prev_start, prev_end) = range.prev_window(now);
         let prev_start_str = prev_start.format("%Y-%m-%d %H:%M:%S").to_string();
         let prev_end_str = prev_end.format("%Y-%m-%d %H:%M:%S").to_string();
-        let prev = match &user_filter {
-            None => ch
-                .query(
-                    "SELECT \
-                        toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
-                        toUInt64(count()) AS total_requests \
-                     FROM gateway_logs \
-                     PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                       AND created_at <  parseDateTimeBestEffort(?)",
-                )
-                .bind(&prev_start_str)
-                .bind(&prev_end_str)
-                .fetch_one::<Totals>()
-                .await
-                .map_err(ch_read_failed("usage_stats previous window"))?,
-            Some(ids) => ch
-                .query(
-                    "SELECT \
-                        toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
-                        toUInt64(count()) AS total_requests \
-                     FROM gateway_logs \
-                     PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                       AND created_at <  parseDateTimeBestEffort(?) \
-                       AND has(?, user_id)",
-                )
-                .bind(&prev_start_str)
-                .bind(&prev_end_str)
-                .bind(ids)
-                .fetch_one::<Totals>()
-                .await
-                .map_err(ch_read_failed("usage_stats previous window"))?,
-        };
+        let prev_sql = format!(
+            "SELECT \
+                toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
+                toUInt64(count()) AS total_requests \
+             FROM gateway_logs \
+             PREWHERE created_at >= parseDateTimeBestEffort(?) \
+               AND created_at <  parseDateTimeBestEffort(?){scope_sql}"
+        );
+        let prev = scope
+            .bind(
+                ch.query(&prev_sql)
+                    .bind(&prev_start_str)
+                    .bind(&prev_end_str),
+            )
+            .fetch_one::<Totals>()
+            .await
+            .map_err(ch_read_failed("usage_stats previous window"))?;
         (
             Some(prev.total_tokens as i64),
             Some(prev.total_requests as i64),
@@ -329,6 +423,8 @@ pub struct AnalyticsQuery {
     /// Narrow rows to a specific team (only members visible to the
     /// caller are kept; cross-team requests collapse to empty).
     pub team_id: Option<uuid::Uuid>,
+    /// 按指定 API 密钥筛选（轮换透明，聚合同一 lineage_id 下全部代次）。
+    pub api_key_id: Option<uuid::Uuid>,
     /// Time window: `24h` / `7d` / `30d` / `mtd` (month-to-date).
     /// Defaults to `30d` if absent — without this default, the
     /// query scans the entire CH retention window (~90 days) per
@@ -358,6 +454,7 @@ pub async fn get_usage(
     let (limit, offset) =
         super::clickhouse_util::clamp_pagination(params.limit, params.offset, 200);
     let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
+    let key_filter = resolve_api_key_filter(&state.db, params.api_key_id).await?;
     if matches!(user_filter, Some(ref v) if v.is_empty()) {
         return Ok(Json(Vec::new()));
     }
@@ -398,51 +495,32 @@ pub async fn get_usage(
     }
 
     let ch = ch_client(&state)?;
-    let ch_rows: Vec<UsageRowCh> = match &user_filter {
-        None => ch
-            .query(
-                "SELECT \
-                    toString(toDate(created_at)) AS date, \
-                    ifNull(model_id, '') AS model_id, \
-                    toUInt64(count()) AS request_count, \
-                    toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
-                    toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
-                    sum(ifNull(cost_usd, 0)) AS total_cost \
-                 FROM gateway_logs \
-                 PREWHERE created_at >= toDateTime(?) \
-                 GROUP BY date, model_id \
-                 ORDER BY date DESC \
-                 LIMIT ? OFFSET ?",
-            )
-            .bind(from.clone())
-            .bind(limit)
-            .bind(offset)
-            .fetch_all::<UsageRowCh>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("usage CH query: {e}")))?,
-        Some(ids) => ch
-            .query(
-                "SELECT \
-                    toString(toDate(created_at)) AS date, \
-                    ifNull(model_id, '') AS model_id, \
-                    toUInt64(count()) AS request_count, \
-                    toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
-                    toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
-                    sum(ifNull(cost_usd, 0)) AS total_cost \
-                 FROM gateway_logs \
-                 PREWHERE created_at >= toDateTime(?) AND has(?, user_id) \
-                 GROUP BY date, model_id \
-                 ORDER BY date DESC \
-                 LIMIT ? OFFSET ?",
-            )
-            .bind(from)
-            .bind(ids)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all::<UsageRowCh>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("usage CH query: {e}")))?,
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: key_filter.as_ref(),
     };
+    let scope_sql = scope.sql_fragment();
+    let usage_sql = format!(
+        "SELECT \
+            toString(toDate(created_at)) AS date, \
+            ifNull(model_id, '') AS model_id, \
+            toUInt64(count()) AS request_count, \
+            toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
+            toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
+            sum(ifNull(cost_usd, 0)) AS total_cost \
+         FROM gateway_logs \
+         PREWHERE created_at >= toDateTime(?){scope_sql} \
+         GROUP BY date, model_id \
+         ORDER BY date DESC \
+         LIMIT ? OFFSET ?"
+    );
+    let ch_rows: Vec<UsageRowCh> = scope
+        .bind(ch.query(&usage_sql).bind(from))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all::<UsageRowCh>()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("usage CH query: {e}")))?;
 
     let rows: Vec<UsageRow> = ch_rows
         .into_iter()
@@ -528,7 +606,13 @@ pub async fn get_cost_stats(
         .expect("valid hms")
         .and_utc();
     let user_filter = analytics_user_id_filter(&auth_user, &state.db, q.team_id).await?;
+    let key_filter = resolve_api_key_filter(&state.db, q.api_key_id).await?;
     let caller_id = auth_user.claims.sub;
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: key_filter.as_ref(),
+    };
+    let scope_sql = scope.sql_fragment();
 
     // Empty visible-user set → all zeros. Short-circuit so the
     // `budget_usage_pct` Redis check still runs below — a scope-zero
@@ -547,75 +631,65 @@ pub async fn get_cost_stats(
         let ch = ch_client(&state)?;
         let window_start_str = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
         let month_start_str = month_start.format("%Y-%m-%d %H:%M:%S").to_string();
-        let row = match &user_filter {
-            None => ch
-                .query(
-                    "SELECT \
-                        sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total, \
-                        sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total_mtd \
-                     FROM gateway_logs \
-                     WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?))",
-                )
-                .bind(&window_start_str)
-                .bind(&month_start_str)
-                .bind(&window_start_str)
-                .bind(&month_start_str)
-                .fetch_one::<CostPair>()
-                .await
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("cost_stats CH query: {e}")))?,
-            Some(ids) => ch
-                .query(
-                    "SELECT \
-                        sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total, \
-                        sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total_mtd \
-                     FROM gateway_logs \
-                     WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?)) \
-                       AND has(?, user_id)",
-                )
-                .bind(&window_start_str)
-                .bind(&month_start_str)
-                .bind(&window_start_str)
-                .bind(&month_start_str)
-                .bind(ids)
-                .fetch_one::<CostPair>()
-                .await
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("cost_stats CH query: {e}")))?,
-        };
+        let pair_sql = format!(
+            "SELECT \
+                sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total, \
+                sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total_mtd \
+             FROM gateway_logs \
+             WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?)){scope_sql}"
+        );
+        let row = scope
+            .bind(
+                ch.query(&pair_sql)
+                    .bind(&window_start_str)
+                    .bind(&month_start_str)
+                    .bind(&window_start_str)
+                    .bind(&month_start_str),
+            )
+            .fetch_one::<CostPair>()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("cost_stats CH query: {e}")))?;
         (decode_i128(row.total), decode_i128(row.total_mtd))
     };
 
-    // Budget usage percentage: ratio of current spend to the monthly
-    // limit the caller's role-inline AI gateway constraints impose.
-    // After the limits refactor, budgets live on `rbac_roles.surface_
-    // constraints` (merged most-restrictive across roles) and the
-    // Redis counters are keyed per-user.
+    // 月度预算使用率：按指定 API 密钥筛选时只读取该密钥谱系自己的月度预算，
+    // 未指定密钥时沿用当前登录用户的角色月度预算。
     let budget_usage_pct: Option<f64> = {
         use think_watch_common::limits::{BudgetCap, BudgetPeriod, BudgetSubject, Surface, budget};
-        let constraints =
-            think_watch_auth::rbac::compute_user_surface_constraints(&state.db, caller_id)
-                .await
-                .unwrap_or_default();
-        let caps: Vec<BudgetCap> = constraints
-            .block(Surface::AiGateway)
-            .map(|block| {
-                block
-                    .budgets
-                    .iter()
-                    .filter(|b| b.enabled && b.period == BudgetPeriod::Monthly)
-                    .map(|b| BudgetCap {
-                        id: uuid::Uuid::nil(),
-                        subject_kind: BudgetSubject::User,
-                        subject_id: caller_id,
-                        period: b.period,
-                        limit_tokens: b.limit_tokens,
-                        enabled: true,
-                        expires_at: None,
-                        reason: None,
-                        created_by: None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let caps: Vec<BudgetCap> = if let Some(ref kf) = key_filter {
+            match kf.lineage_id {
+                Some(lid) if !empty_scope => repo::monthly_budget_caps_for_lineage(&state.db, lid)
+                    .await
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        } else {
+            let constraints =
+                think_watch_auth::rbac::compute_user_surface_constraints(&state.db, caller_id)
+                    .await
+                    .unwrap_or_default();
+            constraints
+                .block(Surface::AiGateway)
+                .map(|block| {
+                    block
+                        .budgets
+                        .iter()
+                        .filter(|b| b.enabled && b.period == BudgetPeriod::Monthly)
+                        .map(|b| BudgetCap {
+                            id: uuid::Uuid::nil(),
+                            subject_kind: BudgetSubject::User,
+                            subject_id: caller_id,
+                            period: b.period,
+                            limit_tokens: b.limit_tokens,
+                            enabled: true,
+                            expires_at: None,
+                            reason: None,
+                            created_by: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         if caps.is_empty() {
             None
         } else {
@@ -648,36 +722,18 @@ pub async fn get_cost_stats(
         let ch = ch_client(&state)?;
         let window_start_str = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
         let bucket_expr = ch_bucket_expr(range);
-        let sql_no_filter = format!(
+        let bucket_sql = format!(
             "SELECT toString({bucket_expr}) AS bucket, \
                     sum(ifNull(cost_usd, 0)) AS cost \
                FROM gateway_logs \
-             PREWHERE created_at >= parseDateTimeBestEffort(?) \
+             PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
               GROUP BY bucket ORDER BY bucket ASC"
         );
-        let sql_scoped = format!(
-            "SELECT toString({bucket_expr}) AS bucket, \
-                    sum(ifNull(cost_usd, 0)) AS cost \
-               FROM gateway_logs \
-             PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                AND has(?, user_id) \
-              GROUP BY bucket ORDER BY bucket ASC"
-        );
-        let rows: Vec<CostBucketCh> = match &user_filter {
-            None => ch
-                .query(&sql_no_filter)
-                .bind(&window_start_str)
-                .fetch_all::<CostBucketCh>()
-                .await
-                .map_err(ch_read_failed("cost_stats buckets"))?,
-            Some(ids) => ch
-                .query(&sql_scoped)
-                .bind(&window_start_str)
-                .bind(ids)
-                .fetch_all::<CostBucketCh>()
-                .await
-                .map_err(ch_read_failed("cost_stats buckets"))?,
-        };
+        let rows: Vec<CostBucketCh> = scope
+            .bind(ch.query(&bucket_sql).bind(&window_start_str))
+            .fetch_all::<CostBucketCh>()
+            .await
+            .map_err(ch_read_failed("cost_stats buckets"))?;
         let lookup: std::collections::HashMap<i64, Decimal> = rows
             .into_iter()
             .filter_map(|b| {
@@ -705,32 +761,20 @@ pub async fn get_cost_stats(
             struct PrevCost {
                 cost: i128,
             }
-            let prev = match &user_filter {
-                None => ch
-                    .query(
-                        "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_logs \
-                         PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                            AND created_at <  parseDateTimeBestEffort(?)",
-                    )
-                    .bind(&prev_start_str)
-                    .bind(&prev_end_str)
-                    .fetch_one::<PrevCost>()
-                    .await
-                    .map_err(ch_read_failed("cost_stats previous window"))?,
-                Some(ids) => ch
-                    .query(
-                        "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_logs \
-                         PREWHERE created_at >= parseDateTimeBestEffort(?) \
-                            AND created_at <  parseDateTimeBestEffort(?) \
-                            AND has(?, user_id)",
-                    )
-                    .bind(&prev_start_str)
-                    .bind(&prev_end_str)
-                    .bind(ids)
-                    .fetch_one::<PrevCost>()
-                    .await
-                    .map_err(ch_read_failed("cost_stats previous window"))?,
-            };
+            let prev_sql = format!(
+                "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_logs \
+                 PREWHERE created_at >= parseDateTimeBestEffort(?) \
+                    AND created_at <  parseDateTimeBestEffort(?){scope_sql}"
+            );
+            let prev = scope
+                .bind(
+                    ch.query(&prev_sql)
+                        .bind(&prev_start_str)
+                        .bind(&prev_end_str),
+                )
+                .fetch_one::<PrevCost>()
+                .await
+                .map_err(ch_read_failed("cost_stats previous window"))?;
             Some(decode_i128(prev.cost))
         }
     } else {
@@ -782,6 +826,7 @@ pub struct CostBreakdown {
 enum CostGroupBy {
     Model,
     User,
+    ApiKey,
     CostCenter,
     Provider,
 }
@@ -791,6 +836,7 @@ impl CostGroupBy {
         match s.to_ascii_lowercase().as_str() {
             "model" => Some(Self::Model),
             "user" => Some(Self::User),
+            "api_key" | "apikey" => Some(Self::ApiKey),
             "cost_center" | "costcenter" => Some(Self::CostCenter),
             "provider" => Some(Self::Provider),
             _ => None,
@@ -823,7 +869,7 @@ impl CostGroupBy {
                 None => {
                     return Err(format!(
                         "unknown group_by dimension: `{part}`. \
-                         Valid values: model, user, cost_center, provider"
+                         Valid values: model, user, api_key, cost_center, provider"
                     ));
                 }
             }
@@ -845,6 +891,9 @@ impl CostGroupBy {
         match self {
             Self::Model => "ifNull(model_id, '(none)')",
             Self::User => "ifNull(user_id, '(none)')",
+            // 按轮换透明的 api_key_lineage_id 分组（早期无 lineage 的老行回退到 api_key_id），
+            // 后续在 Rust 层反查 PG 转换为「密钥名 (前缀…)」可读标签。
+            Self::ApiKey => "ifNull(api_key_lineage_id, ifNull(api_key_id, ''))",
             // Raw api_key_id placeholder — the Rust post-pass
             // rewrites this into the cost_center label (or
             // '(untagged)' when no label is set).
@@ -862,6 +911,7 @@ impl CostGroupBy {
         match self {
             Self::Model => "model",
             Self::User => "user",
+            Self::ApiKey => "api_key",
             Self::CostCenter => "cost_center",
             Self::Provider => "provider",
         }
@@ -872,9 +922,9 @@ impl CostGroupBy {
 pub struct CostsQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
-    /// Comma-separated dimensions: `model` (default), `user`,
+    /// Comma-separated dimensions: `model` (default), `user`, `api_key`,
     /// `cost_center`, `provider`. Up to 3.
-    /// Example: `group_by=model,provider`.
+    /// Example: `group_by=api_key,model`.
     pub group_by: Option<String>,
     /// `json` (default) | `csv` — when `csv`, response is a text/csv
     /// download instead of JSON.
@@ -885,6 +935,8 @@ pub struct CostsQuery {
     /// Narrow rows to a specific team (only members visible to the
     /// caller are kept; cross-team requests collapse to empty).
     pub team_id: Option<uuid::Uuid>,
+    /// 按指定 API 密钥筛选（轮换透明，聚合同一 lineage_id 下全部代次）。
+    pub api_key_id: Option<uuid::Uuid>,
 }
 
 #[utoipa::path(
@@ -927,6 +979,7 @@ pub async fn get_costs(
             .and_utc(),
     };
     let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
+    let key_filter = resolve_api_key_filter(&state.db, params.api_key_id).await?;
     if matches!(user_filter, Some(ref v) if v.is_empty()) {
         return Ok(Json(CostBreakdown {
             items: Vec::new(),
@@ -979,54 +1032,32 @@ pub async fn get_costs(
         total_cost: i128,
     }
 
-    let sql_no_filter = format!(
-        "SELECT \
-            {d1_expr} AS dim1, \
-            {d2_expr} AS dim2, \
-            {d3_expr} AS dim3, \
-            toUInt64(count()) AS request_count, \
-            toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
-            toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
-            sum(ifNull(cost_usd, 0)) AS total_cost \
-         FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?) \
-         GROUP BY dim1, dim2, dim3 \
-         ORDER BY total_cost DESC \
-         LIMIT ?"
-    );
-    let sql_scoped = format!(
-        "SELECT \
-            {d1_expr} AS dim1, \
-            {d2_expr} AS dim2, \
-            {d3_expr} AS dim3, \
-            toUInt64(count()) AS request_count, \
-            toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
-            toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
-            sum(ifNull(cost_usd, 0)) AS total_cost \
-         FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?) \
-            AND has(?, user_id) \
-         GROUP BY dim1, dim2, dim3 \
-         ORDER BY total_cost DESC \
-         LIMIT ?"
-    );
-    let ch_rows: Vec<CostBreakdownRow> = match &user_filter {
-        None => ch
-            .query(&sql_no_filter)
-            .bind(&window_start_str)
-            .bind(ch_fetch_limit)
-            .fetch_all::<CostBreakdownRow>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("get_costs CH: {e}")))?,
-        Some(ids) => ch
-            .query(&sql_scoped)
-            .bind(&window_start_str)
-            .bind(ids)
-            .bind(ch_fetch_limit)
-            .fetch_all::<CostBreakdownRow>()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("get_costs CH: {e}")))?,
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: key_filter.as_ref(),
     };
+    let scope_sql = scope.sql_fragment();
+    let sql = format!(
+        "SELECT \
+            {d1_expr} AS dim1, \
+            {d2_expr} AS dim2, \
+            {d3_expr} AS dim3, \
+            toUInt64(count()) AS request_count, \
+            toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
+            toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
+            sum(ifNull(cost_usd, 0)) AS total_cost \
+         FROM gateway_logs \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         GROUP BY dim1, dim2, dim3 \
+         ORDER BY total_cost DESC \
+         LIMIT ?"
+    );
+    let ch_rows: Vec<CostBreakdownRow> = scope
+        .bind(ch.query(&sql).bind(&window_start_str))
+        .bind(ch_fetch_limit)
+        .fetch_all::<CostBreakdownRow>()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("get_costs CH: {e}")))?;
 
     // Stage 1 — rebuild `dim_values` using only the dims the user
     // asked for, picking from the fixed dim1/dim2/dim3 slots.
@@ -1140,6 +1171,32 @@ pub async fn get_costs(
         }
     };
 
+    let api_key_idx = dims.iter().position(|d| *d == CostGroupBy::ApiKey);
+    let api_key_labels: std::collections::HashMap<String, String> = match api_key_idx {
+        None => std::collections::HashMap::new(),
+        Some(idx) => {
+            let ids: Vec<uuid::Uuid> = paged
+                .iter()
+                .filter_map(|(dim_values, _)| uuid::Uuid::parse_str(&dim_values[idx]).ok())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let rows = repo::key_labels_by_ids_or_lineages(&state.db, &ids).await?;
+                let mut map = std::collections::HashMap::new();
+                for (id, lineage_id, name, key_prefix) in rows {
+                    let label = format_api_key_label(&name, &key_prefix);
+                    map.entry(lineage_id.to_string())
+                        .or_insert_with(|| label.clone());
+                    map.entry(id.to_string()).or_insert(label);
+                }
+                map
+            }
+        }
+    };
+
     let items: Vec<CostItem> = paged
         .into_iter()
         .map(|(dim_values, (req, in_tok, out_tok, cost))| {
@@ -1149,11 +1206,16 @@ pub async fn get_costs(
             total_cost_sum += cost;
             let mut dimensions = std::collections::HashMap::new();
             for (i, (d, v)) in dims.iter().zip(dim_values).enumerate() {
-                // A user who has since been deleted keeps their spend in
-                // the report — fall back to the id rather than dropping
-                // the row or showing a blank.
+                // A user or API key that has since been deleted keeps their spend in
+                // the report — fall back to the id rather than dropping the row.
                 let v = if Some(i) == user_idx {
                     user_labels.get(&v).cloned().unwrap_or(v)
+                } else if Some(i) == api_key_idx {
+                    if v.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        api_key_labels.get(&v).cloned().unwrap_or(v)
+                    }
                 } else {
                     v
                 };
@@ -1294,6 +1356,69 @@ mod helper_tests {
             CostGroupBy::parse_multi(Some("USER")).unwrap(),
             vec![CostGroupBy::User]
         );
+        assert_eq!(
+            CostGroupBy::parse_multi(Some("api_key")).unwrap(),
+            vec![CostGroupBy::ApiKey]
+        );
+        assert_eq!(
+            CostGroupBy::parse_multi(Some("apikey")).unwrap(),
+            vec![CostGroupBy::ApiKey]
+        );
+    }
+
+    #[test]
+    fn scope_sql_combines_user_and_api_key_filters() {
+        let user_ids = vec!["u1".to_string()];
+        let kf_lineage = ApiKeyFilter {
+            column: "api_key_lineage_id",
+            value: "lin-1".to_string(),
+            lineage_id: Some(uuid::Uuid::nil()),
+        };
+        let kf_raw = ApiKeyFilter {
+            column: "api_key_id",
+            value: "key-1".to_string(),
+            lineage_id: None,
+        };
+        assert_eq!(
+            ScopeSql {
+                user_ids: None,
+                api_key: None
+            }
+            .sql_fragment(),
+            ""
+        );
+        assert_eq!(
+            ScopeSql {
+                user_ids: Some(&user_ids),
+                api_key: None
+            }
+            .sql_fragment(),
+            " AND has(?, user_id)"
+        );
+        assert_eq!(
+            ScopeSql {
+                user_ids: None,
+                api_key: Some(&kf_lineage)
+            }
+            .sql_fragment(),
+            " AND api_key_lineage_id = ?"
+        );
+        assert_eq!(
+            ScopeSql {
+                user_ids: Some(&user_ids),
+                api_key: Some(&kf_raw)
+            }
+            .sql_fragment(),
+            " AND has(?, user_id) AND api_key_id = ?"
+        );
+    }
+
+    #[test]
+    fn format_api_key_label_handles_variants() {
+        assert_eq!(format_api_key_label("codex", "tw-a91f"), "codex (tw-a91f…)");
+        assert_eq!(format_api_key_label("codex", ""), "codex");
+        assert_eq!(format_api_key_label("", "tw-a91f"), "tw-a91f…");
+        assert_eq!(format_api_key_label("  ", "  "), "(none)");
     }
 
     #[test]

@@ -221,6 +221,8 @@ ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS body_capture_status LowCardina
 -- handle a bare Nullable column.
 ALTER TABLE gateway_logs ADD INDEX IF NOT EXISTS idx_request_body  ifNull(request_body, '')  TYPE tokenbf_v1(512, 3, 0) GRANULARITY 4;
 ALTER TABLE gateway_logs ADD INDEX IF NOT EXISTS idx_response_body ifNull(response_body, '') TYPE tokenbf_v1(512, 3, 0) GRANULARITY 4;
+-- 加速按轮换透明的 api_key_lineage_id 过滤用量与成本分析查询
+ALTER TABLE gateway_logs ADD INDEX IF NOT EXISTS idx_api_key_lineage api_key_lineage_id TYPE bloom_filter GRANULARITY 4;
 
 CREATE TABLE IF NOT EXISTS mcp_logs (
     id               String,

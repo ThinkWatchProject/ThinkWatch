@@ -22,6 +22,33 @@ pub(crate) struct ManagedProxy {
 }
 
 impl ManagedProxy {
+    /// 转换为 Core 的 `tw_config::Proxy` 结构，供 Hosted Web Tools 复用同一套出站代理。
+    pub fn to_core_proxy(&self, encryption_key: &str) -> Result<tw_config::Proxy, AppError> {
+        let kind: tw_config::ProxyKind = serde_json::from_value(serde_json::json!(self.kind))
+            .map_err(|_| AppError::BadRequest("Invalid proxy kind".into()))?;
+        let auth = if let Some((username, ciphertext)) =
+            self.username.as_ref().zip(self.password_encrypted.as_ref())
+        {
+            let key = crypto::parse_encryption_key(encryption_key)?;
+            let password = String::from_utf8(crypto::decrypt(ciphertext, &key)?)
+                .context("Proxy password is not valid UTF-8")?;
+            // 托管代理密码在控制台按字面量存储，转义 `${` 避免被 Core 展开为宿主机环境变量。
+            let escaped = password.replace("${", "$${");
+            Some(tw_config::proxy::ProxyAuth {
+                user: username.clone(),
+                pass: tw_config::Secret::new(escaped),
+            })
+        } else {
+            None
+        };
+        Ok(tw_config::Proxy {
+            name: self.name.clone(),
+            kind,
+            addr: self.addr.clone(),
+            auth,
+        })
+    }
+
     pub fn client(&self, encryption_key: &str) -> Result<reqwest::Client, AppError> {
         let mut proxy = reqwest::Proxy::all(format!("{}://{}", self.kind, self.addr))
             .map_err(|_| AppError::BadRequest("Invalid proxy address".into()))?;
@@ -43,7 +70,9 @@ impl ManagedProxy {
 #[derive(Clone)]
 pub(crate) struct ProviderEgress {
     deployment: Arc<BTreeMap<String, reqwest::Client>>,
+    deployment_proxies: Arc<Vec<tw_config::Proxy>>,
     managed: Arc<ArcSwap<BTreeMap<String, reqwest::Client>>>,
+    managed_proxies: Arc<ArcSwap<Vec<tw_config::Proxy>>>,
     pub reload_lock: Arc<Mutex<()>>,
 }
 
@@ -87,9 +116,18 @@ impl ProviderEgress {
         }
         Ok(Self {
             deployment: Arc::new(clients),
+            deployment_proxies: Arc::new(config.proxies),
             managed: Arc::new(ArcSwap::default()),
+            managed_proxies: Arc::new(ArcSwap::from_pointee(Vec::new())),
             reload_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// 导出全部已注册的部署代理与托管代理（供 Hosted Web Tools 复用）。
+    pub fn core_proxies(&self) -> Vec<tw_config::Proxy> {
+        let mut out = (*self.deployment_proxies).clone();
+        out.extend(self.managed_proxies.load().iter().cloned());
+        out
     }
 
     pub fn client(&self, name: &str) -> Result<reqwest::Client, AppError> {
@@ -116,20 +154,26 @@ impl ProviderEgress {
             .fetch_all(db)
             .await?;
         let mut clients = BTreeMap::new();
+        let mut core_list = Vec::new();
         for row in rows {
             if self.is_deployment_name(&row.name) {
                 continue;
             }
-            match row.client(encryption_key) {
-                Ok(client) => {
+            match (
+                row.client(encryption_key),
+                row.to_core_proxy(encryption_key),
+            ) {
+                (Ok(client), Ok(core_proxy)) => {
                     clients.insert(row.name, client);
+                    core_list.push(core_proxy);
                 }
-                Err(error) => {
+                (Err(error), _) | (_, Err(error)) => {
                     tracing::error!(proxy = %row.name, %error, "Could not load provider proxy");
                 }
             }
         }
         self.managed.store(Arc::new(clients));
+        self.managed_proxies.store(Arc::new(core_list));
         Ok(())
     }
 

@@ -153,6 +153,7 @@ pub async fn init_state(
         blob_store,
         blob_redactor,
         saved_secrets,
+        in_flight: Arc::new(think_watch_gateway::in_flight::InFlightRegistry::new()),
     };
 
     Ok(state)
@@ -399,6 +400,12 @@ pub async fn spawn_config_subscriber(state: &AppState) -> anyhow::Result<()> {
             tracing::warn!("Gateway-router reload subscriber failed: {e}");
             return;
         }
+        if let Err(e) = sub_router
+            .subscribe(think_watch_gateway::in_flight::GATEWAY_ABORT_CHANNEL)
+            .await
+        {
+            tracing::warn!("Gateway abort subscriber failed: {e}");
+        }
         loop {
             match rx.recv().await {
                 Ok(msg) if msg.channel == app::GATEWAY_ROUTER_CHANGED_CHANNEL => {
@@ -413,6 +420,11 @@ pub async fn spawn_config_subscriber(state: &AppState) -> anyhow::Result<()> {
                         continue;
                     }
                     tracing::info!("Gateway router hot-reloaded via pub/sub");
+                }
+                Ok(msg) if msg.channel == think_watch_gateway::in_flight::GATEWAY_ABORT_CHANNEL => {
+                    if let Some(payload) = msg.value.as_str() {
+                        router_state.in_flight.handle_pubsub_message(&payload);
+                    }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -452,5 +464,9 @@ pub fn spawn_background_tasks(state: &AppState) {
         state.db.clone(),
         state.dynamic_config.clone(),
         state.audit.clone(),
+    );
+    think_watch_gateway::in_flight::spawn_heartbeat_loop(
+        state.in_flight.clone(),
+        state.redis.clone(),
     );
 }

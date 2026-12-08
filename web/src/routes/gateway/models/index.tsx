@@ -22,7 +22,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { AlertCircle, Brain, Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, Brain, Compass, Plus, Trash2 } from 'lucide-react';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -50,6 +51,9 @@ import { BatchImportDialog } from './BatchImportDialog';
 import { ModelDetailSheet } from './ModelDetailSheet';
 import { ModelEditorDialog } from './ModelEditorDialog';
 import { RouteEditorDialog } from './RouteEditorDialog';
+import { RoutingRulesPanel } from './RoutingRulesPanel';
+import { RoutingDryRunDialog } from './RoutingDryRunDialog';
+import { AddToAliasDialog } from './AddToAliasDialog';
 // Re-export the constants/types that other routes import from
 // `'./models'` (e.g. RoutingModeSection consumes AUTO_TARGETS +
 // RoutingStrategy). They live in `./models/types` now, but the
@@ -184,6 +188,9 @@ export function ModelsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [activeTab, setActiveTab] = useState<'models' | 'rules'>('models');
+  const [dryRunOpen, setDryRunOpen] = useState(false);
+  const [aliasTargetModel, setAliasTargetModel] = useState<string | null>(null);
 
   // Global default routing strategy. The wizard's mode picker uses it
   // to label "this model uses the global default" vs "this model
@@ -505,9 +512,9 @@ export function ModelsPage() {
   /* ---------- render ---------- */
 
   return (
-    <div className="flex flex-col flex-1 min-h-0">
+    <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'models' | 'rules')} className="flex flex-col flex-1 min-h-0">
       {/* Header */}
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex items-center justify-between mb-2">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">{t('models.title')}</h1>
           <p className="text-muted-foreground">{t('models.subtitle')}</p>
@@ -515,21 +522,40 @@ export function ModelsPage() {
         <div className="flex items-center gap-2">
           <Button
             variant="outline"
-            onClick={() => setBatchImport({ open: true, initialProviderId: null })}
-            disabled={providers.length === 0 || !hasPermission('models:write')}
+            onClick={() => setDryRunOpen(true)}
+            disabled={!hasPermission('models:read')}
           >
-            <Plus className="mr-1 h-3.5 w-3.5" />
-            {t('models.addRoutes')}
+            <Compass className="mr-1 h-3.5 w-3.5" />
+            {t('models.dryRun.button')}
           </Button>
-          <Button
-            onClick={openCreateModel}
-            disabled={!hasPermission('models:write')}
-          >
-            <Plus className="mr-1 h-3.5 w-3.5" />
-            {t('models.addModel')}
-          </Button>
+          {activeTab === 'models' && (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => setBatchImport({ open: true, initialProviderId: null })}
+                disabled={providers.length === 0 || !hasPermission('models:write')}
+              >
+                <Plus className="mr-1 h-3.5 w-3.5" />
+                {t('models.addRoutes')}
+              </Button>
+              <Button
+                onClick={openCreateModel}
+                disabled={!hasPermission('models:write')}
+              >
+                <Plus className="mr-1 h-3.5 w-3.5" />
+                {t('models.addModel')}
+              </Button>
+            </>
+          )}
         </div>
       </div>
+
+      <TabsList className="mb-3 self-start">
+        <TabsTrigger value="models">{t('models.tabs.catalog')}</TabsTrigger>
+        <TabsTrigger value="rules">{t('models.tabs.rules')}</TabsTrigger>
+      </TabsList>
+
+      <TabsContent value="models" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -663,6 +689,7 @@ export function ModelsPage() {
                     selected={selectedIds.has(m.id)}
                     onToggleSelect={() => toggleSelect(m.id)}
                     onOpen={() => openDetail(m.model_id)}
+                    onAddToAlias={() => setAliasTargetModel(m.model_id)}
                     onDelete={() => setDeleteModel(m)}
                   />
                 ))}
@@ -771,6 +798,19 @@ export function ModelsPage() {
         onUpdateModelStrategy={updateModelStrategy}
         onBatchUpdateWeights={batchUpdateWeights}
       />
-    </div>
+
+      <AddToAliasDialog
+        open={aliasTargetModel !== null}
+        modelId={aliasTargetModel}
+        onClose={() => setAliasTargetModel(null)}
+      />
+      </TabsContent>
+
+      <TabsContent value="rules" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
+        <RoutingRulesPanel />
+      </TabsContent>
+
+      <RoutingDryRunDialog open={dryRunOpen} onOpenChange={setDryRunOpen} />
+    </Tabs>
   );
 }
