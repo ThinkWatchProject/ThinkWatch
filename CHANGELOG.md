@@ -11,6 +11,24 @@ target.
 
 ## [Unreleased]
 
+## [4.3.0] — 2026-12-08
+
+This release aligns the enterprise gateway and admin console with ThinkWatch Lite across account management, routing, diagnostics, per-key analytics, log inspection, and internationalization.
+
+### Added
+
+- **ChatGPT quota reset cards, token import, and account status monitoring**: Redeem ChatGPT quota reset cards with circuit-breaker recovery, import existing ChatGPT `access_token` / `refresh_token` credentials (including one-click Codex `auth.json` parsing), and view provider balance, subscription windows, and `needs_login` alerts directly in the providers table and dashboard.
+- **Custom OAuth providers & Core gateway options**: Added a distributed serialized refresh engine for custom OAuth AI upstreams (PostgreSQL row-locked refresh with encrypted secret storage), outbound proxy binding for Hosted Web Tools, configurable `on_proxy_fail` behavior, cross-protocol `use_client_prompt_cache_key`, and provider-level `reasoning_history` defaults.
+- **L1/L3 diagnostics & cluster-wide request abort**: Probe saved providers with L1 connectivity checks and L3 streaming generation tests (with pre-run cost estimates, TTFT, and token throughput), and inspect or abort active requests and sessions across all gateway replicas over Redis without tripping upstream circuit breakers.
+- **Advanced model routing**: Upgraded model aliases to ordered multi-target fallback lists with quick "Add to alias…" actions, added route priority tiers (`1..=1000`), ordered conditional routing rules (`routing_rules`), and a read-only routing dry-run sandbox.
+- **Per-API-key usage & cost analytics**: Filter Usage and Costs reports by API key with rotation-transparent `api_key_lineage_id` aggregation and strict role/team scope enforcement, break down spend with the new `api_key` dimension (including pivot tables and CSV export), and jump straight from API Keys and Gateway Logs to per-key usage.
+- **Structured gateway log body viewer**: Upgraded captured payload inspection with a **Parsed / Raw payload** switcher across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini formats (including SSE fallback), collapsible system prompts/tools/earlier turns, reasoning blocks, GFM Markdown tables, and independent truncation notices while keeping `logs:read_bodies` and `audit.body_viewed` auditing intact.
+- **6-language console internationalization**: Expanded the admin console, date pickers, and built-in security rule catalog to English, Simplified Chinese, Traditional Chinese (`zh-TW`), Japanese (`ja`), Korean (`ko`), and Spanish (`es`), enforced by CI parity and placeholder checks.
+
+### Changed
+
+- Aligned the primary action button position across **Providers** and **Outbound proxy** tabs in the header toolbar.
+
 ## [4.2.0] — 2026-12-08
 
 ### Added
