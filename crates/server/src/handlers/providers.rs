@@ -1,11 +1,16 @@
 use axum::Json;
 use axum::extract::{Path, State};
 pub mod account;
-use think_watch_gateway::chatgpt_account::{CREDENTIAL_FIELD, PROVIDER_TYPE as CHATGPT};
+use think_watch_gateway::chatgpt_account::{
+    ACCOUNT_META_FIELD, CREDENTIAL_FIELD, PROVIDER_TYPE as CHATGPT, jwt_expires_at,
+};
+use think_watch_gateway::oauth_account::{
+    OAUTH_CREDENTIAL_FIELD, OAUTH_META_FIELD, OAuthCredential,
+};
 use think_watch_gateway::protocol::UpstreamProtocol;
 use uuid::Uuid;
 
-use think_watch_common::dto::{CreateProviderRequest, ProviderHeader};
+use think_watch_common::dto::{CreateProviderRequest, OAuthCredentialInput, ProviderHeader};
 use think_watch_common::errors::AppError;
 use think_watch_common::models::Provider;
 
@@ -162,6 +167,7 @@ fn redact_provider_secrets(provider: &mut Provider) {
         return;
     };
     obj.remove(CREDENTIAL_FIELD);
+    obj.remove(OAUTH_CREDENTIAL_FIELD);
     for field in ["aws_secret_access_key", "aws_session_token"] {
         if let Some(secret) = obj.get_mut(field) {
             *secret = serde_json::Value::String(String::new());
@@ -205,13 +211,24 @@ fn encrypt_aws_secret_in_config(
 }
 
 mod balance;
-pub(crate) use balance::{read_balance, read_subscription_quota};
+pub(crate) use balance::{
+    list_provider_status_summary, list_subscription_resets, read_balance, read_subscription_quota,
+    refresh_provider_status, spawn_provider_status_loop, use_subscription_reset,
+};
+mod probe;
+pub(crate) use probe::{probe_l1, probe_l3, probe_l3_estimate};
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProviderOptions {
     pub proxy: Option<String>,
+    #[schema(value_type = String)]
+    pub on_proxy_fail: tw_config::OnProxyFail,
     pub forward_client_identity: bool,
+    pub use_client_prompt_cache_key: bool,
+    #[schema(value_type = String)]
+    pub reasoning_history: tw_config::ReasoningHistory,
+    pub reasoning_history_group: Option<String>,
     pub max_concurrent: Option<u32>,
     #[schema(value_type = Vec<serde_json::Value>)]
     pub limits: Vec<tw_config::KeyLimit>,
@@ -243,6 +260,14 @@ impl ProviderOptions {
                 "This provider cannot forward client identity".into(),
             ));
         }
+        if let Some(group) = &self.reasoning_history_group {
+            let trimmed = group.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+                return Err(AppError::BadRequest(
+                    "Reasoning history group must be 1 to 64 printable characters".into(),
+                ));
+            }
+        }
         // Redis retains limit windows independently of audit log retention.
         tw_config::check_provider_limits(provider_type, &self.limits, 31)
             .map_err(|error| AppError::BadRequest(error.msg().text))?;
@@ -253,6 +278,157 @@ impl ProviderOptions {
         }
         Ok(())
     }
+}
+
+/// 将前端提交的通用 OAuth 表单配置解析为完整的 Core `tw_config::OAuth`。
+/// 编辑或测试已保存提供商时，留空的敏感字段（refresh_token / client_secret）会从已有密文中保留。
+fn resolve_oauth_input(
+    input: &OAuthCredentialInput,
+    existing_config: Option<&serde_json::Value>,
+    encryption_key: &str,
+    validate_url: &think_watch_common::validation::UrlValidator,
+) -> Result<tw_config::OAuth, AppError> {
+    let endpoint = input.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err(AppError::BadRequest(
+            "OAuth token endpoint is required".into(),
+        ));
+    }
+    validate_url(endpoint)?;
+
+    let refresh_before = input
+        .refresh_before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(spec) = refresh_before.as_deref() {
+        let secs = tw_config::parse_duration_secs(spec).ok_or_else(|| {
+            AppError::BadRequest(
+                "OAuth refresh_before must be a duration such as 30s, 5m, or 1h".into(),
+            )
+        })?;
+        if !(1..=86_400).contains(&secs) {
+            return Err(AppError::BadRequest(
+                "OAuth refresh_before must be between 1s and 24h".into(),
+            ));
+        }
+    }
+
+    let existing = existing_config
+        .and_then(|cfg| cfg.get(OAUTH_CREDENTIAL_FIELD))
+        .and_then(|raw| OAuthCredential::decrypt(raw, encryption_key).ok())
+        .map(|cred| cred.oauth);
+
+    let new_refresh = input
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let refresh_changed = new_refresh
+        .as_deref()
+        .is_some_and(|rt| existing.as_ref().is_none_or(|prev| prev.refresh != rt));
+    let endpoint_changed = existing
+        .as_ref()
+        .is_none_or(|prev| prev.endpoint != endpoint);
+
+    let refresh = new_refresh
+        .or_else(|| existing.as_ref().map(|prev| prev.refresh.clone()))
+        .ok_or_else(|| AppError::BadRequest("OAuth refresh token is required".into()))?;
+
+    let new_access = input
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (access, expires_at) = if let Some(token) = new_access {
+        let exp = jwt_expires_at(&token).map(|dt| dt.to_rfc3339());
+        (Some(token), exp)
+    } else if !refresh_changed && !endpoint_changed {
+        existing
+            .as_ref()
+            .map(|prev| (prev.access.clone(), prev.expires_at.clone()))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    let client_id = input
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let client_secret = if input.clear_client_secret {
+        None
+    } else {
+        input
+            .client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing.and_then(|prev| prev.client_secret))
+    };
+
+    Ok(tw_config::OAuth {
+        access,
+        expires_at,
+        refresh,
+        endpoint: endpoint.to_owned(),
+        client_id,
+        client_secret,
+        refresh_before,
+    })
+}
+
+/// 将通用 OAuth 凭据加密写入 `config_json`，或根据 `clear` 清除。
+fn apply_oauth_config(
+    provider_type: &str,
+    input: &OAuthCredentialInput,
+    config: &mut serde_json::Value,
+    existing_config: Option<&serde_json::Value>,
+    encryption_key: &str,
+    validate_url: &think_watch_common::validation::UrlValidator,
+) -> Result<(), AppError> {
+    if matches!(provider_type, CHATGPT | "bedrock") {
+        return Err(AppError::BadRequest(
+            "This provider manages authentication separately and does not accept custom OAuth"
+                .into(),
+        ));
+    }
+    let obj = config
+        .as_object_mut()
+        .ok_or_else(|| AppError::BadRequest("Provider config must be an object".into()))?;
+    if input.clear {
+        obj.remove(OAUTH_CREDENTIAL_FIELD);
+        obj.remove(OAUTH_META_FIELD);
+        obj.remove(ACCOUNT_META_FIELD);
+        return Ok(());
+    }
+    let oauth = resolve_oauth_input(input, existing_config, encryption_key, validate_url)?;
+    let credential = OAuthCredential::new(oauth);
+    let encrypted = credential.encrypt(encryption_key)?;
+    let meta = serde_json::to_value(credential.meta()).map_err(anyhow::Error::from)?;
+    obj.insert(OAUTH_CREDENTIAL_FIELD.to_string(), encrypted);
+    obj.insert(OAUTH_META_FIELD.to_string(), meta);
+    // 管理员更新凭据后清除旧的 needs_login 标记。
+    obj.remove(ACCOUNT_META_FIELD);
+    // 避免静态 Authorization 请求头与 OAuth 动态 Bearer 冲突。
+    if let Some(headers) = obj
+        .get_mut("headers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        headers.retain(|header| {
+            !header["key"]
+                .as_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case("authorization"))
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn outbound_client(
@@ -367,7 +543,12 @@ pub async fn create_provider(
             "Provider config must be an object".into(),
         ));
     }
-    if config.get(CREDENTIAL_FIELD).is_some() || config.get("signed_in").is_some() {
+    if config.get(CREDENTIAL_FIELD).is_some()
+        || config.get(ACCOUNT_META_FIELD).is_some()
+        || config.get(OAUTH_CREDENTIAL_FIELD).is_some()
+        || config.get(OAUTH_META_FIELD).is_some()
+        || config.get("signed_in").is_some()
+    {
         return Err(AppError::BadRequest(
             "Provider account credentials must be authorized".into(),
         ));
@@ -382,6 +563,18 @@ pub async fn create_provider(
     }
     encrypt_aws_secret_in_config(&mut config, &state.config.encryption_key)?;
     config["headers"] = encrypt_headers_for_storage(&req.headers, &state.config.encryption_key)?;
+    if let Some(oauth) = &req.oauth
+        && !oauth.clear
+    {
+        apply_oauth_config(
+            &req.provider_type,
+            oauth,
+            &mut config,
+            None,
+            &state.config.encryption_key,
+            &state.url_validator,
+        )?;
+    }
 
     let min_speed = min_speed(
         req.min_speed_tokens_per_sec,
@@ -441,7 +634,7 @@ async fn authorize_save(
     provider_id: Option<Uuid>,
     provider_type: &str,
     base_url: &str,
-) -> Result<Option<(account::Kind, serde_json::Value)>, AppError> {
+) -> Result<Option<(account::Kind, account::ApprovedAccount)>, AppError> {
     let Some(login_id) = login_id else {
         return Ok(None);
     };
@@ -460,7 +653,7 @@ async fn authorize_save(
 fn set_account_credential(
     config: &mut serde_json::Value,
     kind: account::Kind,
-    credential: &serde_json::Value,
+    approval: &account::ApprovedAccount,
 ) -> Result<(), AppError> {
     if let Some(signed_in) = kind.signed_in() {
         config["signed_in"] = serde_json::to_value(signed_in).map_err(anyhow::Error::from)?;
@@ -473,10 +666,13 @@ fn set_account_credential(
                 .as_str()
                 .is_some_and(|name| name.eq_ignore_ascii_case("x-api-key"))
         });
-        headers.push(serde_json::json!({ "key": "x-api-key", "value": credential }));
+        headers.push(serde_json::json!({ "key": "x-api-key", "value": approval.credential }));
     } else {
-        config[CREDENTIAL_FIELD] = credential.clone();
+        config[CREDENTIAL_FIELD] = approval.credential.clone();
         config["preset"] = serde_json::json!("openai");
+        if let Some(meta) = &approval.meta {
+            config[ACCOUNT_META_FIELD] = meta.clone();
+        }
     }
     Ok(())
 }
@@ -600,6 +796,8 @@ pub struct UpdateProviderRequest {
     pub account_login_id: Option<Uuid>,
     pub(crate) options: Option<ProviderOptions>,
     bedrock_auth: Option<BedrockAuthUpdate>,
+    /// 更新或清除通用自定义 OAuth 凭据。
+    pub oauth: Option<OAuthCredentialInput>,
     pub display_name: Option<String>,
     /// The upstream's URL, or for Bedrock its AWS region (`us-east-1`).
     pub base_url: Option<String>,
@@ -753,6 +951,17 @@ pub async fn update_provider(
         }
         credentials.apply(&mut config_json, &state.config.encryption_key)?;
     }
+    let oauth_changed = req.oauth.is_some();
+    if let Some(oauth) = &req.oauth {
+        apply_oauth_config(
+            &existing.provider_type,
+            oauth,
+            &mut config_json,
+            Some(&existing.config_json),
+            &state.config.encryption_key,
+            &state.url_validator,
+        )?;
+    }
     if let Some(protocol) = &req.upstream_protocol {
         if let Some(value) = protocol {
             validate_provider_protocol(&existing.provider_type, value)?;
@@ -801,6 +1010,7 @@ pub async fn update_provider(
         || req.upstream_protocol.is_some()
         || req.account_login_id.is_some()
         || bedrock_auth_changed
+        || oauth_changed
     {
         let cleared = match repo::clear_learned_protocols(&state.db, id).await {
             Ok(cleared) => cleared,
@@ -937,6 +1147,8 @@ pub struct TestProviderRequest {
     /// that dialog would always hit upstream unauthenticated.
     #[serde(default)]
     pub provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub oauth: Option<OAuthCredentialInput>,
     #[serde(
         default,
         deserialize_with = "crate::handlers::serde_util::deserialize_some"
@@ -1009,7 +1221,7 @@ pub async fn test_provider(
         .require_global_permission(&state.db, permission)
         .await?;
 
-    let stored = match req.provider_id {
+    let stored_provider = match req.provider_id {
         Some(provider_id) => {
             let provider = repo::find_live(&state.db, provider_id)
                 .await?
@@ -1022,15 +1234,28 @@ pub async fn test_provider(
                     "An account connection uses its authorized service endpoint".into(),
                 ));
             }
-            Some(ProviderMaterials::from_provider(
-                &provider,
-                &state.config.encryption_key,
-                Some(&state.db),
-            ))
+            Some(provider)
         }
         None => None,
     };
-    let materials = test_materials(req, stored.as_ref());
+    let stored = stored_provider.as_ref().map(|provider| {
+        ProviderMaterials::from_provider(provider, &state.config.encryption_key, Some(&state.db))
+    });
+    let ephemeral_oauth = match &req.oauth {
+        Some(input) if !input.clear => Some(resolve_oauth_input(
+            input,
+            stored_provider.as_ref().map(|p| &p.config_json),
+            &state.config.encryption_key,
+            &state.url_validator,
+        )?),
+        _ => None,
+    };
+    let clear_stored_oauth = req.oauth.as_ref().is_some_and(|input| input.clear);
+    let mut materials = test_materials(req, stored.as_ref());
+    if clear_stored_oauth {
+        materials.oauth = None;
+    }
+    materials.ephemeral_oauth = ephemeral_oauth;
 
     let client = outbound_client(&state, materials.options.proxy.as_deref())?;
     run_provider_test(&materials, client, &state.url_validator).await
@@ -1097,6 +1322,8 @@ fn test_materials(
         protocol: stored.and_then(|s| s.protocol),
         preset,
         chatgpt: stored.and_then(|s| s.chatgpt.clone()),
+        oauth: stored.and_then(|s| s.oauth.clone()),
+        ephemeral_oauth: None,
         options: ProviderOptions {
             proxy: req
                 .proxy
@@ -1128,6 +1355,29 @@ pub(crate) async fn run_provider_test(
         return Err(AppError::BadRequest("base_url is required".into()));
     }
 
+    // 如配置了通用自定义 OAuth，优先动态获取 Bearer 令牌并覆盖静态 Authorization 头。
+    let mut resolved_headers = m.headers.clone();
+    if let Some(ephemeral) = &m.ephemeral_oauth {
+        let cache = tw_gateway::oauth::Cache::new();
+        let (access, _) = match cache.token(&m.name, ephemeral, &client).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Ok(Json(
+                    Listing::Failed(error.msg().text.clone()).into_response(0),
+                ));
+            }
+        };
+        resolved_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        resolved_headers.push(("authorization".to_string(), format!("Bearer {access}")));
+    } else if let Some(account) = &m.oauth {
+        let auth_headers = match account.headers(&client, None).await {
+            Ok(headers) => headers,
+            Err(error) => return Ok(Json(Listing::Failed(error.to_string()).into_response(0))),
+        };
+        resolved_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        resolved_headers.extend(auth_headers);
+    }
+
     // `client` is the shared http_client: it carries the central
     // `redirect::Policy::none()` SSRF defense and the
     // `perf.http_client_secs` timeout knob, which a fresh client built
@@ -1157,7 +1407,7 @@ pub(crate) async fn run_provider_test(
                 "azure_v1" => tw_config::Protocol::OpenaiResponses,
                 _ => tw_config::Protocol::OpenaiChat,
             };
-            (m.base_url.as_str(), protocol, m.headers.clone())
+            (m.base_url.as_str(), protocol, resolved_headers.clone())
         };
         let result = tw_gateway::probe(&client, base_url, &headers, Some(protocol)).await;
         let latency_ms = result.latency_ms;
@@ -1240,7 +1490,7 @@ pub(crate) async fn run_provider_test(
     } else {
         let url = probe_url(&m.provider_type, &m.base_url, validate)?;
         started = std::time::Instant::now();
-        list_models(&client, &url, &m.headers).await
+        list_models(&client, &url, &resolved_headers).await
     };
     let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -1549,6 +1799,8 @@ mod tests {
             protocol: None,
             preset: None,
             chatgpt: None,
+            oauth: None,
+            ephemeral_oauth: None,
             options: ProviderOptions::default(),
             aws: keys("AKIA-saved", "secret-saved"),
             min_speed: None,
@@ -1572,6 +1824,7 @@ mod tests {
                 ..Default::default()
             }),
             provider_id: None,
+            oauth: None,
             proxy: None,
         }
     }
@@ -1696,6 +1949,134 @@ mod tests {
         assert!(
             msg.contains("decrypt"),
             "expected decrypt failure, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn provider_options_validates_reasoning_history_and_new_fields() {
+        let mut opts = ProviderOptions {
+            use_client_prompt_cache_key: true,
+            on_proxy_fail: tw_config::OnProxyFail::Direct,
+            reasoning_history: tw_config::ReasoningHistory::ContentBlocks,
+            reasoning_history_group: Some("vendor-cluster-a".into()),
+            ..Default::default()
+        };
+        opts.validate("openai").unwrap();
+
+        opts.reasoning_history_group = Some("   ".into());
+        assert!(opts.validate("openai").is_err());
+
+        opts.reasoning_history_group = Some("a".repeat(65));
+        assert!(opts.validate("openai").is_err());
+
+        opts.reasoning_history_group = Some("bad\nline".into());
+        assert!(opts.validate("openai").is_err());
+    }
+
+    #[test]
+    fn apply_oauth_encrypts_preserves_blank_secrets_and_clears() {
+        let key = test_hex_key();
+        let allow_urls: think_watch_common::validation::UrlValidator =
+            std::sync::Arc::new(|_: &str| Ok(()));
+
+        let mut config = serde_json::json!({
+            "headers": [
+                { "key": "Authorization", "value": encrypt_secret_to_json("Bearer static-key", key).unwrap() },
+                { "key": "X-Custom", "value": encrypt_secret_to_json("keep", key).unwrap() }
+            ]
+        });
+
+        let create_input = OAuthCredentialInput {
+            endpoint: "https://auth.example.com/oauth/token".into(),
+            refresh_token: Some("rt-initial".into()),
+            access_token: Some("at-initial".into()),
+            client_id: Some("cid-1".into()),
+            client_secret: Some("csec-initial".into()),
+            refresh_before: Some("5m".into()),
+            ..Default::default()
+        };
+        apply_oauth_config("custom", &create_input, &mut config, None, key, &allow_urls).unwrap();
+
+        assert!(JsonSecret::json_is_encrypted(
+            &config[OAUTH_CREDENTIAL_FIELD]
+        ));
+        assert_eq!(
+            config[OAUTH_META_FIELD]["endpoint"],
+            "https://auth.example.com/oauth/token"
+        );
+        assert_eq!(config[OAUTH_META_FIELD]["has_refresh_token"], true);
+        assert_eq!(config[OAUTH_META_FIELD]["has_client_secret"], true);
+        // 静态 Authorization 头已被清理，自定义头保留
+        let headers = config["headers"].as_array().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0]["key"], "X-Custom");
+
+        // 编辑时留空敏感字段应保留原密文
+        let snapshot = config.clone();
+        let edit_input = OAuthCredentialInput {
+            endpoint: "https://auth.example.com/oauth/token".into(),
+            client_id: Some("cid-2".into()),
+            refresh_before: Some("10m".into()),
+            ..Default::default()
+        };
+        apply_oauth_config(
+            "custom",
+            &edit_input,
+            &mut config,
+            Some(&snapshot),
+            key,
+            &allow_urls,
+        )
+        .unwrap();
+        let restored = OAuthCredential::decrypt(&config[OAUTH_CREDENTIAL_FIELD], key).unwrap();
+        assert_eq!(restored.oauth.refresh, "rt-initial");
+        assert_eq!(restored.oauth.access.as_deref(), Some("at-initial"));
+        assert_eq!(restored.oauth.client_id.as_deref(), Some("cid-2"));
+        assert_eq!(
+            restored.oauth.client_secret.as_deref(),
+            Some("csec-initial")
+        );
+        assert_eq!(restored.oauth.refresh_before.as_deref(), Some("10m"));
+
+        // clear=true 移除 OAuth 凭据与摘要
+        let clear_input = OAuthCredentialInput {
+            clear: true,
+            ..Default::default()
+        };
+        apply_oauth_config(
+            "custom",
+            &clear_input,
+            &mut config,
+            Some(&snapshot),
+            key,
+            &allow_urls,
+        )
+        .unwrap();
+        assert!(config.get(OAUTH_CREDENTIAL_FIELD).is_none());
+        assert!(config.get(OAUTH_META_FIELD).is_none());
+
+        // chatgpt / bedrock 不允许配置自定义 OAuth
+        assert!(
+            apply_oauth_config(
+                "chatgpt",
+                &create_input,
+                &mut config,
+                None,
+                key,
+                &allow_urls
+            )
+            .is_err()
+        );
+        assert!(
+            apply_oauth_config(
+                "bedrock",
+                &create_input,
+                &mut config,
+                None,
+                key,
+                &allow_urls
+            )
+            .is_err()
         );
     }
 }

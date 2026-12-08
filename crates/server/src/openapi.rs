@@ -4,7 +4,9 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::handlers::{
     access_logs::{AccessLogEntry, AccessLogsResponse},
     admin::{SuperAdminIds, UpdateSettingsRequest},
-    analytics::{CostBreakdown, CostItem, CostStats, CostTotals, UsageRow, UsageStats},
+    analytics::{
+        AnalyticsKeyOption, CostBreakdown, CostItem, CostStats, CostTotals, UsageRow, UsageStats,
+    },
     api_keys::{ForceRevokeRequest, PolicyScopeResponse, UpdateKeyRequest},
     app_logs::{AppLogEntryResponse, AppLogsResponse},
     auth::{ChangePasswordRequest, DisableTotpRequest, TotpSetupResponse, TotpVerifyRequest},
@@ -177,6 +179,7 @@ use crate::services::team_repository::Team;
         crate::handlers::user_limits::get_limits_dashboard,
         crate::handlers::user_limits::reset_user_counter,
         // Analytics
+        crate::handlers::analytics::list_analytics_keys,
         crate::handlers::analytics::get_usage_stats,
         crate::handlers::analytics::get_usage,
         crate::handlers::analytics::get_cost_stats,
@@ -250,7 +253,7 @@ use crate::services::team_repository::Team;
             LimitsDashboard, EffectiveRule, EffectiveCap, UsageDay, LimitsAuditEvent,
             ResetCounterRequest, ResetCounterResponse,
             // Analytics
-            UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
+            AnalyticsKeyOption, UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
             // Dashboard
             DashboardStats, ProviderHealth, RpmBucket, LiveLogRow, DashboardLive, WsTicketResponse,
             DashboardLayout,

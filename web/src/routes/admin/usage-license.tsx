@@ -9,6 +9,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertCircle, Coins, PhoneCall } from 'lucide-react';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
 import { api } from '@/lib/api';
+import { bcp47Locale } from '@/i18n';
 
 interface LicenseTier {
   name: string;
@@ -37,7 +38,7 @@ interface UsageLicenseResponse {
 /// license activation, no phoning home.
 export function UsageLicensePage() {
   const { t, i18n } = useTranslation();
-  const locale = i18n.language === 'zh' ? 'zh-CN' : 'en-US';
+  const locale = bcp47Locale(i18n.language);
   const [data, setData] = useState<UsageLicenseResponse | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);

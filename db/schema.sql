@@ -477,6 +477,9 @@ CREATE TABLE IF NOT EXISTS model_routes (
     -- /latency tuning). Failover is handled implicitly by the circuit
     -- breaker — there is no priority tier.
     weight          INTEGER NOT NULL DEFAULT 100 CHECK (weight >= 0),
+    -- 路由优先级分组（1–1000，数值越小优先级越高）。网关先在最高可用优先级组内
+    -- 按路由策略分流，仅当该组全部熔断或达上限时才降级到下一优先级组。
+    priority        SMALLINT NOT NULL DEFAULT 100 CHECK (priority BETWEEN 1 AND 1000),
     -- Optional human-readable identifiers shown in the admin UI
     -- (e.g. "EU-primary", "GPU-cluster-A"). Pure metadata.
     label           VARCHAR(64),
@@ -509,6 +512,22 @@ CREATE TABLE IF NOT EXISTS model_routes (
 -- replacing it) so a fresh install still reads the whole shape in one
 -- place.
 ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS upstream_protocol VARCHAR(32);
+ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS priority SMALLINT NOT NULL DEFAULT 100;
+
+-- 条件路由规则表：按 sort_order 升序匹配第一条启用的规则，支持模型改写、
+-- 偏好/排除提供商、思考强度覆盖与策略拒绝。
+CREATE TABLE IF NOT EXISTS routing_rules (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name            VARCHAR(128) NOT NULL,
+    enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order      INTEGER NOT NULL DEFAULT 100,
+    conditions_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    actions_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_routing_rules_order
+    ON routing_rules (sort_order ASC, created_at ASC);
 
 -- What we know about each (provider, upstream model) pair: whether the
 -- upstream will actually serve it, and over which wire dialect.
@@ -1012,3 +1031,30 @@ CREATE TABLE IF NOT EXISTS mcp_store_installs (
     installed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(server_id)
 );
+
+-- 幂等升级既有单目标模型别名（{"target": "x"} → {"targets": ["x"]}），
+-- 升级后运行期仅使用多目标数组字段，不保留旧字段。
+UPDATE system_settings
+SET value = jsonb_set(
+    value,
+    '{aliases}',
+    COALESCE((
+        SELECT jsonb_object_agg(
+            k,
+            CASE
+                WHEN v ? 'target' AND NOT (v ? 'targets') THEN
+                    (v - 'target') || jsonb_build_object('targets', jsonb_build_array(v->'target'))
+                ELSE v
+            END
+        )
+        FROM jsonb_each(value->'aliases') AS e(k, v)
+    ), '{}'::jsonb),
+    false
+)
+WHERE key = 'gateway.model_discovery'
+  AND jsonb_typeof(value->'aliases') = 'object'
+  AND EXISTS (
+      SELECT 1
+      FROM jsonb_each(value->'aliases') AS e(k, v)
+      WHERE v ? 'target'
+  );

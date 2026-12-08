@@ -14,6 +14,7 @@ tw-gateway = { workspace = true }
 tw-types = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+data-encoding = { workspace = true }
 think-watch-common = { workspace = true }
 think-watch-auth = { workspace = true }
 sqlx = { workspace = true }

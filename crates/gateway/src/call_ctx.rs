@@ -19,6 +19,8 @@ pub struct CallCtx {
     /// Conventional keys: `user_id`, `user_email`.
     pub attrs: HashMap<String, String>,
     pub(crate) client_headers: reqwest::header::HeaderMap,
+    /// 客户端原始请求体中的 `prompt_cache_key`，供跨协议转换按上游配置恢复。
+    pub client_prompt_cache_key: Option<String>,
 }
 
 impl CallCtx {
@@ -42,6 +44,7 @@ impl CallCtx {
             trace_id,
             attrs,
             client_headers: Default::default(),
+            client_prompt_cache_key: None,
         }
     }
 }

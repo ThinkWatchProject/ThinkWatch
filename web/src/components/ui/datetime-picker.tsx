@@ -2,7 +2,11 @@ import { useState, useCallback, useMemo } from 'react';
 import { format, parse, isValid, subHours, subDays } from 'date-fns';
 import type { Locale } from 'date-fns';
 import { zhCN } from 'date-fns/locale/zh-CN';
+import { zhTW } from 'date-fns/locale/zh-TW';
 import { enUS } from 'date-fns/locale/en-US';
+import { ja } from 'date-fns/locale/ja';
+import { ko } from 'date-fns/locale/ko';
+import { es } from 'date-fns/locale/es';
 import { CalendarIcon, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { DateRange } from 'react-day-picker';
@@ -13,7 +17,20 @@ import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
 
-const LOCALE_MAP: Record<string, Locale> = { zh: zhCN, 'zh-CN': zhCN, en: enUS };
+const LOCALE_MAP: Record<string, Locale> = {
+  zh: zhCN,
+  'zh-CN': zhCN,
+  'zh-TW': zhTW,
+  'zh-Hant': zhTW,
+  en: enUS,
+  'en-US': enUS,
+  ja,
+  'ja-JP': ja,
+  ko,
+  'ko-KR': ko,
+  es,
+  'es-ES': es,
+};
 
 interface DateTimeRangePickerProps {
   from: string;

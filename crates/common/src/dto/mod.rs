@@ -245,6 +245,34 @@ pub struct CreateApiKeyResponse {
 
 // --- Provider DTOs ---
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct OAuthCredentialInput {
+    /// 设为 true 时清除已保存的通用 OAuth 凭据（仅更新场景使用）。
+    #[serde(default)]
+    pub clear: bool,
+    /// OAuth 令牌刷新端点（启用 OAuth 时必填）。
+    #[serde(default)]
+    pub endpoint: String,
+    /// Refresh token；创建时必填，编辑时留空保留已存储密文。
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// 可选初始 access token。
+    #[serde(default)]
+    pub access_token: Option<String>,
+    /// 可选 client_id。
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// 可选 client_secret；编辑时留空保留已存储密文。
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// 设为 true 时显式清空已保存的 client_secret。
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    /// 提前刷新时长（如 `5m`、`30s`、`1h`），留空使用默认 5 分钟。
+    #[serde(default)]
+    pub refresh_before: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateProviderRequest {
     pub name: String,
@@ -257,6 +285,9 @@ pub struct CreateProviderRequest {
     /// Stored in config_json.headers as `[{key, value}]`.
     #[serde(default)]
     pub headers: Vec<ProviderHeader>,
+    /// 通用自定义 OAuth 凭据配置（与静态 Authorization 认证头互斥）。
+    #[serde(default)]
+    pub oauth: Option<OAuthCredentialInput>,
     pub config: Option<serde_json::Value>,
     /// Cut a stream that generates fewer tokens per second than this
     /// (1–1000), averaged over `min_speed_window_secs`. Absent or `null`

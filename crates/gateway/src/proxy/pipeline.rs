@@ -142,6 +142,7 @@ pub(super) fn launch_stream_pump(
     shaper: StreamShaper,
     client: Dialect,
     client_sse: bool,
+    in_flight: crate::in_flight::InFlightGuard,
 ) -> axum::response::Response {
     let (response, tail) = build_chat_pump(
         open,
@@ -154,6 +155,7 @@ pub(super) fn launch_stream_pump(
         &deps.request,
         &deps.route.provider_name,
         deps.route.min_speed,
+        in_flight,
     );
     tokio::spawn(async move {
         let (invoked, sent, charge) = tail.await;

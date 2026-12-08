@@ -1,14 +1,35 @@
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '@/lib/api';
+import { AlertCircle } from 'lucide-react';
+import { toast } from 'sonner';
+import { api, apiPost } from '@/lib/api';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { UsageLimitsFields } from './provider-limits';
-import { balanceSources, concurrency, extraBody, type ProviderOptionsDraft, type ProviderProxy } from './provider-options-draft';
+import {
+  balanceSources,
+  concurrency,
+  extraBody,
+  reasoningHistories,
+  validReasoningHistoryGroup,
+  type OnProxyFail,
+  type ProviderOptionsDraft,
+  type ProviderProxy,
+  type ReasoningHistory,
+} from './provider-options-draft';
 
 interface BalanceQuota {
   used: number;
@@ -71,20 +92,119 @@ interface SubscriptionQuota {
   reset_credits: number | null;
 }
 
-export function SubscriptionQuotaPreview({ providerId }: { providerId: string }) {
+interface ResetCreditView {
+  id: string;
+  reset_type: string;
+  status: string;
+  granted_at: string;
+  expires_at?: string | null;
+  title?: string | null;
+  description?: string | null;
+}
+
+interface ResetCredits {
+  available_count: number;
+  credits: ResetCreditView[];
+}
+
+interface ResetCreditUsed {
+  code: string;
+  windows_reset: number;
+}
+
+/** 上游定义的可核销状态值，只有该状态允许使用 */
+const RESET_CREDIT_AVAILABLE = 'available';
+
+/** 生成一次核销操作的幂等键，供失败重试时复用 */
+function newResetIdempotencyKey(providerId: string, creditId: string): string {
+  return `${providerId}:${creditId}:${Date.now()}`;
+}
+
+export function SubscriptionQuotaPreview({
+  providerId,
+  isChatgpt = false,
+}: {
+  providerId: string;
+  isChatgpt?: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const [loading, setLoading] = useState(false);
   const [quota, setQuota] = useState<SubscriptionQuota | null>(null);
   const [message, setMessage] = useState('');
+  const [resets, setResets] = useState<ResetCredits | null>(null);
+  const [resetsError, setResetsError] = useState('');
+  const [confirming, setConfirming] = useState<{
+    credit: ResetCreditView;
+    idempotencyKey: string;
+  } | null>(null);
+  const [using, setUsing] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
   const percent = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 1, style: 'percent' });
+
+  const resetStatusLabel = (status: string): string => {
+    switch (status) {
+      case 'available':
+        return t('providers.resetCredits.statusAvailable');
+      case 'redeemed':
+        return t('providers.resetCredits.statusRedeemed');
+      case 'expired':
+        return t('providers.resetCredits.statusExpired');
+      case 'revoked':
+        return t('providers.resetCredits.statusRevoked');
+      default:
+        return status;
+    }
+  };
+
+  const resetCodeLabel = (code: string): string => {
+    switch (code) {
+      case 'reset':
+        return t('providers.resetCredits.codeReset');
+      case 'nothing_to_reset':
+        return t('providers.resetCredits.codeNothingToReset');
+      case 'no_credit':
+        return t('providers.resetCredits.codeNoCredit');
+      case 'already_redeemed':
+        return t('providers.resetCredits.codeAlreadyRedeemed');
+      default:
+        return code;
+    }
+  };
 
   async function read() {
     setLoading(true);
     setMessage('');
+    setResetsError('');
     try {
-      const result = await api<SubscriptionQuota | null>(`/api/admin/providers/${providerId}/subscription-quota`);
-      setQuota(result);
-      if (!result?.windows.length && result?.reset_credits == null) setMessage(t('providers.quotaUnavailable'));
+      if (!isChatgpt) {
+        const result = await api<SubscriptionQuota | null>(`/api/admin/providers/${providerId}/subscription-quota`);
+        setQuota(result);
+        setResets(null);
+        if (!result?.windows.length) setMessage(t('providers.quotaUnavailable'));
+        return;
+      }
+      // ChatGPT 账号并行读取额度窗口与重置卡清单，互不阻塞展示
+      const [quotaRes, resetsRes] = await Promise.allSettled([
+        api<SubscriptionQuota | null>(`/api/admin/providers/${providerId}/subscription-quota`),
+        api<ResetCredits>(`/api/admin/providers/${providerId}/subscription-resets`),
+      ]);
+      if (quotaRes.status === 'fulfilled') {
+        setQuota(quotaRes.value);
+        if (!quotaRes.value?.windows.length && resetsRes.status !== 'fulfilled') {
+          setMessage(t('providers.quotaUnavailable'));
+        }
+      } else {
+        setQuota(null);
+        setMessage(quotaRes.reason instanceof Error ? quotaRes.reason.message : t('providers.quotaUnavailable'));
+      }
+      if (resetsRes.status === 'fulfilled') {
+        setResets(resetsRes.value);
+      } else {
+        setResets(null);
+        setResetsError(
+          resetsRes.reason instanceof Error ? resetsRes.reason.message : t('providers.resetCredits.loadFailed'),
+        );
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : t('providers.quotaUnavailable'));
     } finally {
@@ -92,12 +212,48 @@ export function SubscriptionQuotaPreview({ providerId }: { providerId: string })
     }
   }
 
+  function openConfirm(credit: ResetCreditView) {
+    setConfirmError('');
+    // 幂等键在发起确认时生成一次，失败后在同一弹窗重试时复用，避免重复扣卡
+    setConfirming({
+      credit,
+      idempotencyKey: newResetIdempotencyKey(providerId, credit.id),
+    });
+  }
+
+  async function consumeResetCredit() {
+    if (!confirming) return;
+    setUsing(true);
+    setConfirmError('');
+    try {
+      const result = await apiPost<ResetCreditUsed>(
+        `/api/admin/providers/${providerId}/subscription-resets`,
+        {
+          credit_id: confirming.credit.id,
+          idempotency_key: confirming.idempotencyKey,
+        },
+      );
+      const said = resetCodeLabel(result.code);
+      if (result.code === 'reset') toast.success(said);
+      else toast.info(said);
+      setConfirming(null);
+      await read();
+    } catch (error) {
+      setConfirmError(error instanceof Error ? error.message : t('providers.resetCredits.useFailed'));
+    } finally {
+      setUsing(false);
+    }
+  }
+
+  const creditList = resets?.credits ?? [];
+  const availableCount = creditList.filter((credit) => credit.status === RESET_CREDIT_AVAILABLE).length;
+
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <Button type="button" variant="outline" disabled={loading} onClick={() => void read()}>
         {loading ? t('common.loading') : t('providers.readSubscriptionQuota')}
       </Button>
-      <div aria-live="polite" className="space-y-1 text-sm">
+      <div aria-live="polite" className="space-y-2 text-sm">
         {message && <p>{message}</p>}
         {quota?.windows.map((window) => (
           <div key={window.window} className="space-y-1">
@@ -111,8 +267,96 @@ export function SubscriptionQuotaPreview({ providerId }: { providerId: string })
             })}</p>}
           </div>
         ))}
-        {quota?.reset_credits != null && <p>{t('providers.quotaResetCredits', { count: quota.reset_credits })}</p>}
+        {isChatgpt && (resets != null || resetsError) && (
+          <div className="space-y-2 border-t pt-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <h4 className="font-medium">
+                {t('providers.resetCredits.title')}
+                {resets != null && ` · ${t('providers.resetCredits.available', { count: availableCount })}`}
+              </h4>
+            </div>
+            <p className="text-xs text-muted-foreground">{t('providers.resetCredits.note')}</p>
+            {resetsError ? (
+              <p className="text-destructive">{resetsError}</p>
+            ) : creditList.length === 0 ? (
+              <p className="text-muted-foreground">{t('providers.resetCredits.empty')}</p>
+            ) : (
+              <ul className="space-y-2">
+                {creditList.map((credit) => (
+                  <li
+                    key={credit.id}
+                    className="flex items-center justify-between gap-2 rounded-md border px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium">
+                        {credit.title ?? t('providers.resetCredits.defaultTitle')}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {resetStatusLabel(credit.status)}
+                        {credit.status === RESET_CREDIT_AVAILABLE && credit.expires_at
+                          && ` · ${t('providers.resetCredits.expires', { date: credit.expires_at.slice(0, 10) })}`}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={credit.status !== RESET_CREDIT_AVAILABLE || using}
+                      onClick={() => openConfirm(credit)}
+                    >
+                      {t('providers.resetCredits.useEllipsis')}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
+
+      <Dialog
+        open={confirming != null}
+        onOpenChange={(open) => {
+          if (!open && !using) {
+            setConfirming(null);
+            setConfirmError('');
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t('providers.resetCredits.confirmTitle')}</DialogTitle>
+            <DialogDescription>{t('providers.resetCredits.confirmDesc')}</DialogDescription>
+          </DialogHeader>
+          <Alert>
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>{t('providers.resetCredits.notConsumedTitle')}</AlertTitle>
+            <AlertDescription>{t('providers.resetCredits.notConsumedDesc')}</AlertDescription>
+          </Alert>
+          {confirmError && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{confirmError}</AlertDescription>
+            </Alert>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={using}
+              onClick={() => {
+                setConfirming(null);
+                setConfirmError('');
+              }}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button type="button" disabled={using} onClick={() => void consumeResetCredit()}>
+              {using ? t('common.loading') : t('providers.resetCredits.use')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -125,6 +369,21 @@ type OptionFieldsProps = {
 
 export function RequestOptions({ id, draft, onChange, forwardIdentity }: OptionFieldsProps & { forwardIdentity: boolean }) {
   const { t } = useTranslation();
+  const groupValid = validReasoningHistoryGroup(draft.reasoningHistoryGroup);
+  const reasoningHistoryLabel = (mode: ReasoningHistory): string => {
+    switch (mode) {
+      case 'auto':
+        return t('providers.reasoningHistoryAuto');
+      case 'reasoning-content':
+        return t('providers.reasoningHistoryReasoningContent');
+      case 'reasoning':
+        return t('providers.reasoningHistoryReasoning');
+      case 'content-blocks':
+        return t('providers.reasoningHistoryContentBlocks');
+      case 'disabled':
+        return t('providers.reasoningHistoryDisabled');
+    }
+  };
   return (
     <>
       <div className="space-y-2">
@@ -133,13 +392,50 @@ export function RequestOptions({ id, draft, onChange, forwardIdentity }: OptionF
           aria-invalid={!extraBody(draft.extraBody)} onChange={(event) => onChange({ ...draft, extraBody: event.target.value })} />
         {!extraBody(draft.extraBody) && <p className="text-sm text-destructive">{t('providers.extraRequestBodyInvalid')}</p>}
       </div>
-      {forwardIdentity && (
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-2">
+          <Label htmlFor={`${id}-reasoning-history`}>{t('providers.reasoningHistory')}</Label>
+          <Select
+            value={draft.reasoning_history}
+            onValueChange={(value) => onChange({ ...draft, reasoning_history: value as ReasoningHistory })}
+          >
+            <SelectTrigger id={`${id}-reasoning-history`}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {reasoningHistories.map((mode) => (
+                <SelectItem key={mode} value={mode}>{reasoningHistoryLabel(mode)}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-2">
+          <Label htmlFor={`${id}-reasoning-group`}>{t('providers.reasoningHistoryGroup')}</Label>
+          <Input
+            id={`${id}-reasoning-group`}
+            value={draft.reasoningHistoryGroup}
+            aria-invalid={!groupValid}
+            placeholder={t('providers.reasoningHistoryGroupPlaceholder')}
+            onChange={(event) => onChange({ ...draft, reasoningHistoryGroup: event.target.value })}
+          />
+          {!groupValid && <p className="text-sm text-destructive">{t('providers.reasoningHistoryGroupInvalid')}</p>}
+        </div>
+      </div>
+      <div className="space-y-2">
         <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={draft.forward_client_identity}
-            onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
-          {t('providers.forwardClientIdentity')}
+          <input
+            type="checkbox"
+            checked={draft.use_client_prompt_cache_key}
+            onChange={(event) => onChange({ ...draft, use_client_prompt_cache_key: event.target.checked })}
+          />
+          {t('providers.useClientPromptCacheKey')}
         </label>
-      )}
+        {forwardIdentity && (
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={draft.forward_client_identity}
+              onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
+            {t('providers.forwardClientIdentity')}
+          </label>
+        )}
+      </div>
     </>
   );
 }
@@ -173,6 +469,21 @@ export function NetworkOptions({ id, draft, onChange, readBalance, providerId, a
         </Select>
         {proxyNames.isError && <p className="text-sm text-destructive">{t('providers.proxyNamesFailed')}</p>}
       </div>
+      {draft.proxy !== 'direct' && (
+        <div className="space-y-2">
+          <Label htmlFor={`${id}-on-proxy-fail`}>{t('providers.onProxyFail')}</Label>
+          <Select
+            value={draft.on_proxy_fail}
+            onValueChange={(value) => onChange({ ...draft, on_proxy_fail: value as OnProxyFail })}
+          >
+            <SelectTrigger id={`${id}-on-proxy-fail`}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="fail">{t('providers.onProxyFailFail')}</SelectItem>
+              <SelectItem value="direct">{t('providers.onProxyFailDirect')}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      )}
       <div className="space-y-2">
         <Label htmlFor={`${id}-concurrency`}>{t('providers.maxConcurrent')}</Label>
         <Input id={`${id}-concurrency`} value={draft.maxConcurrent} inputMode="numeric"

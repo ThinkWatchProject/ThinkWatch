@@ -1,4 +1,5 @@
 use crate::protocol::UpstreamProtocol;
+use crate::routing_rules::{RoutingRule, RuleEvalContext, RuleMatch, evaluate_rules};
 use crate::strategy::RoutingStrategy;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +45,8 @@ pub struct RouteEntry {
     /// runtime forwards whatever model the client requested.
     pub upstream_model: Option<String>,
     pub weight: u32,
+    /// 路由优先级分组（1–1000，数值越小优先级越高，默认 100）。
+    pub priority: u16,
     /// Optional human-readable identifier. Surfaced in the admin UI
     /// for routes whose `provider_name + upstream_model` alone aren't
     /// distinctive enough (e.g. "EU-primary", "GPU-cluster-A"). Pure
@@ -136,6 +139,8 @@ pub struct ModelRouter {
     /// Per-model routing overrides. Lookup falls through to global
     /// defaults (`gateway.default_*` in system_settings) when absent.
     configs: HashMap<String, ModelRoutingConfig>,
+    /// 按 `sort_order ASC` 排列的条件路由规则列表（随路由器跨副本热重载）。
+    rules: Vec<RoutingRule>,
 }
 
 impl Default for ModelRouter {
@@ -161,7 +166,22 @@ impl ModelRouter {
             routes: HashMap::new(),
             catalog_models: Default::default(),
             configs: HashMap::new(),
+            rules: Vec::new(),
         }
+    }
+
+    /// 装载已排序的条件路由规则集合。
+    pub fn set_rules(&mut self, rules: Vec<RoutingRule>) {
+        self.rules = rules;
+    }
+
+    pub fn rules(&self) -> &[RoutingRule] {
+        &self.rules
+    }
+
+    /// 按顺序求值条件路由规则，返回第一条命中的规则。
+    pub fn evaluate_rules(&self, ctx: &RuleEvalContext<'_>) -> Option<RuleMatch> {
+        evaluate_rules(&self.rules, ctx)
     }
 
     pub fn register_model_name(&mut self, model: &str) {
@@ -206,13 +226,10 @@ impl ModelRouter {
             .push(entry);
     }
 
-    /// Sort all route vecs by weight DESC. Call once after all routes
-    /// have been registered. Order doesn't affect correctness (every
-    /// strategy weighs candidates explicitly), just determinism in
-    /// tests and decision-log readability.
+    /// 按优先级升序（数值越小越优先）、同优先级按权重降序排序。
     pub fn sort_routes(&mut self) {
         for entries in self.routes.values_mut() {
-            entries.sort_by_key(|e| std::cmp::Reverse(e.weight));
+            entries.sort_by_key(|e| (e.priority, std::cmp::Reverse(e.weight)));
         }
     }
 
@@ -279,6 +296,7 @@ mod tests {
             provider_name: name.into(),
             upstream_model: None,
             weight,
+            priority: 100,
             label: None,
             rpm_cap: None,
             tpm_cap: None,

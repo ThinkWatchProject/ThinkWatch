@@ -113,6 +113,8 @@ pub struct AppState {
     /// ([`install_providers`]); the guards and the at-rest redactor are
     /// recompiled with them.
     pub saved_secrets: Arc<arc_swap::ArcSwap<SavedSecrets>>,
+    /// 跨副本在途请求注册表与在线中止协调器。
+    pub in_flight: Arc<think_watch_gateway::in_flight::InFlightRegistry>,
 }
 
 /// The request guards, compiled from the policies in `system_settings`
@@ -161,6 +163,10 @@ pub async fn install_providers(state: &AppState) -> anyhow::Result<()> {
         .provider_egress
         .reload(&state.db, &state.config.encryption_key)
         .await?;
+    state
+        .hosted_web
+        .set_proxies(state.provider_egress.core_proxies())
+        .await;
     let mut router = ModelRouter::new();
     let saved = load_providers_into_router(state, &mut router).await?;
     state.gateway_router.store(Arc::new(router));
@@ -295,6 +301,7 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
         health: Arc::new(think_watch_gateway::health::HealthTracker::new(
             state.redis.clone(),
         )),
+        in_flight: state.in_flight.clone(),
     };
     let ai_routes = Router::new()
         .route(
@@ -372,6 +379,8 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
     // away from upstream reality. Independent of the health loop so
     // tool-discovery failures don't pollute health status.
     crate::mcp_runtime::spawn_mcp_catalog_refresh_loop(state.clone(), registry.clone());
+    // 可选后台巡检提供商余额与订阅额度（默认关闭，开启后多副本互斥限速刷新）
+    handlers::providers::spawn_provider_status_loop(state.clone());
 
     let session_manager =
         SessionManager::with_redis(state.redis.clone(), state.dynamic_config.clone());
@@ -690,6 +699,10 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::gateway_logs::list_gateway_logs),
         )
         .route("/api/audit/logs", get(handlers::audit::list_audit_logs))
+        .route(
+            "/api/analytics/keys",
+            get(handlers::analytics::list_analytics_keys),
+        )
         .route("/api/analytics/usage", get(handlers::analytics::get_usage))
         .route(
             "/api/analytics/usage/stats",
@@ -784,8 +797,20 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             post(handlers::providers::account::start),
         )
         .route(
+            "/api/admin/providers/chatgpt-import",
+            post(handlers::providers::account::import_chatgpt),
+        )
+        .route(
             "/api/admin/providers/account-login/{id}",
             get(handlers::providers::account::status).delete(handlers::providers::account::cancel),
+        )
+        .route(
+            "/api/admin/providers/status-summary",
+            get(handlers::providers::list_provider_status_summary),
+        )
+        .route(
+            "/api/admin/providers/{id}/refresh-status",
+            post(handlers::providers::refresh_provider_status),
         )
         .route(
             "/api/admin/providers/{id}/balance",
@@ -794,6 +819,35 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
         .route(
             "/api/admin/providers/{id}/subscription-quota",
             get(handlers::providers::read_subscription_quota),
+        )
+        .route(
+            "/api/admin/providers/{id}/subscription-resets",
+            get(handlers::providers::list_subscription_resets)
+                .post(handlers::providers::use_subscription_reset),
+        )
+        .route(
+            "/api/admin/providers/{id}/probe/l1",
+            post(handlers::providers::probe_l1),
+        )
+        .route(
+            "/api/admin/providers/{id}/probe/l3/estimate",
+            post(handlers::providers::probe_l3_estimate),
+        )
+        .route(
+            "/api/admin/providers/{id}/probe/l3",
+            post(handlers::providers::probe_l3),
+        )
+        .route(
+            "/api/admin/gateway/in-flight",
+            get(handlers::gateway_in_flight::list_in_flight),
+        )
+        .route(
+            "/api/admin/gateway/in-flight/{trace_id}/abort",
+            post(handlers::gateway_in_flight::abort_in_flight_request),
+        )
+        .route(
+            "/api/admin/gateway/sessions/{session_id}/abort",
+            post(handlers::gateway_in_flight::abort_in_flight_session),
         )
         .route(
             "/api/admin/providers/test",
@@ -865,6 +919,24 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             "/api/admin/model-routes/{route_id}",
             patch(handlers::models::update_model_route)
                 .delete(handlers::models::delete_model_route),
+        )
+        .route(
+            "/api/admin/routing/rules",
+            get(handlers::routing_rules::list_routing_rules)
+                .post(handlers::routing_rules::create_routing_rule),
+        )
+        .route(
+            "/api/admin/routing/rules/reorder",
+            post(handlers::routing_rules::reorder_routing_rules),
+        )
+        .route(
+            "/api/admin/routing/rules/{id}",
+            patch(handlers::routing_rules::update_routing_rule)
+                .delete(handlers::routing_rules::delete_routing_rule),
+        )
+        .route(
+            "/api/admin/routing/dry-run",
+            post(handlers::routing_rules::dry_run_routing),
         )
         .route(
             "/api/admin/providers/{provider_id}/remote-models",
@@ -1405,6 +1477,7 @@ async fn load_providers_into_router(
         provider_id: uuid::Uuid,
         upstream_model: String,
         weight: i32,
+        priority: i16,
         label: Option<String>,
         rpm_cap: Option<i32>,
         tpm_cap: Option<i32>,
@@ -1413,7 +1486,7 @@ async fn load_providers_into_router(
 
     let route_rows = sqlx::query_as::<_, RouteRow>(
         r#"SELECT mr.id, mr.model_id, mr.provider_id, mr.upstream_model,
-                  mr.weight, mr.label, mr.rpm_cap, mr.tpm_cap,
+                  mr.weight, mr.priority, mr.label, mr.rpm_cap, mr.tpm_cap,
                   mr.upstream_protocol
            FROM model_routes mr
            JOIN providers p ON p.id = mr.provider_id
@@ -1422,7 +1495,7 @@ async fn load_providers_into_router(
              AND m.enabled = true
              AND p.is_active = true
              AND p.deleted_at IS NULL
-           ORDER BY mr.model_id, mr.weight DESC"#,
+           ORDER BY mr.model_id, mr.priority ASC, mr.weight DESC"#,
     )
     .fetch_all(&state.db)
     .await?;
@@ -1484,6 +1557,7 @@ async fn load_providers_into_router(
                     provider_name: provider_name.clone(),
                     upstream_model: Some(row.upstream_model.clone()),
                     weight: row.weight as u32,
+                    priority: row.priority.clamp(1, 1000) as u16,
                     label: row.label.clone(),
                     rpm_cap: row
                         .rpm_cap
@@ -1527,6 +1601,7 @@ async fn load_providers_into_router(
                         provider_name: provider_name.clone(),
                         upstream_model: None,
                         weight: 100,
+                        priority: 100,
                         label: None,
                         rpm_cap: None,
                         tpm_cap: None,
@@ -1549,14 +1624,18 @@ async fn load_providers_into_router(
         }
     }
 
-    // Sort all routes by weight DESC for deterministic ordering.
+    // 按优先级升序、权重降序排列所有模型路由，并装载有序条件路由规则。
     router.sort_routes();
+    let routing_rules = handlers::routing_rules::load_rules_for_router(&state.db).await?;
+    let total_rules = routing_rules.len();
+    router.set_rules(routing_rules);
 
     tracing::info!(
         total_providers = providers.len(),
         total_routes = route_count,
         total_models = router.list_models().len(),
-        "All providers loaded into model router"
+        total_rules,
+        "All providers and routing rules loaded into model router"
     );
 
     Ok(SavedSecrets::collect(

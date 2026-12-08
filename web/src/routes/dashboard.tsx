@@ -8,6 +8,7 @@ import {
   ProviderFilterTabs,
   ProviderHealthPanel,
 } from '@/components/dashboard/provider-health-panel';
+import { ProviderQuotaStrip } from '@/components/dashboard/provider-quota-panel';
 import { Section } from '@/components/dashboard/section';
 import {
   CostCard,
@@ -30,11 +31,12 @@ import {
 } from '@/components/dashboard/types';
 import { fmtInt } from '@/components/dashboard/format';
 import { api } from '@/lib/api';
+import { bcp47Locale } from '@/i18n';
 
 export function DashboardPage() {
   const { t, i18n } = useTranslation();
-  // Map i18next language code → BCP 47 locale for Intl.NumberFormat.
-  const locale = i18n.language === 'zh' ? 'zh-CN' : 'en-US';
+  // 将当前 i18next 语言映射为标准 BCP 47 Locale（用于 Intl.NumberFormat）。
+  const locale = bcp47Locale(i18n.language);
 
   // Global time-range filter. Selecting a different range remounts the
   // three Suspense cards (see `key={range}` below), which mints fresh
@@ -283,6 +285,8 @@ export function DashboardPage() {
           }}
         />
       </Section>
+
+      <ProviderQuotaStrip />
 
       {/* Bottom region — flex-1 fills the rest of the viewport. The inner
           panels use `min-h-0 flex-1` + internal `overflow-y-auto` so they

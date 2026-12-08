@@ -119,7 +119,16 @@ const logsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/logs',
   component: gate(UnifiedLogsPage as unknown as React.ComponentType, '/logs'),
-  validateSearch: (search: Record<string, unknown>) => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): {
+    category?: string;
+    q?: string;
+    body_q?: string;
+    from?: string;
+    to?: string;
+    page?: number;
+  } => ({
     category: typeof search.category === 'string' ? search.category : undefined,
     q: typeof search.q === 'string' ? search.q : undefined,
     body_q: typeof search.body_q === 'string' ? search.body_q : undefined,
@@ -178,16 +187,47 @@ const connectionsRoute = createRoute({
   component: gate(ConnectionsPage as unknown as React.ComponentType, '/connections'),
 });
 
+const ANALYTICS_RANGES = ['24h', '7d', '30d', 'mtd'] as const;
+type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
+
 const usageRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/analytics/usage',
   component: gate(UsagePage as unknown as React.ComponentType, '/analytics/usage'),
+  validateSearch: (
+    s: Record<string, unknown>,
+  ): { api_key_id?: string; range?: AnalyticsRange } => {
+    const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
+    const range =
+      typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
+        ? (s.range as AnalyticsRange)
+        : undefined;
+    return {
+      ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
+      ...(range ? { range } : {}),
+    };
+  },
 });
 
 const costsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/analytics/costs',
   component: gate(CostsPage as unknown as React.ComponentType, '/analytics/costs'),
+  validateSearch: (
+    s: Record<string, unknown>,
+  ): { api_key_id?: string; range?: AnalyticsRange; group_by?: string } => {
+    const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
+    const range =
+      typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
+        ? (s.range as AnalyticsRange)
+        : undefined;
+    const groupBy = typeof s.group_by === 'string' && s.group_by.trim() ? s.group_by.trim() : undefined;
+    return {
+      ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
+      ...(range ? { range } : {}),
+      ...(groupBy ? { group_by: groupBy } : {}),
+    };
+  },
 });
 
 

@@ -683,6 +683,9 @@ pub struct CreateModelRouteRequest {
     /// when absent or empty the server fills it with `model_id`.
     pub upstream_model: Option<String>,
     pub weight: Option<i32>,
+    /// 路由优先级分组（1–1000，数值越小优先级越高，默认 100）。
+    #[serde(default)]
+    pub priority: Option<i16>,
     /// Optional — falls back to the column default (`TRUE`). New
     /// routes are live immediately on both manual and batch-import
     /// paths.
@@ -726,6 +729,12 @@ pub async fn create_model_route(
         .ok_or_else(|| AppError::BadRequest("Provider not found".into()))?;
 
     let weight = req.weight.unwrap_or(100);
+    let priority = req.priority.unwrap_or(100);
+    if !(1..=1000).contains(&priority) {
+        return Err(AppError::BadRequest(
+            "priority must be between 1 and 1000".into(),
+        ));
+    }
     let upstream_model = req
         .upstream_model
         .as_deref()
@@ -788,6 +797,7 @@ pub async fn create_model_route(
             provider_id: req.provider_id,
             upstream_model: &upstream_model,
             weight,
+            priority,
             enabled: req.enabled.unwrap_or(true),
             label: req.label.as_deref().filter(|s| !s.is_empty()),
             notes: req.notes.as_deref().filter(|s| !s.is_empty()),
@@ -826,6 +836,7 @@ pub struct UpdateModelRouteRequest {
     /// Cannot be cleared — the column is NOT NULL.
     pub upstream_model: Option<String>,
     pub weight: Option<i32>,
+    pub priority: Option<i16>,
     pub enabled: Option<bool>,
     /// PATCH-clearable label.
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -862,6 +873,13 @@ pub async fn update_model_route(
             "upstream_model cannot be empty".into(),
         ));
     }
+    if let Some(p) = req.priority
+        && !(1..=1000).contains(&p)
+    {
+        return Err(AppError::BadRequest(
+            "priority must be between 1 and 1000".into(),
+        ));
+    }
     if let Some(Some(c)) = req.rpm_cap
         && c <= 0
     {
@@ -882,6 +900,7 @@ pub async fn update_model_route(
         &RouteUpdate {
             upstream_model: upstream_value,
             weight: req.weight,
+            priority: req.priority,
             enabled: req.enabled,
             label: req.label.as_ref().map(non_empty),
             notes: req.notes.as_ref().map(non_empty),

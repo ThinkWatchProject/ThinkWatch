@@ -5,17 +5,14 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Globe } from 'lucide-react';
-
-const languages = [
-  { code: 'en', label: 'English' },
-  { code: 'zh', label: '中文' },
-] as const;
+import { Globe, Check } from 'lucide-react';
+import { SUPPORTED_LANGUAGES } from '@/i18n';
 
 export function LanguageSwitcher() {
   const { i18n } = useTranslation();
 
-  const currentLabel = languages.find((l) => l.code === i18n.language)?.label ?? 'English';
+  const currentLabel =
+    SUPPORTED_LANGUAGES.find((l) => l.code === i18n.language)?.label ?? 'English';
 
   return (
     <DropdownMenu>
@@ -26,12 +23,14 @@ export function LanguageSwitcher() {
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        {languages.map((lang) => (
+        {SUPPORTED_LANGUAGES.map((lang) => (
           <DropdownMenuItem
             key={lang.code}
             onClick={() => i18n.changeLanguage(lang.code)}
+            className="flex items-center justify-between gap-3"
           >
-            {lang.label}
+            <span>{lang.label}</span>
+            {i18n.language === lang.code && <Check className="h-3.5 w-3.5 text-primary" />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

@@ -4,7 +4,22 @@
 
 use sqlx::PgPool;
 use think_watch_common::errors::AppError;
+use think_watch_common::limits::{BudgetCap, BudgetPeriod, BudgetSubject};
 use uuid::Uuid;
+
+/// 供分析页下拉筛选器展示的 API 密钥摘要行（按 lineage_id 去重保留最新一代）。
+#[derive(Debug, sqlx::FromRow)]
+pub struct AnalyticsKeyRow {
+    pub id: Uuid,
+    pub lineage_id: Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    pub user_email: Option<String>,
+    pub cost_center: Option<String>,
+    pub is_active: bool,
+    pub disabled_reason: Option<String>,
+    pub archived: bool,
+}
 
 /// Distinct members (as text) of any of the given teams.
 pub async fn members_of_teams(
@@ -62,4 +77,116 @@ pub async fn api_key_lineage_id(pool: &PgPool, key_id: Uuid) -> Result<Option<Uu
         .bind(key_id)
         .fetch_optional(pool)
         .await
+}
+
+/// 查询当前分析权限范围内可见的 API 密钥列表（按 `lineage_id` 折叠为最新一代元数据，含已停用/已吊销密钥以便查历史账单）。
+pub async fn list_analytics_keys(
+    pool: &PgPool,
+    user_ids: Option<&[Uuid]>,
+) -> Result<Vec<AnalyticsKeyRow>, AppError> {
+    if matches!(user_ids, Some([])) {
+        return Ok(Vec::new());
+    }
+    // 内层用 DISTINCT ON (lineage_id) 选出每条逻辑密钥最新且优先活跃的代表行，外层再按活跃状态和创建时间倒序排列。
+    let rows = match user_ids {
+        None => {
+            sqlx::query_as::<_, AnalyticsKeyRow>(
+                "SELECT id, lineage_id, name, key_prefix, user_email, cost_center, \
+                        is_active, disabled_reason, archived \
+                 FROM ( \
+                     SELECT DISTINCT ON (k.lineage_id) \
+                         k.id, k.lineage_id, k.name, k.key_prefix, \
+                         u.email AS user_email, k.cost_center, \
+                         k.is_active, k.disabled_reason, \
+                         (k.deleted_at IS NOT NULL) AS archived, \
+                         k.created_at \
+                     FROM api_keys k \
+                     LEFT JOIN users u ON u.id = k.user_id \
+                     ORDER BY k.lineage_id, k.is_active DESC, (k.deleted_at IS NULL) DESC, k.created_at DESC \
+                 ) sub \
+                 ORDER BY is_active DESC, archived ASC, created_at DESC \
+                 LIMIT 500",
+            )
+            .fetch_all(pool)
+            .await?
+        }
+        Some(ids) => {
+            sqlx::query_as::<_, AnalyticsKeyRow>(
+                "SELECT id, lineage_id, name, key_prefix, user_email, cost_center, \
+                        is_active, disabled_reason, archived \
+                 FROM ( \
+                     SELECT DISTINCT ON (k.lineage_id) \
+                         k.id, k.lineage_id, k.name, k.key_prefix, \
+                         u.email AS user_email, k.cost_center, \
+                         k.is_active, k.disabled_reason, \
+                         (k.deleted_at IS NOT NULL) AS archived, \
+                         k.created_at \
+                     FROM api_keys k \
+                     LEFT JOIN users u ON u.id = k.user_id \
+                     WHERE k.user_id = ANY($1) \
+                     ORDER BY k.lineage_id, k.is_active DESC, (k.deleted_at IS NULL) DESC, k.created_at DESC \
+                 ) sub \
+                 ORDER BY is_active DESC, archived ASC, created_at DESC \
+                 LIMIT 500",
+            )
+            .bind(ids)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(rows)
+}
+
+/// 批量按密钥 ID 或 lineage_id 反查 `(id, lineage_id, name, key_prefix)`，
+/// 按活跃与最新优先排序，供成本报表的 `api_key` 维度展示可读名称。
+pub async fn key_labels_by_ids_or_lineages(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid, String, String)>, AppError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "SELECT id, lineage_id, name, key_prefix \
+         FROM api_keys \
+         WHERE id = ANY($1) OR lineage_id = ANY($1) \
+         ORDER BY is_active DESC, (deleted_at IS NULL) DESC, created_at DESC",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// 查询指定 API 密钥谱系（`api_key_lineage`）下处于生效期的月度预算上限。
+pub async fn monthly_budget_caps_for_lineage(
+    pool: &PgPool,
+    lineage_id: Uuid,
+) -> Result<Vec<BudgetCap>, AppError> {
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT id, limit_tokens \
+         FROM budget_caps \
+         WHERE subject_kind = 'api_key_lineage' \
+           AND subject_id = $1 \
+           AND period = 'monthly' \
+           AND enabled = TRUE \
+           AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(lineage_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(id, limit_tokens)| BudgetCap {
+            id,
+            subject_kind: BudgetSubject::ApiKeyLineage,
+            subject_id: lineage_id,
+            period: BudgetPeriod::Monthly,
+            limit_tokens,
+            enabled: true,
+            expires_at: None,
+            reason: None,
+            created_by: None,
+        })
+        .collect())
 }

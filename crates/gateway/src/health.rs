@@ -402,6 +402,15 @@ impl HealthTracker {
         out
     }
 
+    /// 清除路由的熔断状态与滚动窗口错误样本，保留累计生命周期请求计数。
+    /// 用于 ChatGPT 额度重置卡核销成功后，让因 429 触发熔断的路由立即恢复可用。
+    pub async fn recover(&self, route_id: Uuid) {
+        let (samples_key, state_key, _) = keys(route_id);
+        if let Err(e) = self.redis.del::<i64, _>(vec![samples_key, state_key]).await {
+            tracing::warn!(?route_id, error = %e, "重置卡核销后清除路由熔断状态失败");
+        }
+    }
+
     /// Drop every Redis key associated with a route — called when the
     /// admin deletes a route from `model_routes` so the `:samples`,
     /// `:state`, and (TTL-less) `:counters` hashes don't pile up as

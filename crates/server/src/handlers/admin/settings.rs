@@ -253,8 +253,10 @@ pub async fn test_web_tool(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| AppError::BadRequest("Hosted web tools are not configured".into()))?;
-    let settings = think_watch_gateway::proxy::HostedWebSettings::parse(value)
-        .map_err(AppError::BadRequest)?;
+    let proxies = state.provider_egress.core_proxies();
+    let settings =
+        think_watch_gateway::proxy::HostedWebSettings::parse_with_proxies(value, &proxies)
+            .map_err(AppError::BadRequest)?;
     let guards = state.guards.load_full();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(25),
@@ -352,8 +354,9 @@ pub async fn update_settings(
     }
 
     // Validate each setting
+    let core_proxies = state.provider_egress.core_proxies();
     for (key, value) in &req.settings {
-        validate_setting(key, value)?;
+        validate_setting_with_proxies(key, value, &core_proxies)?;
     }
     use think_watch_gateway::proxy::{HostedWebSettings, ModelDiscovery};
     for key in [HostedWebSettings::KEY, ModelDiscovery::KEY] {
@@ -427,7 +430,16 @@ pub async fn update_settings(
     ))
 }
 /// Validate a setting value based on its key.
+#[cfg(test)]
 fn validate_setting(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
+    validate_setting_with_proxies(key, value, &[])
+}
+
+fn validate_setting_with_proxies(
+    key: &str,
+    value: &serde_json::Value,
+    core_proxies: &[tw_config::Proxy],
+) -> Result<(), AppError> {
     // Per-key reasonable upper bounds for positive integer settings.
     // Without these, an admin (or a script with admin creds) can store
     // `i64::MAX` and cause downstream allocation explosions
@@ -806,8 +818,26 @@ fn validate_setting(key: &str, value: &serde_json::Value) -> Result<(), AppError
                 .map_err(AppError::BadRequest)?;
         }
         think_watch_gateway::proxy::HostedWebSettings::KEY => {
-            think_watch_gateway::proxy::HostedWebSettings::parse(value.clone())
-                .map_err(AppError::BadRequest)?;
+            think_watch_gateway::proxy::HostedWebSettings::parse_with_proxies(
+                value.clone(),
+                core_proxies,
+            )
+            .map_err(AppError::BadRequest)?;
+        }
+        "gateway.provider_status_poll_enabled" => {
+            if !value.is_boolean() {
+                return Err(AppError::BadRequest(format!("{key} must be a boolean")));
+            }
+        }
+        "gateway.provider_status_poll_interval_secs" => {
+            let v = value
+                .as_i64()
+                .ok_or_else(|| AppError::BadRequest(format!("{key} must be an integer")))?;
+            if !(300..=86400).contains(&v) {
+                return Err(AppError::BadRequest(
+                    "provider_status_poll_interval_secs must be between 300 and 86400".into(),
+                ));
+            }
         }
         "gateway.cb_open_secs" => {
             let v = value

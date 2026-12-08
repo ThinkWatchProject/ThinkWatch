@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Plus, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react';
 import { ComboboxInput } from '@/components/combobox-input';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -26,7 +26,7 @@ interface ModelSpec {
 }
 
 interface Alias {
-  target: string;
+  targets: string[];
   hide_original?: boolean;
 }
 
@@ -35,9 +35,11 @@ export interface ModelDiscoveryConfig {
   profiles?: Record<string, Record<string, ModelSpec>>;
 }
 
-interface AliasRow extends Alias {
+interface AliasRow {
   id: string;
   name: string;
+  targets: string[];
+  hide_original?: boolean;
 }
 
 interface ProfileRow {
@@ -51,7 +53,12 @@ interface Provider { id: string; name: string }
 
 function initialRows(config: ModelDiscoveryConfig) {
   return {
-    aliases: Object.entries(config.aliases ?? {}).map(([name, alias]): AliasRow => ({ id: 'saved-' + name, name, ...alias })),
+    aliases: Object.entries(config.aliases ?? {}).map(([name, alias]): AliasRow => ({
+      id: 'saved-' + name,
+      name,
+      targets: alias.targets?.length ? [...alias.targets] : [''],
+      hide_original: alias.hide_original,
+    })),
     profiles: Object.entries(config.profiles ?? {}).flatMap(([provider, models]) =>
       Object.entries(models).map(([model, spec]): ProfileRow => ({ id: provider + ':' + model, provider, model, spec: definedSpec(spec) }))),
   };
@@ -69,7 +76,10 @@ function serialize({ aliases, profiles }: ReturnType<typeof initialRows>): Model
     byProvider.set(provider, models);
   }
   return {
-    aliases: Object.fromEntries(aliases.map(({ name, target, hide_original }) => [name.trim(), { target: target.trim(), hide_original }])),
+    aliases: Object.fromEntries(aliases.map(({ name, targets, hide_original }) => [
+      name.trim(),
+      { targets: targets.map((t) => t.trim()), hide_original },
+    ])),
     profiles: Object.fromEntries([...byProvider].map(([provider, models]) => [provider, Object.fromEntries(models)])),
   };
 }
@@ -78,7 +88,12 @@ function invalidRows({ aliases, profiles }: ReturnType<typeof initialRows>) {
   const names = new Set(aliases.map((row) => row.name.trim()));
   const exact = (name: string) => name.trim().length > 0 && !/[\s*?]/.test(name.trim());
   return names.size !== aliases.length ||
-    aliases.some((row) => !exact(row.name) || !exact(row.target) || names.has(row.target.trim())) ||
+    aliases.some((row) => {
+      if (!exact(row.name) || row.targets.length === 0 || row.targets.length > 16) return true;
+      const trimmed = row.targets.map((item) => item.trim());
+      if (new Set(trimmed).size !== trimmed.length) return true;
+      return trimmed.some((item) => !exact(item) || names.has(item));
+    }) ||
     new Set(profiles.map((p) => p.provider + ':' + p.model.trim())).size !== profiles.length ||
     profiles.some(({ provider, model, spec }) =>
       !provider || !exact(model) || Object.keys(definedSpec(spec)).length === 0 ||
@@ -95,16 +110,90 @@ function AliasFields({ row, targets, loading, onChange, onRemove }: {
 }) {
   const { t } = useTranslation();
   const checkboxId = useId();
+  const updateTarget = (index: number, value: string) => {
+    const next = [...row.targets];
+    next[index] = value;
+    onChange({ ...row, targets: next });
+  };
+  const moveTarget = (index: number, delta: number) => {
+    const next = [...row.targets];
+    const [item] = next.splice(index, 1);
+    next.splice(index + delta, 0, item);
+    onChange({ ...row, targets: next });
+  };
+  const removeTarget = (index: number) => {
+    if (row.targets.length <= 1) return;
+    onChange({ ...row, targets: row.targets.filter((_, i) => i !== index) });
+  };
   return (
     <div className="space-y-3 rounded-md border p-3">
-      <div className="grid gap-3 sm:grid-cols-2">
-        <GatewayField label={t('settings.modelDiscovery.aliasName')}>
-          {(id) => <Input id={id} maxLength={256} value={row.name} onChange={(e) => onChange({ ...row, name: e.target.value })} />}
-        </GatewayField>
-        <GatewayField label={t('settings.modelDiscovery.target')}>
-          {(id) => <ComboboxInput id={id} value={row.target} options={targets} loading={loading}
-            loadingText={t('common.loading')} onChange={(target) => onChange({ ...row, target })} />}
-        </GatewayField>
+      <GatewayField label={t('settings.modelDiscovery.aliasName')}>
+        {(id) => <Input id={id} maxLength={256} value={row.name} onChange={(e) => onChange({ ...row, name: e.target.value })} />}
+      </GatewayField>
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <Label htmlFor={`${checkboxId}-target-0`}>{t('settings.modelDiscovery.target')}</Label>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={row.targets.length >= 16}
+            onClick={() => onChange({ ...row, targets: [...row.targets, ''] })}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t('settings.modelDiscovery.addTarget')}
+          </Button>
+        </div>
+        <div className="space-y-2">
+          {row.targets.map((target, idx) => (
+            <div key={idx} className="flex items-center gap-1.5">
+              <span className="w-5 text-xs font-mono text-muted-foreground">{idx + 1}.</span>
+              <div className="min-w-0 flex-1">
+                <ComboboxInput
+                  id={`${checkboxId}-target-${idx}`}
+                  value={target}
+                  options={targets}
+                  loading={loading}
+                  loadingText={t('common.loading')}
+                  onChange={(value) => updateTarget(idx, value)}
+                />
+              </div>
+              {row.targets.length > 1 && (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={idx === 0}
+                    aria-label={t('settings.modelDiscovery.moveTargetUp')}
+                    onClick={() => moveTarget(idx, -1)}
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={idx === row.targets.length - 1}
+                    aria-label={t('settings.modelDiscovery.moveTargetDown')}
+                    onClick={() => moveTarget(idx, 1)}
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={t('common.remove')}
+                    onClick={() => removeTarget(idx)}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -269,7 +358,7 @@ export function ModelDiscoverySettings({ initial, persist, loadLatest }: {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-medium">{t('settings.modelDiscovery.aliases')}</h3>
               <Button type="button" size="sm" variant="outline" disabled={aliases.length >= 256}
-                onClick={() => form.update({ ...form.draft, aliases: [...aliases, { id: newRowId(), name: '', target: '' }] })}>
+                onClick={() => form.update({ ...form.draft, aliases: [...aliases, { id: newRowId(), name: '', targets: [''] }] })}>
                 <Plus />{t('settings.modelDiscovery.addAlias')}
               </Button>
             </div>
