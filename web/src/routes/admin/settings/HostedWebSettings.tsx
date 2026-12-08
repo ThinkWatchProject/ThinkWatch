@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { api } from '@/lib/api';
 import { fetchAllPaginated } from '@/lib/paginated-fetch';
 import { GatewayField, GatewaySave, GatewaySelect } from './gateway-form';
 import { useGatewayForm } from './useGatewayForm';
@@ -163,6 +164,22 @@ export function HostedWebSettings({
   }), loadLatest && (async () => draftFrom(await loadLatest())));
   const { execution, enabled_lineages } = form.draft;
   const enabled = execution.mode === 'core';
+  const proxyNames = useQuery({
+    queryKey: ['admin', 'providers', 'proxy-names'],
+    queryFn: ({ signal }) => api<string[]>('/api/admin/providers/proxies', { signal }),
+    enabled,
+  });
+  const namedProxies = Array.isArray(proxyNames.data) ? proxyNames.data : [];
+  const currentProxy = execution.proxy ?? 'system';
+  const extraProxies = [
+    ...namedProxies,
+    ...(!['system', 'direct'].includes(currentProxy) && !namedProxies.includes(currentProxy) ? [currentProxy] : []),
+  ];
+  const proxyOptions = [
+    { value: 'system', label: t('settings.hostedWeb.systemProxy') },
+    { value: 'direct', label: t('settings.hostedWeb.direct') },
+    ...extraProxies.map((name) => ({ value: name, label: name })),
+  ];
   const order = execution.engines ?? [];
   const automatic = order.length === 0;
   const displayed = automatic ? engines : [...order, ...engines.filter((engine) => !order.includes(engine))];
@@ -236,8 +253,8 @@ export function HostedWebSettings({
                 <GatewayField label={t('settings.hostedWeb.block')}>
                   {(id) => <Textarea id={id} rows={2} placeholder="example.org" value={form.draft.block} onChange={(e) => form.update({ ...form.draft, block: e.target.value })} />}
                 </GatewayField>
-                <GatewaySelect label={t('settings.hostedWeb.proxy')} value={execution.proxy ?? 'system'} disabled={form.busy}
-                  options={[{ value: 'system', label: t('settings.hostedWeb.systemProxy') }, { value: 'direct', label: t('settings.hostedWeb.direct') }]}
+                <GatewaySelect label={t('settings.hostedWeb.proxy')} value={currentProxy} disabled={form.busy}
+                  options={proxyOptions}
                   onChange={(proxy) => update({ proxy })} />
                 <GatewayField label={t('settings.hostedWeb.language')}>
                   {(id) => <Input id={id} placeholder="zh-Hans" value={execution.language ?? ''} onChange={(e) => update({ language: e.target.value })} />}

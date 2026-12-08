@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from '@tanstack/react-router';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -13,7 +14,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Plus, Ban, RotateCw, Pencil, KeyRound, AlertCircle } from 'lucide-react';
+import { Plus, Ban, RotateCw, Pencil, KeyRound, AlertCircle, BarChart3, ScrollText } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { api, hasPermission } from '@/lib/api';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -140,8 +141,14 @@ function ExpiryCell({ apiKey }: { apiKey: ApiKey }) {
 
 export function ApiKeysPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState('active');
+  const canViewUsage =
+    hasPermission('analytics:read_own') ||
+    hasPermission('analytics:read_team') ||
+    hasPermission('analytics:read_all');
+  const canViewLogs = hasPermission('logs:read_all');
 
   // Dialog states
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -348,7 +355,7 @@ export function ApiKeysPage() {
                   <TableHead className="hidden lg:table-cell">{t('apiKeys.expires')}</TableHead>
                   <TableHead>{t('common.status')}</TableHead>
                   <TableHead className="hidden lg:table-cell">{t('common.createdAt')}</TableHead>
-                  <TableHead className="w-28" />
+                  <TableHead className="w-40" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -378,6 +385,38 @@ export function ApiKeysPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">
+                        {canViewUsage && (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() =>
+                              void navigate({
+                                to: '/analytics/usage',
+                                search: { api_key_id: k.id },
+                              })
+                            }
+                            title={t('apiKeys.viewUsage')}
+                            aria-label={t('apiKeys.viewUsage')}
+                          >
+                            <BarChart3 className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {canViewLogs && (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() =>
+                              void navigate({
+                                to: '/logs',
+                                search: { category: 'gateway', q: `api_key_id:${k.id}` },
+                              })
+                            }
+                            title={t('apiKeys.viewLogs')}
+                            aria-label={t('apiKeys.viewLogs')}
+                          >
+                            <ScrollText className="h-4 w-4" />
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="icon-sm"

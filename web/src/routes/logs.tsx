@@ -13,7 +13,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select';
-import { Search, FileText, ChevronDown, ChevronRight, Plus, Minus, X } from 'lucide-react';
+import { Search, FileText, ChevronDown, ChevronRight, Plus, Minus, X, BarChart3 } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { api, hasPermission } from '@/lib/api';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -49,6 +49,8 @@ const CATEGORY_API: Record<LogCategory, string> = {
 const PAGE_SIZE = 50;
 
 import { escapeRegex, parseQuery, removeFilterToken } from './logs/query-parser';
+import { InFlightRequestsPanel } from './logs/in-flight-panel';
+import { BodyViewer } from './logs/body/body-viewer';
 
 // ---------------------------------------------------------------------------
 // Column definitions per category
@@ -255,19 +257,6 @@ function sumNullable(a: unknown, b: unknown): number | null {
   return num(a) + num(b);
 }
 
-/// Pick the right i18n unit for a byte count. Capped at MB because
-/// `audit.body_max_bytes` defaults to 256 KiB and 99% of captures
-/// sit well under 10 MB even with offload — no need for GB scale.
-function formatBytes(t: (key: string, opts?: Record<string, unknown>) => string, bytes: number): string {
-  if (bytes >= 1_000_000) {
-    return t('logs.bodies.sizeMb', { mb: (bytes / 1_000_000).toFixed(1) });
-  }
-  if (bytes >= 1_000) {
-    return t('logs.bodies.sizeKb', { kb: (bytes / 1_000).toFixed(1) });
-  }
-  return t('logs.bodies.size', { bytes: bytes.toLocaleString() });
-}
-
 // "Highlight" fields rendered above the raw JSON in the per-row expansion.
 // Order matters; the first listed fields show first.
 const DETAIL_HIGHLIGHTS: Record<LogCategory, string[]> = {
@@ -373,6 +362,7 @@ function LogDetail({
   timeKey: string;
 }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const highlights = DETAIL_HIGHLIGHTS[category];
   // Always include the timestamp first, then the highlight fields, deduped.
   // The audit `detail` blob renders as a full-width section below the grid
@@ -384,22 +374,24 @@ function LogDetail({
     log.detail !== undefined &&
     typeof log.detail === 'object';
 
-  // Bodies live in a separate admin endpoint behind `logs:read_bodies`
-  // — render the viewer only on gateway/mcp rows for users that
-  // actually hold the permission. Each fetch fires a server-side
-  // `audit.body_viewed` row, so we want the user to think before
-  // clicking — surface the body size on the button label so the
-  // auditor knows whether they're about to fetch 5 KB or 5 MB.
   const showBodyViewer =
     (category === 'gateway' || category === 'mcp') && hasPermission('logs:read_bodies');
-  // Read the size hint from the list-row payload so the button can
-  // render "(2.3 MB)" before the auditor clicks. Falls back to no
-  // suffix when the row predates the column (NULL on old data).
   const totalBodyBytes: number | null = showBodyViewer
     ? (category === 'gateway'
         ? sumNullable(log.request_body_bytes, log.response_body_bytes)
         : sumNullable(log.arguments_bytes, log.result_bytes))
     : null;
+  const outputTokens =
+    category === 'gateway' && typeof log.output_tokens === 'number' ? log.output_tokens : null;
+  const apiKeyId =
+    category === 'gateway' && typeof log.api_key_id === 'string' && log.api_key_id.trim()
+      ? log.api_key_id.trim()
+      : null;
+  const canViewKeyUsage =
+    apiKeyId !== null &&
+    (hasPermission('analytics:read_own') ||
+      hasPermission('analytics:read_team') ||
+      hasPermission('analytics:read_all'));
 
   return (
     <div className="space-y-3 p-3">
@@ -409,7 +401,25 @@ function LogDetail({
             <span className="text-xs uppercase tracking-wide text-muted-foreground shrink-0 w-28">
               {key}
             </span>
-            <div className="flex-1 min-w-0">{formatDetailValue(key, log[key])}</div>
+            <div className="flex-1 min-w-0 flex items-center gap-2">
+              <div className="min-w-0">{formatDetailValue(key, log[key])}</div>
+              {key === 'api_key_id' && canViewKeyUsage && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs shrink-0"
+                  onClick={() =>
+                    void navigate({
+                      to: '/analytics/usage',
+                      search: { api_key_id: apiKeyId },
+                    })
+                  }
+                >
+                  <BarChart3 className="mr-1 h-3 w-3" />
+                  {t('logs.viewKeyUsage')}
+                </Button>
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -426,6 +436,7 @@ function LogDetail({
           category={category}
           logId={String(log.id ?? '')}
           totalBytes={totalBodyBytes}
+          outputTokens={outputTokens}
         />
       )}
       <Collapsible className="text-xs">
@@ -436,221 +447,6 @@ function LogDetail({
           <RawJsonBlock value={log} />
         </CollapsibleContent>
       </Collapsible>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// BodyViewer — fetch + render the captured request/response payloads.
-// ---------------------------------------------------------------------------
-//
-// Renders a click-to-load button (NOT a Collapsible that auto-fetches on
-// open) because every successful fetch emits a server-side
-// `audit.body_viewed` row. We don't want an idle tab + auto-expand to
-// spam the audit log with phantom "viewed" entries — surface it as an
-// explicit user action.
-
-interface GatewayBodyResponse {
-  id: string;
-  trace_id: string | null;
-  user_id: string | null;
-  model_id: string | null;
-  created_at: string;
-  request_body: string | null;
-  response_body: string | null;
-  request_body_bytes: number | null;
-  response_body_bytes: number | null;
-  body_capture_status: string | null;
-}
-
-interface McpBodyResponse {
-  id: string;
-  trace_id: string | null;
-  user_id: string | null;
-  server_id: string | null;
-  server_name: string | null;
-  tool_name: string | null;
-  created_at: string;
-  tool_arguments: string | null;
-  tool_result: string | null;
-  arguments_bytes: number | null;
-  result_bytes: number | null;
-  body_capture_status: string | null;
-}
-
-type BodyState =
-  | { kind: 'idle' }
-  | { kind: 'loading' }
-  | { kind: 'ok'; data: GatewayBodyResponse | McpBodyResponse }
-  | { kind: 'err'; msg: string };
-
-function BodyViewer({
-  category,
-  logId,
-  totalBytes,
-}: {
-  category: 'gateway' | 'mcp';
-  logId: string;
-  totalBytes: number | null;
-}) {
-  const { t } = useTranslation();
-  const [state, setState] = useState<BodyState>({ kind: 'idle' });
-
-  const fetchBody = useCallback(() => {
-    if (state.kind === 'loading' || state.kind === 'ok') return;
-    setState({ kind: 'loading' });
-    const path =
-      category === 'gateway'
-        ? `/api/admin/gateway/logs/${encodeURIComponent(logId)}/body`
-        : `/api/admin/mcp/logs/${encodeURIComponent(logId)}/body`;
-    api<GatewayBodyResponse | McpBodyResponse>(path)
-      .then((data) => setState({ kind: 'ok', data }))
-      .catch((err: unknown) =>
-        setState({
-          kind: 'err',
-          msg: err instanceof Error ? err.message : 'unknown',
-        }),
-      );
-  }, [category, logId, state.kind]);
-
-  if (state.kind === 'idle') {
-    const sizeLabel = totalBytes != null ? formatBytes(t, totalBytes) : null;
-    const buttonLabel = sizeLabel
-      ? t(category === 'gateway' ? 'logs.bodies.viewWithSize' : 'logs.bodies.viewMcpWithSize', {
-          size: sizeLabel,
-        })
-      : t(category === 'gateway' ? 'logs.bodies.view' : 'logs.bodies.viewMcp');
-    return (
-      <div className="space-y-1 rounded border border-dashed border-muted-foreground/40 p-2">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={fetchBody}
-          aria-label={buttonLabel}>
-          {buttonLabel}
-        </Button>
-        <p className="text-xs text-muted-foreground">{t('logs.bodies.permRequired')}</p>
-      </div>
-    );
-  }
-  if (state.kind === 'loading') {
-    return <div className="text-xs text-muted-foreground">{t('logs.bodies.loading')}</div>;
-  }
-  if (state.kind === 'err') {
-    return (
-      <Alert variant="destructive">
-        <AlertDescription>{t('logs.bodies.fetchFailed', { msg: state.msg })}</AlertDescription>
-      </Alert>
-    );
-  }
-
-  const status = state.data.body_capture_status;
-  const statusLabel =
-    status === 'captured'
-      ? t('logs.bodies.statusCaptured')
-      : status === 'truncated'
-        ? t('logs.bodies.statusTruncated')
-        : status === 'disabled'
-          ? t('logs.bodies.statusDisabled')
-          : status === 'from_cache'
-            ? t('logs.bodies.statusFromCache')
-            : status === 'offloaded'
-              ? t('logs.bodies.statusOffloaded')
-              : status === 'error'
-                ? t('logs.bodies.statusError')
-                : null;
-
-  const [reqLabel, respLabel, reqBody, respBody, reqBytes, respBytes] =
-    category === 'gateway'
-      ? [
-          t('logs.bodies.request'),
-          t('logs.bodies.response'),
-          (state.data as GatewayBodyResponse).request_body,
-          (state.data as GatewayBodyResponse).response_body,
-          (state.data as GatewayBodyResponse).request_body_bytes,
-          (state.data as GatewayBodyResponse).response_body_bytes,
-        ]
-      : [
-          t('logs.bodies.arguments'),
-          t('logs.bodies.result'),
-          (state.data as McpBodyResponse).tool_arguments,
-          (state.data as McpBodyResponse).tool_result,
-          (state.data as McpBodyResponse).arguments_bytes,
-          (state.data as McpBodyResponse).result_bytes,
-        ];
-
-  return (
-    <div className="space-y-2 rounded border p-2">
-      {statusLabel && (
-        <div className="text-xs text-muted-foreground italic">{statusLabel}</div>
-      )}
-      <BodyPanel label={reqLabel} body={reqBody} bytes={reqBytes} downloadName={`${logId}-request.json`} />
-      <BodyPanel label={respLabel} body={respBody} bytes={respBytes} downloadName={`${logId}-response.json`} />
-    </div>
-  );
-}
-
-function BodyPanel({
-  label,
-  body,
-  bytes,
-  downloadName,
-}: {
-  label: string;
-  body: string | null;
-  bytes: number | null;
-  downloadName: string;
-}) {
-  const { t } = useTranslation();
-  // Try to pretty-print as JSON; fall back to raw text if it's not parseable
-  // (e.g. truncated mid-token).
-  let display = body ?? '';
-  if (body) {
-    try {
-      display = JSON.stringify(JSON.parse(body), null, 2);
-    } catch {
-      // Keep raw — truncated bodies legitimately don't parse.
-    }
-  }
-  const handleDownload = useCallback(() => {
-    if (!body) return;
-    // Browser blob download. Use the RAW (un-pretty-printed) body so
-    // the saved file matches the audit row's stored content byte-for-
-    // byte — auditors taking evidence off the wire want bit-fidelity.
-    const blob = new Blob([body], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = downloadName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }, [body, downloadName]);
-  return (
-    <div className="space-y-1">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-xs uppercase tracking-wide text-muted-foreground">{label}</span>
-        <div className="flex items-baseline gap-2">
-          {bytes != null && (
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {t('logs.bodies.size', { bytes: bytes.toLocaleString() })}
-            </span>
-          )}
-          {body && (
-            <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={handleDownload}>
-              {t('logs.bodies.download')}
-            </Button>
-          )}
-        </div>
-      </div>
-      {body == null || body === '' ? (
-        <div className="text-xs text-muted-foreground italic">{t('logs.bodies.noBody')}</div>
-      ) : (
-        <pre className="max-h-96 overflow-auto rounded bg-muted/40 p-2 text-xs">
-          <code>{display}</code>
-        </pre>
-      )}
     </div>
   );
 }
@@ -963,6 +759,8 @@ export function UnifiedLogsPage() {
       </div>
 
       <QueryTokenChips input={searchInput} onChange={setSearchInput} />
+
+      {category === 'gateway' && hasPermission('logs:read_all') && <InFlightRequestsPanel />}
 
       {error && (
         <Alert variant="destructive" className="mb-4">

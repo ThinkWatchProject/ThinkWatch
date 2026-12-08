@@ -164,6 +164,48 @@ describe('CreateProviderDialog', () => {
     expect(vi.mocked(apiPost).mock.lastCall?.[1]).not.toHaveProperty('config.upstream_protocol')
   })
 
+  it('imports ChatGPT refresh and access tokens via auth.json paste and saves the provider', async () => {
+    const user = userEvent.setup()
+    vi.mocked(apiPost)
+      .mockResolvedValueOnce({
+        id: 'imported-login',
+        account: { email: 'team@example.com', plan: 'enterprise', needs_login: false },
+      })
+      .mockResolvedValueOnce({})
+    renderCreate()
+    await chooseProvider(user)
+
+    await pick(user, 'Authentication Mode', 'ChatGPT account')
+    await user.click(screen.getByRole('tab', { name: 'Import tokens' }))
+    await user.click(screen.getByText('Paste from auth.json to auto-fill'))
+    const textarea = screen.getByPlaceholderText(/refresh_token/)
+    await user.click(textarea)
+    await user.paste('{"tokens":{"refresh_token":"rt-imported","access_token":"at-imported","account_id":"acc-1"}}')
+    await user.click(screen.getByRole('button', { name: 'Parse & fill' }))
+
+    expect(screen.getByLabelText('Refresh Token')).toHaveValue('rt-imported')
+    expect(screen.getByLabelText('Access Token (optional)')).toHaveValue('at-imported')
+    expect(screen.getByLabelText('Account ID (optional)')).toHaveValue('acc-1')
+
+    await user.click(screen.getByRole('button', { name: 'Verify & import' }))
+    expect(apiPost).toHaveBeenCalledWith('/api/admin/providers/chatgpt-import', {
+      provider_id: undefined,
+      proxy: null,
+      refresh_token: 'rt-imported',
+      access_token: 'at-imported',
+      account_id: 'acc-1',
+    })
+    expect(await screen.findByText('team@example.com')).toBeVisible()
+    expect(screen.getByText('Enterprise')).toBeVisible()
+    expect(screen.getByText('Account authorized. Save to connect this provider.')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Create Provider' }))
+    expect(apiPost).toHaveBeenLastCalledWith('/api/admin/providers', expect.objectContaining({
+      provider_type: 'chatgpt',
+      account_login_id: 'imported-login',
+    }))
+  })
+
   it('cancels a pending authorization when changing the Z.ai site', async () => {
     const user = userEvent.setup()
     vi.mocked(apiPost).mockResolvedValueOnce({
@@ -363,17 +405,103 @@ describe('EditProviderDialog', () => {
     }))
   })
 
-  it('shows only quota data for a saved ChatGPT account', async () => {
+  it('reads ChatGPT quota and reset credits, retries with the same idempotency key, and reloads after use', async () => {
     const user = userEvent.setup()
-    vi.mocked(api).mockResolvedValueOnce([]).mockResolvedValueOnce({
-      windows: [{ window: 'weekly', used_percent: 21, resets_at_ms: null }],
-      reset_credits: 2,
+    let used = false
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/admin/providers/proxies') return []
+      if (path === '/api/admin/providers/prov-1/subscription-quota') {
+        return {
+          windows: [{ window: 'weekly', used_percent: used ? 0 : 100, resets_at_ms: null }],
+          reset_credits: used ? 0 : 1,
+        }
+      }
+      if (path === '/api/admin/providers/prov-1/subscription-resets') {
+        return {
+          available_count: used ? 0 : 1,
+          credits: [
+            {
+              id: 'rc-1',
+              reset_type: 'codex',
+              status: used ? 'redeemed' : 'available',
+              granted_at: '2026-10-01T00:00:00Z',
+              expires_at: '2026-12-31T00:00:00Z',
+              title: 'Weekly reset credit',
+            },
+            {
+              id: 'rc-2',
+              reset_type: 'codex',
+              status: 'expired',
+              granted_at: '2026-09-01T00:00:00Z',
+              title: 'Old reset credit',
+            },
+          ],
+        }
+      }
+      return []
     })
+    vi.mocked(apiPost)
+      .mockRejectedValueOnce(new Error('Network hiccup'))
+      .mockImplementationOnce(async () => {
+        used = true
+        return { code: 'reset', windows_reset: 1 }
+      })
+
     renderEdit({ ...bedrock([]), provider_type: 'chatgpt' })
     await user.click(screen.getByRole('button', { name: 'Read subscription quota' }))
     expect(api).toHaveBeenCalledWith('/api/admin/providers/prov-1/subscription-quota')
-    expect(await screen.findByText('21%')).toBeInTheDocument()
-    expect(screen.getByText('Available reset credits 2')).toBeInTheDocument()
+    expect(api).toHaveBeenCalledWith('/api/admin/providers/prov-1/subscription-resets')
+    expect(await screen.findByText('100%')).toBeInTheDocument()
+    expect(screen.getByText('Quota reset credits · 1 available')).toBeInTheDocument()
+    expect(screen.getByText('Available · Expires 2026-12-31')).toBeInTheDocument()
+
+    // 过期卡不能使用，可用卡可以打开确认弹窗
+    const useButtons = screen.getAllByRole('button', { name: 'Use…' })
+    expect(useButtons[0]).toBeEnabled()
+    expect(useButtons[1]).toBeDisabled()
+
+    await user.click(useButtons[0])
+    expect(await screen.findByText('Use a quota reset credit')).toBeInTheDocument()
+
+    // 首次提交失败后保留确认框并提示错误
+    await user.click(screen.getByRole('button', { name: 'Use' }))
+    expect(await screen.findByText('Network hiccup')).toBeVisible()
+    const firstCall = vi.mocked(apiPost).mock.calls[0]
+    expect(firstCall?.[0]).toBe('/api/admin/providers/prov-1/subscription-resets')
+    expect(firstCall?.[1]).toEqual({
+      credit_id: 'rc-1',
+      idempotency_key: expect.stringMatching(/^prov-1:rc-1:\d+$/),
+    })
+
+    // 同一确认框内重试必须复用同一个幂等键，成功后自动刷新额度与重置卡
+    await user.click(screen.getByRole('button', { name: 'Use' }))
+    expect(vi.mocked(apiPost).mock.calls[1]).toEqual(firstCall)
+    expect(await screen.findByText('0%')).toBeInTheDocument()
+    expect(screen.getByText('Quota reset credits · 0 available')).toBeInTheDocument()
+  })
+
+  it('does not request reset credits for a non-ChatGPT subscription provider', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/admin/providers/prov-1/subscription-quota') {
+        return {
+          windows: [{ window: '5h', used_percent: 42, resets_at_ms: null }],
+          reset_credits: null,
+        }
+      }
+      return []
+    })
+
+    renderEdit({
+      ...bedrock([]),
+      provider_type: 'anthropic',
+      base_url: 'https://api.z.ai/api/anthropic',
+      config_json: { preset: 'zai', headers: [] },
+    })
+    await user.click(screen.getByRole('button', { name: 'Read subscription quota' }))
+    expect(await screen.findByText('42%')).toBeInTheDocument()
+    expect(api).not.toHaveBeenCalledWith('/api/admin/providers/prov-1/subscription-resets')
+    expect(screen.queryByText(/Quota reset credits/)).not.toBeInTheDocument()
   })
 
   it('replaces a saved Bedrock API key', async () => {
@@ -470,6 +598,51 @@ describe('EditProviderDialog', () => {
     await user.type(screen.getByLabelText('Generation speed (tokens/s)'), '1001')
     expect(screen.getByText(/whole number from 1 to 1000/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('edits OAuth provider preserving blank refresh token and saves new Core options', async () => {
+    const user = userEvent.setup()
+    renderEdit({
+      id: 'prov-oauth',
+      name: 'custom-oauth',
+      display_name: 'Custom OAuth',
+      provider_type: 'custom',
+      base_url: 'https://api.example.com',
+      is_active: true,
+      config_json: {
+        preset: 'custom',
+        oauth_meta: {
+          endpoint: 'https://auth.example.com/oauth/token',
+          client_id: 'cid-1',
+          refresh_before: '5m',
+          has_refresh_token: true,
+          has_client_secret: true,
+          needs_login: false,
+        },
+        headers: [],
+      },
+      min_speed_tokens_per_sec: null,
+      min_speed_window_secs: 20,
+      created_at: '2026-01-01T00:00:00Z',
+    })
+
+    expect(screen.getByLabelText('Token endpoint')).toHaveValue('https://auth.example.com/oauth/token')
+    expect(screen.getByLabelText('Refresh token')).toHaveAttribute('placeholder', 'Saved — leave blank to keep')
+    await user.click(screen.getByRole('checkbox', { name: /Carry client prompt_cache_key across protocols/ }))
+    await user.type(screen.getByLabelText('Reasoning history group'), 'team-cluster')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(apiPatch).toHaveBeenCalledWith(
+      '/api/admin/providers/prov-oauth',
+      expect.objectContaining({
+        options: expect.objectContaining({
+          use_client_prompt_cache_key: true,
+          reasoning_history: 'auto',
+          reasoning_history_group: 'team-cluster',
+          on_proxy_fail: 'fail',
+        }),
+      }),
+    )
   })
 })
 

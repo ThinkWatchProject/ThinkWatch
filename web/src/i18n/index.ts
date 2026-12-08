@@ -1,39 +1,108 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import { loadGuardCatalog } from '@/routes/gateway/security/names';
 
-// Locale bundles are 60-70 KB gzipped each. Eagerly importing both
-// adds ~140 KB to every initial page load even though a given browser
-// only ever renders one of them. The `import()` form below makes Vite
-// emit each locale as its own chunk, fetched only when that language
-// is selected. The "switch language" path waits for the new bundle to
-// arrive before swapping, so a click never lands on missing strings.
+// 控制台 6 种界面语言；每个语言包通过动态 import() 拆分为独立 chunk，
+// 仅在选中对应语言时按需拉取，避免首屏加载全量多语言资源。
+export const SUPPORTED_LANGUAGES = [
+  { code: 'en', label: 'English' },
+  { code: 'zh', label: '简体中文' },
+  { code: 'zh-TW', label: '繁體中文' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+  { code: 'es', label: 'Español' },
+] as const;
 
-const SUPPORTED = ['en', 'zh'] as const;
-type SupportedLang = (typeof SUPPORTED)[number];
+export type SupportedLang = (typeof SUPPORTED_LANGUAGES)[number]['code'];
+
+const SUPPORTED_CODES = new Set<string>(SUPPORTED_LANGUAGES.map((item) => item.code));
+
+export function isSupportedLang(value: unknown): value is SupportedLang {
+  return typeof value === 'string' && SUPPORTED_CODES.has(value);
+}
+
+/**
+ * 根据一组 BCP 47 语言标签（如 `navigator.languages`）匹配最合适的控制台语言。
+ * 繁体中文地区（TW/HK/MO/Hant）映射到 `zh-TW`，其余中文映射到 `zh`。
+ */
+export function preferredLanguage(tags: readonly (string | undefined | null)[]): SupportedLang {
+  for (const raw of tags) {
+    if (!raw) continue;
+    const parts = raw.trim().toLowerCase().split(/[-_.@]/).filter(Boolean);
+    const language = parts[0];
+    if (!language) continue;
+    if (language === 'zh') {
+      const hasTraditional = parts.slice(1).some((part) => ['hant', 'tw', 'hk', 'mo'].includes(part));
+      return hasTraditional ? 'zh-TW' : 'zh';
+    }
+    if (language === 'ja' || language === 'ko' || language === 'es' || language === 'en') {
+      return language;
+    }
+  }
+  return 'en';
+}
+
+/** 将内部语言代码映射为标准 BCP 47 Locale（用于 Intl 格式化与 `<html lang>`）。 */
+export function bcp47Locale(lang: string): string {
+  switch (lang) {
+    case 'zh':
+      return 'zh-CN';
+    case 'zh-TW':
+      return 'zh-TW';
+    case 'ja':
+      return 'ja-JP';
+    case 'ko':
+      return 'ko-KR';
+    case 'es':
+      return 'es-ES';
+    case 'en':
+    default:
+      return 'en-US';
+  }
+}
+
+function syncDocumentLang(lng: string): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = bcp47Locale(lng);
+  }
+}
 
 function detectLanguage(): SupportedLang {
   try {
     const saved = globalThis.localStorage?.getItem('lang');
-    if (saved && (SUPPORTED as readonly string[]).includes(saved)) {
-      return saved as SupportedLang;
+    if (saved) {
+      if (isSupportedLang(saved)) return saved;
+      // 兼容历史上或外部工具可能写入的标签写法（如 zh-Hant、zh-CN）
+      return preferredLanguage([saved]);
     }
   } catch {
-    // localStorage may not be available (SSR, tests)
+    // 测试或无 storage 环境下忽略
   }
   try {
-    if (globalThis.navigator?.language?.startsWith('zh')) return 'zh';
+    const nav = globalThis.navigator;
+    if (nav) {
+      const candidates = [...(nav.languages ?? []), nav.language];
+      return preferredLanguage(candidates);
+    }
   } catch {
-    // navigator may not be available
+    // 无 navigator 环境下忽略
   }
   return 'en';
 }
 
 async function loadLocale(lng: SupportedLang): Promise<Record<string, unknown>> {
-  // Vite turns these dynamic imports into per-language chunks
-  // (en.json → assets/i18n-en-<hash>.js, etc.).
+  // Vite 会把每条动态 import 拆分为独立的语言 chunk（按需下载）
   switch (lng) {
     case 'zh':
       return (await import('./zh.json')).default;
+    case 'zh-TW':
+      return (await import('./zh-TW.json')).default;
+    case 'ja':
+      return (await import('./ja.json')).default;
+    case 'ko':
+      return (await import('./ko.json')).default;
+    case 'es':
+      return (await import('./es.json')).default;
     case 'en':
     default:
       return (await import('./en.json')).default;
@@ -41,11 +110,9 @@ async function loadLocale(lng: SupportedLang): Promise<Record<string, unknown>> 
 }
 
 const initial = detectLanguage();
+syncDocumentLang(initial);
 
-// Initialise synchronously with an empty resource map for the chosen
-// language so React renders without crashing during the first paint;
-// the real bundle resolves on the next tick and re-renders translated
-// strings via i18next's namespace-add notification.
+// 先同步初始化空资源表，保证首屏渲染不阻塞；随后异步拉取语言包与安全规则目录并触发重渲染。
 i18n.use(initReactI18next).init({
   resources: { [initial]: { translation: {} } },
   lng: initial,
@@ -53,25 +120,30 @@ i18n.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
-void loadLocale(initial).then((translation) => {
+void Promise.all([loadLocale(initial), loadGuardCatalog(initial)]).then(([translation]) => {
   i18n.addResourceBundle(initial, 'translation', translation, true, true);
 });
 
-// Pull in the new bundle (if not already loaded) BEFORE letting the
-// `languageChanged` event fan out, so consumers always render against
-// a populated namespace.
+// 切换语言前先等待目标语言包和安全规则目录加载就绪，避免切换瞬间闪烁缺词。
 const originalChangeLanguage = i18n.changeLanguage.bind(i18n);
 i18n.changeLanguage = (async (lng?: string) => {
-  if (lng && (SUPPORTED as readonly string[]).includes(lng)) {
-    if (!i18n.hasResourceBundle(lng, 'translation')) {
-      const translation = await loadLocale(lng as SupportedLang);
-      i18n.addResourceBundle(lng, 'translation', translation, true, true);
+  const target = lng ? (isSupportedLang(lng) ? lng : preferredLanguage([lng])) : undefined;
+  if (target) {
+    const tasks: Promise<unknown>[] = [loadGuardCatalog(target)];
+    if (!i18n.hasResourceBundle(target, 'translation')) {
+      tasks.push(
+        loadLocale(target).then((translation) => {
+          i18n.addResourceBundle(target, 'translation', translation, true, true);
+        }),
+      );
     }
+    await Promise.all(tasks);
   }
-  return originalChangeLanguage(lng);
+  return originalChangeLanguage(target);
 }) as typeof i18n.changeLanguage;
 
 i18n.on('languageChanged', (lng) => {
+  syncDocumentLang(lng);
   try {
     globalThis.localStorage?.setItem('lang', lng);
   } catch {

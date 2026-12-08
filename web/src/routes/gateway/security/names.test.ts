@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { GuardDetail, SecurityRuleView } from '@/lib/security-types'
-import { kindName, ruleAbout, ruleName, ruleWhy, viewName } from './names'
+import { kindName, loadGuardCatalog, ruleAbout, ruleName, ruleWhy, viewName } from './names'
 
 const rule = (over: Partial<SecurityRuleView>): SecurityRuleView => ({
   id: 'groq-key',
@@ -42,5 +42,19 @@ describe('client-owned rule translations', () => {
     const entry = rule({ id: 'you-are-now' })
     expect(viewName('zh', 'inspect_tools', entry)).toBe('重新设定模型身份')
     expect(viewName('zh', 'content', entry)).toBe('重新设定身份')
+  })
+
+  it('按需加载繁中、日、韩、西安全规则目录并返回对应译文', async () => {
+    await Promise.all([
+      loadGuardCatalog('zh-TW'),
+      loadGuardCatalog('ja'),
+      loadGuardCatalog('ko'),
+      loadGuardCatalog('es'),
+    ])
+    for (const lang of ['zh-TW', 'ja', 'ko', 'es'] as const) {
+      expect(viewName(lang, 'redact', rule({}))).not.toBe('Groq API key')
+      expect(ruleWhy(lang, 'content', rule({ id: 'bidi-controls', why: 'Because' }))).not.toBe('Because')
+      expect(kindName(lang, 'redact', detail.kinds, 'ai-services')).not.toBe('AI services')
+    }
   })
 })

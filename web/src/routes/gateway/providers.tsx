@@ -16,41 +16,68 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Plus, Trash2, Pencil, Plug, AlertCircle, Download, RefreshCw } from 'lucide-react';
+import { Plus, Trash2, Pencil, Plug, AlertCircle, Download, RefreshCw, Gauge, Activity } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
-import type { Provider } from './provider-types';
+import { chatgptPlanLabel, type Provider, type ProviderStatusSummary } from './provider-types';
 import { CreateProviderDialog } from './provider-dialogs';
 import { EditProviderDialog } from './provider-dialogs';
+import { ProviderProbeDialog } from './provider-probe-dialog';
 import { ProviderProxies } from './provider-proxies';
 
 export function ProvidersPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const providersQuery = useQuery({
     queryKey: ['admin', 'providers'],
     queryFn: ({ signal }) => api<Provider[]>('/api/admin/providers', { signal }),
   });
+  const statusQuery = useQuery({
+    queryKey: ['admin', 'providers', 'status-summary'],
+    queryFn: ({ signal }) => api<ProviderStatusSummary[]>('/api/admin/providers/status-summary', { signal }),
+  });
+  const statusById = new Map((statusQuery.data ?? []).map((item) => [item.provider_id, item]));
   const providers = providersQuery.data ?? [];
   const loading = providersQuery.isPending;
   const error = providersQuery.error?.message ?? '';
   const pager = useClientPagination(providers, 20);
-  const invalidateProviders = () =>
-    queryClient.invalidateQueries({ queryKey: ['admin', 'providers'] });
+  const invalidateProviders = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['admin', 'providers'] }),
+      queryClient.invalidateQueries({ queryKey: ['admin', 'providers', 'status-summary'] }),
+    ]);
+  };
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [createProxyOpen, setCreateProxyOpen] = useState(false);
   const [tab, setTab] = useState('providers');
 
   // Edit state
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editProvider, setEditProvider] = useState<Provider | null>(null);
+  const [probeProvider, setProbeProvider] = useState<Provider | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [rechecking, setRechecking] = useState<string | null>(null);
+  const [refreshingStatus, setRefreshingStatus] = useState<string | null>(null);
+
+  const refreshProviderStatus = async (providerId: string) => {
+    setRefreshingStatus(providerId);
+    try {
+      await apiPost<ProviderStatusSummary>(`/api/admin/providers/${providerId}/refresh-status`, {});
+      await invalidateProviders();
+      toast.success(t('providers.accountStatus.refreshed'));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('common.operationFailed'));
+    } finally {
+      setRefreshingStatus(null);
+    }
+  };
 
   const handleDelete = async (id: string) => {
     try {
@@ -138,13 +165,22 @@ export function ProvidersPage() {
                   <TableHead>{t('common.name')}</TableHead>
                   <TableHead>{t('providers.type')}</TableHead>
                   <TableHead>{t('providers.baseUrl')}</TableHead>
+                  <TableHead>{t('providers.accountStatus.column')}</TableHead>
                   <TableHead>{t('common.status')}</TableHead>
                   <TableHead>{t('providers.created')}</TableHead>
                   <TableHead className="w-10" />
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {pager.paginated.map((p) => (
+                {pager.paginated.map((p) => {
+                  const summary = statusById.get(p.id);
+                  const meta = summary?.account_meta ?? p.config_json?.account_meta;
+                  const planName = chatgptPlanLabel(meta?.plan);
+                  const tightest = summary?.subscription?.windows.reduce<
+                    { window: string; used_percent: number } | null
+                  >((acc, cur) => (!acc || cur.used_percent > acc.used_percent ? cur : acc), null);
+                  const numFmt = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 });
+                  return (
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.display_name || p.name}</TableCell>
                     <TableCell>
@@ -155,6 +191,65 @@ export function ProvidersPage() {
                       }
                     </TableCell>
                     <TableCell className="font-mono text-xs">{p.base_url}</TableCell>
+                    <TableCell className="text-xs">
+                      <div className="flex flex-col gap-1 max-w-56">
+                        {(meta?.needs_login || planName || meta?.email) && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {meta?.needs_login && (
+                              <Badge variant="destructive" className="text-[10px] px-1.5 py-0">
+                                {t('providers.accountStatus.needsLogin')}
+                              </Badge>
+                            )}
+                            {planName && (
+                              <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                                {planName}
+                              </Badge>
+                            )}
+                            {meta?.email && (
+                              <span className="truncate text-muted-foreground" title={meta.email}>
+                                {meta.email}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {tightest && (
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span>{tightest.window} · {Math.round(tightest.used_percent)}%</span>
+                              {(summary?.subscription?.reset_credits ?? 0) > 0 && (
+                                <Badge variant="outline" className="text-[10px] px-1 py-0">
+                                  {t('providers.resetCredits.available', { count: summary?.subscription?.reset_credits ?? 0 })}
+                                </Badge>
+                              )}
+                            </div>
+                            <progress
+                              aria-label={tightest.window}
+                              className="block h-1.5 w-full"
+                              max={100}
+                              value={tightest.used_percent}
+                            />
+                          </div>
+                        )}
+                        {summary?.balance?.wallet && (
+                          <span className="text-muted-foreground">
+                            {t('providers.balanceWallet', {
+                              amount: numFmt.format(summary.balance.wallet.amount),
+                              unit: summary.balance.wallet.currency,
+                            })}
+                          </span>
+                        )}
+                        {!summary?.balance?.wallet && summary?.balance?.quota && (
+                          <span className="text-muted-foreground">
+                            {t('providers.balanceQuota', {
+                              quota: `${numFmt.format(summary.balance.quota.used)} / ${numFmt.format(summary.balance.quota.limit)} ${summary.balance.quota.unit}`,
+                            })}
+                          </span>
+                        )}
+                        {!meta?.needs_login && !planName && !meta?.email && !tightest && !summary?.balance?.wallet && !summary?.balance?.quota && (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       <StatusIndicator
                         status={p.is_active ? 'healthy' : 'inactive'}
@@ -167,6 +262,26 @@ export function ProvidersPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-1">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => setProbeProvider(p)}
+                          title={t('providers.probe.title')}
+                          aria-label={t('providers.probe.title')}
+                          disabled={!p.is_active}
+                        >
+                          <Activity className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => void refreshProviderStatus(p.id)}
+                          title={t('providers.accountStatus.refresh')}
+                          aria-label={t('providers.accountStatus.refresh')}
+                          disabled={!p.is_active || refreshingStatus === p.id}
+                        >
+                          <Gauge className={`h-4 w-4 ${refreshingStatus === p.id ? 'animate-pulse' : ''}`} />
+                        </Button>
                         <Button
                           variant="ghost"
                           size="icon-sm"
@@ -220,7 +335,8 @@ export function ProvidersPage() {
                       </div>
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
           )}
@@ -249,6 +365,12 @@ export function ProvidersPage() {
         onSuccess={invalidateProviders}
       />
 
+      <ProviderProbeDialog
+        open={probeProvider !== null}
+        onOpenChange={(open) => { if (!open) setProbeProvider(null); }}
+        provider={probeProvider}
+      />
+
       <ConfirmDialog
         open={deleteTargetId !== null}
         onOpenChange={(open) => { if (!open) setDeleteTargetId(null); }}
@@ -268,11 +390,18 @@ export function ProvidersPage() {
           <h1 className="text-2xl font-semibold tracking-tight">{t('providers.title')}</h1>
           <p className="text-muted-foreground">{t('providers.subtitle')}</p>
         </div>
-        {tab === 'providers' && (
+        {tab === 'providers' ? (
           <Button disabled={!hasPermission('providers:create')} onClick={() => setCreateDialogOpen(true)}>
             <Plus className="h-4 w-4" />
             {t('providers.addProvider')}
           </Button>
+        ) : (
+          hasPermission('settings:write') && (
+            <Button onClick={() => setCreateProxyOpen(true)}>
+              <Plus className="h-4 w-4" />
+              {t('providers.proxies.add')}
+            </Button>
+          )
         )}
       </div>
       <TabsList>
@@ -283,7 +412,7 @@ export function ProvidersPage() {
         {providerPanel}
       </TabsContent>
       <TabsContent value="proxies" className="data-[state=active]:flex flex-col min-h-0">
-        <ProviderProxies />
+        <ProviderProxies createOpen={createProxyOpen} onCreateOpenChange={setCreateProxyOpen} />
       </TabsContent>
     </Tabs>
   );

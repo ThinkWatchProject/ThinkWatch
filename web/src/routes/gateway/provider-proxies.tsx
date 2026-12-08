@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { Pencil, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -43,11 +43,16 @@ async function refreshProxies(queryClient: ReturnType<typeof useQueryClient>) {
   ]);
 }
 
-export function ProviderProxies() {
+interface ProviderProxiesProps {
+  createOpen: boolean;
+  onCreateOpenChange: (open: boolean) => void;
+}
+
+export function ProviderProxies({ createOpen, onCreateOpenChange }: ProviderProxiesProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const canManage = hasPermission('settings:write');
-  const [editor, setEditor] = useState<{ proxy: ProxyRow | null } | null>(null);
+  const [editingProxy, setEditingProxy] = useState<ProxyRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProxyRow | null>(null);
   const proxies = useQuery({
     queryKey: ['admin', 'providers', 'proxy-configs'],
@@ -66,16 +71,14 @@ export function ProviderProxies() {
     },
   });
 
+  const editorOpen = createOpen || editingProxy !== null;
+  const closeEditor = () => {
+    onCreateOpenChange(false);
+    setEditingProxy(null);
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {canManage && (
-        <div className="flex justify-end">
-          <Button onClick={() => setEditor({ proxy: null })}>
-            <Plus />
-            {t('providers.proxies.add')}
-          </Button>
-        </div>
-      )}
       {proxies.isError && <Alert variant="destructive"><AlertDescription>{proxies.error.message}</AlertDescription></Alert>}
       <Card className="flex min-h-0 flex-1 flex-col gap-0 py-0">
         <CardContent className="overflow-auto p-0 [&>[data-slot=table-container]]:overflow-visible">
@@ -107,7 +110,7 @@ export function ProviderProxies() {
                       <TableCell>
                         {proxy.id && (
                           <div className="flex justify-end gap-1">
-                            <Button variant="ghost" size="icon-sm" onClick={() => setEditor({ proxy })}
+                            <Button variant="ghost" size="icon-sm" onClick={() => setEditingProxy(proxy)}
                               aria-label={t('providers.proxies.editNamed', { name: proxy.name })} title={t('common.edit')}>
                               <Pencil />
                             </Button>
@@ -126,7 +129,7 @@ export function ProviderProxies() {
           )}
         </CardContent>
       </Card>
-      {editor && <ProxyEditor proxy={editor.proxy} close={() => setEditor(null)} />}
+      {editorOpen && <ProxyEditor proxy={editingProxy} close={closeEditor} />}
       {deleteTarget && (
         <ConfirmDialog open onOpenChange={(open) => { if (!open && !remove.isPending) setDeleteTarget(null); }}
           title={t('providers.proxies.deleteNamed', { name: deleteTarget.name })}

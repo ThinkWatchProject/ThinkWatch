@@ -41,6 +41,9 @@ pub enum StreamOutcome {
     /// upstream did nothing wrong — but the partial response is not
     /// cached.
     ClientCancelled,
+    /// 管理员通过控制台手动中止在途请求或所属会话。
+    /// 记为 499（`stream_outcome = "aborted"`），不计入上游失败或熔断器。
+    Aborted,
 }
 
 impl StreamOutcome {
@@ -80,17 +83,24 @@ impl StreamOutcome {
                     "stream_outcome": "client_cancelled",
                 })),
             ),
+            StreamOutcome::Aborted => (
+                499,
+                Some(serde_json::json!({
+                    "stream_outcome": "aborted",
+                })),
+            ),
         }
     }
 
     /// Short metric label (`"natural"`, `"upstream_error"`,
-    /// `"cancelled"`) for Prometheus. Centralised here so the two
+    /// `"cancelled"`, `"aborted"`) for Prometheus. Centralised here so the two
     /// surfaces report on the same label set.
     pub fn metric_label(&self) -> &'static str {
         match self {
             StreamOutcome::Natural => "natural",
             StreamOutcome::UpstreamError { .. } => "upstream_error",
             StreamOutcome::ClientCancelled => "cancelled",
+            StreamOutcome::Aborted => "aborted",
         }
     }
 }

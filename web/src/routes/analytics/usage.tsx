@@ -1,7 +1,9 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
+import { useNavigate, useSearch } from '@tanstack/react-router';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
 import {
   Table,
   TableBody,
@@ -10,7 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { BarChart3, Hash, AlertCircle } from 'lucide-react';
+import { BarChart3, Hash, DollarSign, AlertCircle, ScrollText, ArrowRight } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -19,9 +21,11 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from '@/components/ui/chart';
-import { api } from '@/lib/api';
+import { api, hasPermission } from '@/lib/api';
 import { useTeams } from '@/hooks/use-teams';
+import { useAnalyticsKeys } from '@/hooks/use-analytics-keys';
 import { TeamFilter } from '@/components/filters/team-filter';
+import { ApiKeyFilter } from '@/components/filters/api-key-filter';
 import { Skeleton } from '@/components/ui/skeleton';
 
 import Decimal from 'decimal.js';
@@ -44,12 +48,28 @@ interface UsageStats {
   total_requests: number;
 }
 
+type UsageRange = '24h' | '7d' | '30d' | 'mtd';
+const RANGE_OPTIONS: readonly UsageRange[] = ['24h', '7d', '30d', 'mtd'] as const;
+
 const NO_ROWS: UsageRow[] = [];
 const NO_STATS: UsageStats = { total_tokens: 0, total_requests: 0 };
 
-/** The `?team_id=` filter both usage endpoints take; empty for "all teams". */
-function teamFilter(teamId: string): string {
-  return teamId ? `?team_id=${teamId}` : '';
+function buildUsageQuery(teamId: string, apiKeyId: string, range: UsageRange): string {
+  const params = new URLSearchParams();
+  if (teamId) params.set('team_id', teamId);
+  if (apiKeyId) params.set('api_key_id', apiKeyId);
+  if (range) params.set('range', range);
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
+function buildUsageStatsQuery(teamId: string, apiKeyId: string, range: UsageRange): string {
+  const params = new URLSearchParams();
+  if (teamId) params.set('team_id', teamId);
+  if (apiKeyId) params.set('api_key_id', apiKeyId);
+  // `/api/analytics/usage/stats` 支持 24h / 7d / 30d；选中 mtd 时顶部卡片按下方 rows 精确汇总。
+  params.set('range', range === 'mtd' ? '30d' : range);
+  return `?${params.toString()}`;
 }
 
 // `var(--color-value)` resolves to `var(--chart-1)` once ChartContainer
@@ -62,25 +82,89 @@ const TOKEN_TREND_CONFIG = {
 
 export function UsagePage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const search = useSearch({ from: '/analytics/usage' });
 
-  // Team filter
+  // Team & API Key 筛选与时间范围
   const { teams } = useTeams();
   const [selectedTeam, setSelectedTeam] = useState<string>('');
+  const selectedApiKey = search.api_key_id ?? '';
+  const timeRange: UsageRange = search.range ?? '30d';
+  const { keys: analyticsKeys } = useAnalyticsKeys(selectedTeam);
+
+  const setSelectedApiKey = useCallback(
+    (apiKeyId: string) => {
+      void navigate({
+        to: '/analytics/usage',
+        search: {
+          ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
+          ...(timeRange !== '30d' ? { range: timeRange } : {}),
+        },
+        replace: true,
+      });
+    },
+    [navigate, timeRange],
+  );
+
+  const setTimeRange = useCallback(
+    (nextRange: UsageRange) => {
+      void navigate({
+        to: '/analytics/usage',
+        search: {
+          ...(selectedApiKey ? { api_key_id: selectedApiKey } : {}),
+          ...(nextRange !== '30d' ? { range: nextRange } : {}),
+        },
+        replace: true,
+      });
+    },
+    [navigate, selectedApiKey],
+  );
 
   const usageQuery = useQuery({
-    queryKey: ['analytics', 'usage', { team_id: selectedTeam }],
+    queryKey: ['analytics', 'usage', { team_id: selectedTeam, api_key_id: selectedApiKey, range: timeRange }],
     queryFn: ({ signal }) =>
-      api<UsageRow[]>(`/api/analytics/usage${teamFilter(selectedTeam)}`, { signal }),
+      api<UsageRow[]>(
+        `/api/analytics/usage${buildUsageQuery(selectedTeam, selectedApiKey, timeRange)}`,
+        { signal },
+      ),
   });
   const statsQuery = useQuery({
-    queryKey: ['analytics', 'usage', 'stats', { team_id: selectedTeam }],
+    queryKey: [
+      'analytics',
+      'usage',
+      'stats',
+      { team_id: selectedTeam, api_key_id: selectedApiKey, range: timeRange },
+    ],
     queryFn: ({ signal }) =>
-      api<UsageStats>(`/api/analytics/usage/stats${teamFilter(selectedTeam)}`, { signal }),
+      api<UsageStats>(
+        `/api/analytics/usage/stats${buildUsageStatsQuery(selectedTeam, selectedApiKey, timeRange)}`,
+        { signal },
+      ),
   });
   const rows = usageQuery.data ?? NO_ROWS;
   const stats = statsQuery.data ?? NO_STATS;
   const loading = usageQuery.isPending || statsQuery.isPending;
   const error = (usageQuery.error ?? statsQuery.error)?.message ?? '';
+
+  const rowTotals = useMemo(() => {
+    let tokens = 0;
+    let requests = 0;
+    let cost = new Decimal(0);
+    for (const r of rows) {
+      tokens += r.input_tokens + r.output_tokens;
+      requests += r.request_count;
+      cost = cost.plus(new Decimal(r.total_cost));
+    }
+    return { tokens, requests, cost };
+  }, [rows]);
+
+  const displayedTokens = timeRange === 'mtd' ? rowTotals.tokens : stats.total_tokens;
+  const displayedRequests = timeRange === 'mtd' ? rowTotals.requests : stats.total_requests;
+
+  const selectedKeyMeta = useMemo(
+    () => analyticsKeys.find((k) => k.id === selectedApiKey || k.lineage_id === selectedApiKey) ?? null,
+    [analyticsKeys, selectedApiKey],
+  );
 
   // Aggregate tokens by date for chart
   const chartData = useMemo(() => {
@@ -95,15 +179,85 @@ export function UsagePage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">{t('analyticsUsage.title')}</h1>
           <p className="text-muted-foreground">{t('analyticsUsage.subtitle')}</p>
         </div>
-        <TeamFilter teams={teams} value={selectedTeam} onChange={setSelectedTeam} />
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="radiogroup"
+            aria-label={t('analyticsCosts.rangeLabel')}
+            className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-xs"
+          >
+            {RANGE_OPTIONS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                role="radio"
+                aria-checked={timeRange === r}
+                onClick={() => setTimeRange(r)}
+                className={`rounded px-2 py-1 font-medium transition-colors ${
+                  timeRange === r
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {t(`analyticsCosts.range_${r}`)}
+              </button>
+            ))}
+          </div>
+          <ApiKeyFilter keys={analyticsKeys} value={selectedApiKey} onChange={setSelectedApiKey} />
+          <TeamFilter teams={teams} value={selectedTeam} onChange={setSelectedTeam} />
+        </div>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
+      {selectedApiKey && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="text-muted-foreground">{t('analytics.filteredByKey')}</span>
+            <span className="font-medium">
+              {selectedKeyMeta
+                ? `${selectedKeyMeta.name} (${selectedKeyMeta.key_prefix}…)`
+                : selectedApiKey}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() =>
+                void navigate({
+                  to: '/analytics/costs',
+                  search: { api_key_id: selectedApiKey, range: timeRange },
+                })
+              }
+            >
+              {t('analytics.viewKeyCosts')}
+              <ArrowRight className="ml-1 h-3 w-3" />
+            </Button>
+            {hasPermission('logs:read_all') && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() =>
+                  void navigate({
+                    to: '/logs',
+                    search: { category: 'gateway', q: `api_key_id:${selectedApiKey}` },
+                  })
+                }
+              >
+                <ScrollText className="mr-1 h-3 w-3" />
+                {t('analytics.viewKeyLogs')}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="grid gap-4 md:grid-cols-3">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium">{t('analyticsUsage.totalTokensToday')}</CardTitle>
@@ -111,7 +265,7 @@ export function UsagePage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loading ? <Skeleton className="h-8 w-24" /> : stats.total_tokens.toLocaleString()}
+              {loading ? <Skeleton className="h-8 w-24" /> : displayedTokens.toLocaleString()}
             </div>
           </CardContent>
         </Card>
@@ -122,7 +276,18 @@ export function UsagePage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loading ? <Skeleton className="h-8 w-24" /> : stats.total_requests.toLocaleString()}
+              {loading ? <Skeleton className="h-8 w-24" /> : displayedRequests.toLocaleString()}
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardTitle className="text-sm font-medium">{t('analyticsUsage.totalCost')}</CardTitle>
+            <DollarSign className="h-4 w-4 text-muted-foreground" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">
+              {loading ? <Skeleton className="h-8 w-24" /> : `$${rowTotals.cost.toFixed(4)}`}
             </div>
           </CardContent>
         </Card>

@@ -685,3 +685,43 @@ async fn the_platform_price_baseline_is_read_and_patched() {
     .unwrap()
     .assert_status(400);
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn subscription_resets_require_chatgpt_provider_and_valid_permissions() {
+    let app = TestApp::spawn().await;
+    let (admin, _) = admin_session_with_user(&app).await;
+    let openai = fixtures::create_provider(
+        &app.db,
+        &unique_name("openai-reset-check"),
+        "openai",
+        "https://api.openai.com",
+        None,
+    )
+    .await
+    .unwrap();
+    let path = format!("/api/admin/providers/{}/subscription-resets", openai.id);
+
+    // 非 ChatGPT 提供商不允许查询或使用重置卡
+    admin.get(&path).await.unwrap().assert_status(400);
+    admin
+        .post(&path, json!({ "idempotency_key": "req-1" }))
+        .await
+        .unwrap()
+        .assert_status(400);
+
+    // 空白幂等键必须直接拒绝
+    admin
+        .post(&path, json!({ "idempotency_key": "   " }))
+        .await
+        .unwrap()
+        .assert_status(400);
+
+    // 只有 providers:read 权限的只读用户不能调用 POST 核销接口
+    let reader = session_with(&app, &admin, &["providers:read"]).await;
+    reader
+        .post(&path, json!({ "idempotency_key": "req-2" }))
+        .await
+        .unwrap()
+        .assert_status(403);
+}

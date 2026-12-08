@@ -118,6 +118,9 @@ pub enum GatewayError {
         min: u32,
         secs: u32,
     },
+    /// 管理员通过控制台手动中止该请求或所属会话（非上游错误，不重试、不计熔断）。
+    #[error("Request was aborted by an administrator")]
+    Aborted,
 }
 
 impl GatewayError {
@@ -142,6 +145,7 @@ impl GatewayError {
             GatewayError::SealedHistoryRefused { status, .. } => i64::from(*status),
             GatewayError::SealedHistoryUnavailable { .. } => 409,
             GatewayError::UpstreamTooSlow { .. } => 503,
+            GatewayError::Aborted => 499,
         }
     }
 
@@ -163,6 +167,7 @@ impl GatewayError {
             GatewayError::SealedHistoryRefused { .. } => "SealedHistoryRefused",
             GatewayError::SealedHistoryUnavailable { .. } => "SealedHistoryUnavailable",
             GatewayError::UpstreamTooSlow { .. } => "UpstreamTooSlow",
+            GatewayError::Aborted => "Aborted",
         }
     }
 
@@ -221,7 +226,9 @@ impl GatewayError {
     /// retrying a 429.
     pub fn should_retry(&self) -> Option<bool> {
         match self {
-            GatewayError::LocalRateLimited { retry: false, .. } => Some(false),
+            GatewayError::LocalRateLimited { retry: false, .. } | GatewayError::Aborted => {
+                Some(false)
+            }
             _ => None,
         }
     }

@@ -638,6 +638,7 @@ mod passthrough_tests {
             StreamOutcome::Natural => "natural",
             StreamOutcome::UpstreamError { .. } => "upstream_error",
             StreamOutcome::ClientCancelled => "cancelled",
+            StreamOutcome::Aborted => "aborted",
         });
         let captured = events_buf.lock().unwrap().clone();
         (count, captured, outcome)

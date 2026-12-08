@@ -173,6 +173,7 @@ mod tests {
             provider_name: "openai".into(),
             upstream_model: None,
             weight: 100,
+            priority: 100,
             label: None,
             rpm_cap: None,
             tpm_cap: None,
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn hiding_an_original_requires_the_same_access_as_its_alias() {
         let cfg = ModelDiscovery::parse(
-            serde_json::json!({"aliases":{"code":{"target":"gpt-4o","hide_original":true}}}),
+            serde_json::json!({"aliases":{"code":{"targets":["gpt-4o"],"hide_original":true}}}),
         )
         .unwrap();
         let router = router();

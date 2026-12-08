@@ -247,6 +247,7 @@ function RuleTable({
   const groupTitle = (key: string) => kindName(lang, guard, kinds, key);
   const shown = rules.filter((r) =>
     matchesSearch(r, viewName(lang, guard, r), query, [
+      ruleAbout(lang, guard, r),
       viewName('zh', guard, r),
       ruleAbout('zh', guard, r),
     ]),

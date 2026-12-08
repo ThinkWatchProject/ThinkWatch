@@ -301,6 +301,19 @@ pub async fn remove(
             "Remove this proxy from its providers first".into(),
         ));
     }
+    let used_by_web_tools = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM system_settings
+         WHERE key = $1 AND value #>> '{execution,proxy}' = $2)",
+    )
+    .bind(think_watch_gateway::proxy::HostedWebSettings::KEY)
+    .bind(&proxy.name)
+    .fetch_one(&mut *tx)
+    .await?;
+    if used_by_web_tools {
+        return Err(AppError::Conflict(
+            "Remove this proxy from Hosted Web Tools settings first".into(),
+        ));
+    }
     sqlx::query("DELETE FROM provider_proxies WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
