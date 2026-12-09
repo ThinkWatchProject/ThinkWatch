@@ -19,6 +19,7 @@ import {
 import { Plus, Trash2, Pencil, Plug, AlertCircle, Download, RefreshCw, Gauge, Activity } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Progress } from '@/components/ui/progress';
 import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
@@ -26,6 +27,7 @@ import { PageHeader } from '@/components/layout/page-header';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
+import { formatCoreMsg } from './core-msg';
 import { chatgptPlanLabel, type Provider, type ProviderStatusSummary } from './provider-types';
 import { CreateProviderDialog } from './provider-dialogs';
 import { EditProviderDialog } from './provider-dialogs';
@@ -70,9 +72,25 @@ export function ProvidersPage() {
   const refreshProviderStatus = async (providerId: string) => {
     setRefreshingStatus(providerId);
     try {
-      await apiPost<ProviderStatusSummary>(`/api/admin/providers/${providerId}/refresh-status`, {});
+      const res = await apiPost<ProviderStatusSummary>(`/api/admin/providers/${providerId}/refresh-status`, {});
       await invalidateProviders();
-      toast.success(t('providers.accountStatus.refreshed'));
+      if (res.balance?.error) {
+        toast.error(formatCoreMsg(res.balance.error, t));
+      } else {
+        const hasStatusData =
+          Boolean(res.balance?.wallet)
+          || Boolean(res.balance?.quota)
+          || Boolean(res.balance?.windows?.length)
+          || Boolean(res.subscription?.windows?.length)
+          || Boolean(res.account_meta?.plan)
+          || Boolean(res.account_meta?.email)
+          || Boolean(res.account_meta?.needs_login);
+        if (hasStatusData) {
+          toast.success(t('providers.accountStatus.refreshed'));
+        } else {
+          toast.info(t('providers.accountStatus.noQuotaOrBalance'));
+        }
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('common.operationFailed'));
     } finally {
@@ -214,7 +232,7 @@ export function ProvidersPage() {
                           </div>
                         )}
                         {tightest && (
-                          <div className="space-y-0.5">
+                          <div className="flex flex-col gap-1">
                             <div className="flex items-center justify-between gap-2 text-[11px]">
                               <span>{tightest.window} · {Math.round(tightest.used_percent)}%</span>
                               {(summary?.subscription?.reset_credits ?? 0) > 0 && (
@@ -223,11 +241,10 @@ export function ProvidersPage() {
                                 </Badge>
                               )}
                             </div>
-                            <progress
+                            <Progress
                               aria-label={tightest.window}
-                              className="block h-1.5 w-full"
-                              max={100}
-                              value={tightest.used_percent}
+                              className="h-1.5"
+                              value={Math.min(100, Math.max(0, tightest.used_percent))}
                             />
                           </div>
                         )}
@@ -246,7 +263,28 @@ export function ProvidersPage() {
                             })}
                           </span>
                         )}
-                        {!meta?.needs_login && !planName && !meta?.email && !tightest && !summary?.balance?.wallet && !summary?.balance?.quota && (
+                        {!summary?.balance?.wallet && !summary?.balance?.quota && (summary?.balance?.windows?.length ?? 0) > 0 && (
+                          <span className="text-muted-foreground">
+                            {summary!.balance!.windows!.map((w) => `${w.window} · ${numFmt.format(w.used)} / ${numFmt.format(w.limit)} ${w.unit}`).join(' · ')}
+                          </span>
+                        )}
+                        {summary?.balance?.error && (
+                          <Badge
+                            variant="destructive"
+                            className="w-fit text-[10px] px-1.5 py-0"
+                            title={formatCoreMsg(summary.balance.error, t)}
+                          >
+                            {t('providers.accountStatus.balanceReadFailed')}
+                          </Badge>
+                        )}
+                        {!meta?.needs_login
+                          && !planName
+                          && !meta?.email
+                          && !tightest
+                          && !summary?.balance?.wallet
+                          && !summary?.balance?.quota
+                          && !(summary?.balance?.windows?.length)
+                          && !summary?.balance?.error && (
                           <span className="text-muted-foreground">—</span>
                         )}
                       </div>

@@ -12,8 +12,8 @@ use crate::handlers::{
     app_logs::{AppLogEntryResponse, AppLogsResponse},
     auth::{ChangePasswordRequest, DisableTotpRequest, TotpSetupResponse, TotpVerifyRequest},
     dashboard::{
-        DashboardLayout, DashboardLive, DashboardStats, LiveLogRow, ProviderHealth, RpmBucket,
-        WsTicketResponse,
+        DashboardLayout, DashboardLive, DashboardStats, LiveLogRow, ProviderHealth, ProviderKind,
+        RpmBucket, TopActiveUserRow, TopActiveUsersResponse, WsTicketResponse,
     },
     gateway_info::GatewayInfo,
     gateway_logs::{GatewayLogBodyResponse, GatewayLogEntry, GatewayLogsResponse},
@@ -258,7 +258,8 @@ use crate::services::team_repository::Team;
             // Analytics
             AnalyticsKeyOption, ApiKeyUsageSummary, AnalyticsFilterOptions, UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
             // Dashboard
-            DashboardStats, ProviderHealth, RpmBucket, LiveLogRow, DashboardLive, WsTicketResponse,
+            DashboardStats, ProviderKind, ProviderHealth, RpmBucket, LiveLogRow,
+            TopActiveUserRow, TopActiveUsersResponse, DashboardLive, WsTicketResponse,
             DashboardLayout,
             // Gateway
             GatewayInfo,

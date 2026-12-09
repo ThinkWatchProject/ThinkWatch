@@ -200,6 +200,20 @@ pub async fn max_enabled_rpm_limit(pool: &PgPool) -> Result<Option<i64>, sqlx::E
     .await
 }
 
+/// 按用户 ID 批量动态查询当前最新的 `(id, display_name, email)`，供仪表盘实时展示用户名。
+pub async fn user_profiles_by_ids(
+    pool: &PgPool,
+    user_ids: &[Uuid],
+) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, display_name, email FROM users WHERE id = ANY($1)")
+        .bind(user_ids)
+        .fetch_all(pool)
+        .await
+}
+
 // ---------------------------------------------------------------------------
 // Dashboard layout
 // ---------------------------------------------------------------------------

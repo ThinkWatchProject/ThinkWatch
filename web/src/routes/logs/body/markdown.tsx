@@ -1,5 +1,7 @@
 import { Fragment, memo, useMemo, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Separator } from '@/components/ui/separator';
 import {
   Table,
   TableBody,
@@ -273,13 +275,15 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     <div className="overflow-hidden rounded-md border bg-muted/40">
       <div className="flex items-center justify-between border-b bg-muted/60 px-2.5 py-1 text-[11px] text-muted-foreground">
         <span className="font-mono">{lang || 'text'}</span>
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-xs"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground"
+          className="size-5 text-muted-foreground hover:text-foreground"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-        </button>
+          {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+        </Button>
       </div>
       <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed">
         <code>{code}</code>
@@ -385,7 +389,7 @@ export const Markdown = memo(function Markdown({
               </blockquote>
             );
           case 'hr':
-            return <hr key={key} className="border-border" />;
+            return <Separator key={key} />;
           case 'paragraph':
             return (
               <p key={key} className="leading-relaxed">

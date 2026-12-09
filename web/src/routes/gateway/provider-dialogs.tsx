@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { dialogLayout } from './dialog-layout';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -326,14 +327,21 @@ function OAuthFields({
           onChange={(e) => onChange({ ...draft, clientSecret: e.target.value })}
         />
         {savedMeta?.has_client_secret && (
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
+          <div className="flex items-center gap-2 pt-0.5">
+            <Checkbox
+              id={`${id}-oauth-clear-secret`}
               checked={draft.clearClientSecret}
-              onChange={(e) => onChange({ ...draft, clearClientSecret: e.target.checked, clientSecret: '' })}
+              onCheckedChange={(checked) =>
+                onChange({ ...draft, clearClientSecret: checked === true, clientSecret: '' })
+              }
             />
-            {t('providers.oauthClearClientSecret')}
-          </label>
+            <Label
+              htmlFor={`${id}-oauth-clear-secret`}
+              className="text-xs font-normal text-muted-foreground"
+            >
+              {t('providers.oauthClearClientSecret')}
+            </Label>
+          </div>
         )}
       </div>
       <div className="space-y-1.5 sm:col-span-2">
@@ -1134,10 +1142,16 @@ export function EditProviderDialog({ open, onOpenChange, provider, onSuccess }: 
                         <Input id="edit-prov-token" type="password" autoComplete="off" value={editAwsToken}
                           disabled={removeAwsToken} onChange={(event) => setEditAwsToken(event.target.value)} />
                         {savedAccessId && (
-                          <label className="flex items-center gap-2 text-sm">
-                            <input type="checkbox" checked={removeAwsToken} onChange={(event) => setRemoveAwsToken(event.target.checked)} />
-                            {t('providers.removeAwsSessionToken')}
-                          </label>
+                          <div className="flex items-center gap-2">
+                            <Checkbox
+                              id="edit-prov-remove-aws-token"
+                              checked={removeAwsToken}
+                              onCheckedChange={(checked) => setRemoveAwsToken(checked === true)}
+                            />
+                            <Label htmlFor="edit-prov-remove-aws-token" className="font-normal">
+                              {t('providers.removeAwsSessionToken')}
+                            </Label>
+                          </div>
                         )}
                       </>
                     )}

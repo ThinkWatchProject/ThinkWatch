@@ -412,6 +412,33 @@ async fn team_scoped_dashboard_and_cost_breakdowns_with_clickhouse() {
     assert_eq!(rpm_sum(&live), 2, "{live}");
     let live = get(&mgr, "/api/dashboard/live").await;
     assert_eq!(rpm_sum(&live), 1, "{live}");
+    assert!(
+        live["recent_logs"][0].get("user_id").is_none(),
+        "实时日志不得暴露 user_id: {live}"
+    );
+    assert_eq!(
+        live["recent_logs"][0]["user_name"],
+        member.user.display_name
+    );
+
+    // 修改用户名后，仪表盘实时日志与活跃用户列表必须动态显示最新用户名（即使命中 15s CH 缓存）。
+    sqlx::query("UPDATE users SET display_name = '重命名成员' WHERE id = $1")
+        .bind(member.user.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let renamed_live = get(&mgr, "/api/dashboard/live").await;
+    assert_eq!(renamed_live["recent_logs"][0]["user_name"], "重命名成员");
+    assert_eq!(
+        renamed_live["top_users"]["users"][0]["user_name"],
+        "重命名成员"
+    );
+    assert!(
+        renamed_live["top_users"]["users"][0]
+            .get("user_id")
+            .is_none(),
+        "活跃用户排行不得暴露 user_id: {renamed_live}"
+    );
 
     // Costs by user show emails; the manager sees the member only.
     let users_of = |body: &Value| -> Vec<String> {

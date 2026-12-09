@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { ShieldCheck, ShieldAlert, Loader2, Cpu, Clock } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
 interface Props {
@@ -130,13 +131,15 @@ export function PowIndicator({
         )}
       </span>
       {showRetry && (
-        <button
+        <Button
           type="button"
+          variant="link"
+          size="xs"
           onClick={onRetry}
-          className="relative ml-1 shrink-0 underline hover:no-underline"
+          className="relative ml-1 h-auto shrink-0 p-0 text-xs text-current underline hover:no-underline"
         >
           {t('common.retry')}
-        </button>
+        </Button>
       )}
     </div>
   );

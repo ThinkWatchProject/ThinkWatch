@@ -32,11 +32,6 @@ export function fmtTime(d: Date): string {
     .join(':');
 }
 
-export function shortId(s: string | null, n = 8): string {
-  if (!s) return '—';
-  return s.length > n ? s.slice(0, n) : s;
-}
-
 /**
  * Tailwind class for the small status pill in the live-log feed.
  * Distinct mapping for `api` (numeric HTTP codes) and `mcp` (string

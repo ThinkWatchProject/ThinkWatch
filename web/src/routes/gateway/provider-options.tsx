@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api, apiPost } from '@/lib/api';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -16,8 +17,10 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { formatCoreMsg, type CoreMsg } from './core-msg';
 import { UsageLimitsFields } from './provider-limits';
 import {
   balanceSources,
@@ -43,7 +46,7 @@ interface Balance {
   windows: (BalanceQuota & { window: string; resets_at_ms: number | null })[];
   spent: { amount: number; currency: string; period: string } | null;
   expires_at_ms: number | null;
-  error: { text: string } | null;
+  error: CoreMsg | null;
 }
 
 function BalancePreview({ providerId }: { providerId: string }) {
@@ -60,7 +63,7 @@ function BalancePreview({ providerId }: { providerId: string }) {
     setBalance(null);
     try {
       const result = await api<Balance | null>(`/api/admin/providers/${providerId}/balance`);
-      if (result?.error) setMessage(result.error.text);
+      if (result?.error) setMessage(formatCoreMsg(result.error, t));
       else if (result) setBalance(result);
       else setMessage(t('providers.balanceUnavailable'));
     } catch (error) {
@@ -261,7 +264,10 @@ export function SubscriptionQuotaPreview({
               <span>{window.window}</span>
               <span>{percent.format(window.used_percent / 100)}</span>
             </div>
-            <progress aria-label={window.window} className="block w-full" max={100} value={window.used_percent} />
+            <Progress
+              aria-label={window.window}
+              value={Math.min(100, Math.max(0, window.used_percent))}
+            />
             {window.resets_at_ms && <p className="text-muted-foreground">{t('providers.quotaResets', {
               date: new Date(window.resets_at_ms).toLocaleString(i18n.language),
             })}</p>}
@@ -419,21 +425,32 @@ export function RequestOptions({ id, draft, onChange, forwardIdentity }: OptionF
           {!groupValid && <p className="text-sm text-destructive">{t('providers.reasoningHistoryGroupInvalid')}</p>}
         </div>
       </div>
-      <div className="space-y-2">
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            type="checkbox"
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id={`${id}-prompt-cache-key`}
             checked={draft.use_client_prompt_cache_key}
-            onChange={(event) => onChange({ ...draft, use_client_prompt_cache_key: event.target.checked })}
+            onCheckedChange={(checked) =>
+              onChange({ ...draft, use_client_prompt_cache_key: checked === true })
+            }
           />
-          {t('providers.useClientPromptCacheKey')}
-        </label>
+          <Label htmlFor={`${id}-prompt-cache-key`} className="font-normal">
+            {t('providers.useClientPromptCacheKey')}
+          </Label>
+        </div>
         {forwardIdentity && (
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={draft.forward_client_identity}
-              onChange={(event) => onChange({ ...draft, forward_client_identity: event.target.checked })} />
-            {t('providers.forwardClientIdentity')}
-          </label>
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id={`${id}-forward-identity`}
+              checked={draft.forward_client_identity}
+              onCheckedChange={(checked) =>
+                onChange({ ...draft, forward_client_identity: checked === true })
+              }
+            />
+            <Label htmlFor={`${id}-forward-identity`} className="font-normal">
+              {t('providers.forwardClientIdentity')}
+            </Label>
+          </div>
         )}
       </div>
     </>

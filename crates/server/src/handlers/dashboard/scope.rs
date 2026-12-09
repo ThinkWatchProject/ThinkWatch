@@ -39,3 +39,54 @@ pub(super) async fn resolve_dashboard_user_filter(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("dashboard scope query failed: {e}")))?;
     Ok(Some(user_id_strs.into_iter().map(|(s,)| s).collect()))
 }
+
+/// 从 Postgres `users` 表按 `user_id` 批量动态解析当前最新的 `(user_name, user_email)`。
+pub(super) async fn resolve_user_profiles<'a>(
+    pool: &sqlx::PgPool,
+    raw_user_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::HashMap<String, (String, String)>, AppError> {
+    let uuids: Vec<uuid::Uuid> = raw_user_ids
+        .into_iter()
+        .filter_map(|s| uuid::Uuid::parse_str(s).ok())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if uuids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = repo::user_profiles_by_ids(pool, &uuids)
+        .await
+        .map_err(|e| {
+            AppError::Internal(anyhow::anyhow!("dashboard user profile query failed: {e}"))
+        })?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, display_name, email)| {
+            let trimmed = display_name.trim();
+            let name = if trimmed.is_empty() {
+                email.clone()
+            } else {
+                trimmed.to_string()
+            };
+            (id.to_string(), (name, email))
+        })
+        .collect())
+}
+
+/// 根据动态查询的用户档案映射当前 `(user_name, user_email)`；
+/// 若用户记录已被物理清理，则仅使用日志快照邮箱，绝不暴露内部 `user_id`。
+pub(super) fn resolve_user_display(
+    profiles: &std::collections::HashMap<String, (String, String)>,
+    user_id: &str,
+    snapshot_email: &str,
+) -> (String, String) {
+    if let Some((name, email)) = profiles.get(user_id) {
+        return (name.clone(), email.clone());
+    }
+    let email = snapshot_email.trim();
+    if email.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (email.to_string(), email.to_string())
+    }
+}

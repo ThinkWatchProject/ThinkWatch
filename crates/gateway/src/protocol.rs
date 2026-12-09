@@ -105,28 +105,59 @@ impl UpstreamProtocol {
         }
 
         let model = upstream_model.to_ascii_lowercase();
-        // Match on the family segment, not the whole id: aggregators
-        // prefix the vendor (`anthropic.claude-…`, `openai.gpt-…`)
-        // while first-party endpoints don't (`claude-…`, `gpt-…`).
+        // 按模型家族猜测原生协议（兼容聚合商的厂商前缀，如 `anthropic.claude-…`、`openai.gpt-…`、`openai/gpt-…`）
         let native = if model.contains("claude") || model.starts_with("anthropic") {
             Self::AnthropicMessages
         } else if model.contains("gemini") || model.starts_with("google") {
             Self::GoogleGenerate
+        } else if prefers_openai_responses(&model) {
+            Self::OpenAiResponses
         } else {
             Self::OpenAiChat
         };
 
-        // The native guess first, then the OpenAI dialects — nearly
-        // every aggregator speaks at least one of them, and Responses
-        // is the one newer models are increasingly exposed on.
+        // 原生猜测优先，随后依次覆盖 OpenAI 两种方言与提供商默认方言
         let mut out = vec![native];
-        for fallback in [Self::OpenAiChat, Self::OpenAiResponses, default] {
+        for fallback in [Self::OpenAiResponses, Self::OpenAiChat, default] {
             if !out.contains(&fallback) {
                 out.push(fallback);
             }
         }
         out
     }
+}
+
+/// 判断模型是否应优先探测 OpenAI Responses 协议（`gpt-<major >= 5>`、`codex`、`o<digits>` 推理系列）
+fn prefers_openai_responses(model: &str) -> bool {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    let base = base.strip_prefix("openai.").unwrap_or(base);
+    if base.contains("codex") {
+        return true;
+    }
+    // 任意 `gpt-<major>` 且主版本号 >= 5（覆盖 gpt-5/6/7/10...，排除 gpt-4*、gpt-3.5*、gpt-oss-*）
+    if let Some(rest) = base.strip_prefix("gpt-")
+        && let Some(major) = leading_u32(rest)
+    {
+        return major >= 5;
+    }
+    // 任意 `o<digits>` 推理系列（覆盖 o1/o3/o4/o5/o10...，数字后需结束或紧跟 `-`/`.`）
+    if let Some(rest) = base.strip_prefix('o') {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            return tail.is_empty() || tail.starts_with('-') || tail.starts_with('.');
+        }
+    }
+    false
+}
+
+/// 解析字符串开头连续 ASCII 数字组成的无符号整数
+fn leading_u32(s: &str) -> Option<u32> {
+    let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    s[..len].parse().ok()
 }
 
 impl UpstreamProtocol {
@@ -192,6 +223,39 @@ mod tests {
         let c = UpstreamProtocol::candidates_for("custom", "openai.gpt-oss-20b");
         assert_eq!(c[0], UpstreamProtocol::OpenAiChat);
         assert!(c.contains(&UpstreamProtocol::OpenAiResponses));
+
+        // 现代 GPT-5+/6+/7+/10+、Codex 与 o 系列优先探测 Responses，不支持时再尝试 Chat
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-6.2-sol",
+            "gpt-7",
+            "gpt-10-turbo",
+            "openai.gpt-5-codex",
+            "openai/gpt-6.1-terra",
+            "codex-mini-latest",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "o5-pro",
+        ] {
+            let c = UpstreamProtocol::candidates_for("custom", model);
+            assert_eq!(
+                c[0],
+                UpstreamProtocol::OpenAiResponses,
+                "expected OpenAiResponses first for {model}"
+            );
+            assert_eq!(c[1], UpstreamProtocol::OpenAiChat);
+        }
+
+        // 旧版 GPT-4 与非数字后缀模型仍优先探测 Chat
+        for model in ["gpt-4o", "gpt-4.1", "gpt-3.5-turbo", "deepseek-chat"] {
+            let c = UpstreamProtocol::candidates_for("custom", model);
+            assert_eq!(
+                c[0],
+                UpstreamProtocol::OpenAiChat,
+                "expected OpenAiChat first for {model}"
+            );
+        }
     }
 
     #[test]
