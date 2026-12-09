@@ -5077,7 +5077,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-auth"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-common"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5156,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-gateway"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5194,6 +5194,7 @@ dependencies = [
  "tw-dialect",
  "tw-gateway",
  "tw-guard",
+ "tw-pricing",
  "tw-types",
  "utoipa",
  "uuid",
@@ -5202,7 +5203,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-mcp-gateway"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5231,7 +5232,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-server"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5287,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "think-watch-test-support"
-version = "4.5.0"
+version = "4.6.0"
 dependencies = [
  "anyhow",
  "async-stream",

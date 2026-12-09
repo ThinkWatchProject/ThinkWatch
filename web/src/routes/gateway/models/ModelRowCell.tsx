@@ -3,8 +3,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { TableCell, TableRow } from '@/components/ui/table';
-import { Pencil, Tag, Trash2 } from 'lucide-react';
+import { EyeOff, Pencil, Tag, Trash2 } from 'lucide-react';
 import { hasPermission } from '@/lib/api';
+import type { AliasReference } from './discovery';
 import { type ModelRow, modelStatus } from './types';
 
 /// One row of the Models table. Lifted out of the route so the table
@@ -14,15 +15,19 @@ import { type ModelRow, modelStatus } from './types';
 export function ModelRowCell({
   model,
   selected,
+  aliasRefs = [],
   onToggleSelect,
   onOpen,
+  onEditAlias,
   onAddToAlias,
   onDelete,
 }: {
   model: ModelRow;
   selected: boolean;
+  aliasRefs?: AliasReference[];
   onToggleSelect: () => void;
   onOpen: () => void;
+  onEditAlias?: (aliasName: string) => void;
   onAddToAlias: () => void;
   onDelete: () => void;
 }) {
@@ -57,8 +62,30 @@ export function ModelRowCell({
           aria-label={t('models.selectAll')}
         />
       </TableCell>
-      <TableCell className="font-mono text-xs max-w-[260px] truncate" title={model.model_id}>
-        {model.model_id}
+      <TableCell className="max-w-[260px]">
+        <div className="font-mono text-xs truncate" title={model.model_id}>
+          {model.model_id}
+        </div>
+        {aliasRefs.length > 0 && (
+          <div className="mt-1 flex flex-wrap items-center gap-1">
+            {aliasRefs.slice(0, 2).map((ref) => (
+              <button
+                key={ref.name}
+                type="button"
+                onClick={() => onEditAlias?.(ref.name)}
+                className="inline-flex items-center gap-0.5 rounded border bg-muted/40 px-1 py-0 text-[10px] font-mono text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                title={t('models.aliases.editAliasTooltip', { name: ref.name })}
+              >
+                <Tag className="h-2.5 w-2.5 text-primary/80" />
+                <span>{ref.name}</span>
+                {ref.hideOriginal && <EyeOff className="h-2.5 w-2.5" />}
+              </button>
+            ))}
+            {aliasRefs.length > 2 && (
+              <span className="text-[10px] text-muted-foreground">+{aliasRefs.length - 2}</span>
+            )}
+          </div>
+        )}
       </TableCell>
       <TableCell className="text-sm">{model.display_name}</TableCell>
       <TableCell className="text-center">
@@ -106,9 +133,9 @@ export function ModelRowCell({
           variant="ghost"
           size="icon"
           onClick={onAddToAlias}
-          title={t('models.addToAlias.action')}
-          aria-label={t('models.addToAlias.action')}
-          disabled={!hasPermission('settings:write')}
+          title={t('models.aliases.addToAlias')}
+          aria-label={t('models.aliases.addToAlias')}
+          disabled={!hasPermission('models:write')}
         >
           <Tag className="h-4 w-4" />
         </Button>

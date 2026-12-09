@@ -11,6 +11,7 @@ tw-bedrock = { workspace = true }
 tw-api = { workspace = true }
 tw-config = { workspace = true }
 tw-gateway = { workspace = true }
+tw-pricing = { workspace = true }
 tw-types = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
