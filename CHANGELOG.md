@@ -11,6 +11,21 @@ target.
 
 ## [Unreleased]
 
+## [4.4.0] — 2026-12-09
+
+This release unifies the admin console's page headers, dynamic filtering experience, and click-to-drill-down analytics workflow across all management and reporting views.
+
+### Added
+
+- **Symmetric analytics filtering & drill-down APIs**: Extended `/api/analytics/usage`, `/api/analytics/usage/stats`, `/api/analytics/costs`, and `/api/analytics/costs/stats` to accept `model` and `provider` filters alongside `team_id` and `api_key_id`, added raw `dimension_ids` to cost breakdown items for lossless drill-down, and introduced `GET /api/analytics/keys/summary` and `GET /api/analytics/filters`.
+- **Linear-style dynamic `FilterBar`**: Replaced cluttered permanent filter dropdowns with a unified two-step popover filter bar and removable filter chips across **Costs**, **Usage**, **API Keys**, **Models**, **MCP Tools**, **Users**, and **Roles**. API key chips display concise key names with prefixes and owner emails in tooltips.
+- **Click-to-drill-down & 30-day API key usage column**: Added a rotation-transparent **30d Usage** column directly in the **API Keys** table (linking straight to per-key usage), enabled click-to-drill-down on cost rankings, charts, pivot headers, and usage model rows, and enabled direct drill-down from the **Dashboard**'s provider health and active user leaderboards.
+
+### Changed
+
+- **Unified `PageHeader` & `SegmentedRange` layout**: Standardized page headers, action button placement, and time-range segmented pickers across the console. Aligned the **Models / Conditional Routing Rules** tab action buttons in the top-right header toolbar, and split **Logs** into a clean primary search bar with a collapsible body-search filter chip.
+- Updated all 6 console locales (`en`, `zh`, `zh-TW`, `ja`, `ko`, `es`) and removed legacy filter components and unused translation keys.
+
 ## [4.3.0] — 2026-12-08
 
 This release aligns the enterprise gateway and admin console with ThinkWatch Lite across account management, routing, diagnostics, per-key analytics, log inspection, and internationalization.
