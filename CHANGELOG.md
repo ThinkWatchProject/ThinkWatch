@@ -11,6 +11,22 @@ target.
 
 ## [Unreleased]
 
+## [4.6.0] — 2026-12-09
+
+This release fuses model aliases and upstream route capability overrides directly into **Models & Routes**, aligns **Hosted Web Tools** with ThinkWatch Lite's streamlined controls, and wires ThinkWatch Core `v0.103.0`'s built-in LiteLLM pricing-table capability fallbacks and dialect hints into the enterprise gateway.
+
+### Added
+
+- **LiteLLM pricing-table capability fallbacks & dialect hints**: Wired `tw-pricing` into enterprise model discovery (`codex_catalog`) with full **manual override > upstream catalog > built-in LiteLLM price table** precedence (including explicit `reasoning_effort` level parsing), and passed `TargetCapabilities` (`supports_sampling_params`, `supports_adaptive_thinking`) and `supports_prompt_caching` hints into cross-dialect request conversion and output token defaults.
+- **Model aliases fused into the Models catalog**: Aliases now appear directly in **AI Gateway → Models & Routes** alongside real models (with **Type** filtering for All / Models / Aliases and unified search), bidirectional alias badges on model rows and the model detail drawer, and a unified **Alias Editor** dialog covering creation, multi-target reordering, hiding original names, and attaching models.
+- **Per-route capability overrides inside Route Editor**: Upstream capability overrides (`context_window`, `max_output_tokens`, image/reasoning toggles, reasoning history format, and reasoning effort levels) are now edited directly in the **Route Editor**'s side rail (with one-click **Reset to Auto** and shared-route notices) and displayed as compact badges on each route row in the model detail drawer.
+- **Hosted Web Tools aligned with ThinkWatch Lite**: Migrated Hosted Web Tools into the **Models & Routes** third tab with an inline **Hosted / Upstream** segmented toggle, live configuration summary, and focused **Configure** and **Run Test** dialogs.
+- **Model-scoped discovery & web-tools APIs**: Added `GET/PUT /api/admin/models/discovery`, `GET/PUT /api/admin/models/web-tools`, and `POST /api/admin/models/web-tools/test` protected by `models:read` / `models:write` with optimistic CAS conflict detection and audit logging.
+
+### Changed
+
+- **Cleaner Gateway Settings**: Removed the legacy **Model Discovery** and **Hosted Web Tools** form cards from **Settings → Gateway** so system settings focus strictly on global infrastructure defaults, with full 6-locale parity (`en`, `zh`, `zh-TW`, `ja`, `ko`, `es`) and zero dead keys.
+
 ## [4.5.0] — 2026-12-09
 
 This release upgrades ThinkWatch Core to `v0.103.0`, refines upstream protocol detection and L1 diagnostics, enriches live dashboard user visibility, and localizes Core error codes across all 6 console languages.

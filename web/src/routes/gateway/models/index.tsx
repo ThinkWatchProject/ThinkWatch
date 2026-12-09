@@ -14,15 +14,30 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { AlertCircle, Brain, CircleDot, Compass, Plus, Trash2 } from 'lucide-react';
+import {
+  AlertCircle,
+  Brain,
+  ChevronRight,
+  CircleDot,
+  Compass,
+  FlaskConical,
+  Layers,
+  Plus,
+  Settings2,
+  Tag,
+  Trash2,
+} from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
 import { PageHeader } from '@/components/layout/page-header';
 import { FilterBar, type FilterField } from '@/components/filters/filter-bar';
 import { api, apiDelete, apiPatch, apiPost, hasPermission } from '@/lib/api';
+import { fetchAllPaginated } from '@/lib/paginated-fetch';
+import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 import {
   AFFINITY_MODES,
@@ -41,13 +56,27 @@ import {
   type RoutingStrategy,
 } from './types';
 import { ModelRowCell } from './ModelRowCell';
+import { AliasRowCell } from './AliasRowCell';
+import { AliasEditorDialog, type AliasDialogMode } from './AliasEditorDialog';
 import { BatchImportDialog } from './BatchImportDialog';
 import { ModelDetailSheet } from './ModelDetailSheet';
 import { ModelEditorDialog } from './ModelEditorDialog';
 import { RouteEditorDialog } from './RouteEditorDialog';
 import { RoutingRulesPanel } from './RoutingRulesPanel';
 import { RoutingDryRunDialog } from './RoutingDryRunDialog';
-import { AddToAliasDialog } from './AddToAliasDialog';
+import { WebToolsPanel } from './WebToolsPanel';
+import {
+  aliasesReferencingModel,
+  DISCOVERY_QUERY_KEY,
+  fetchModelDiscovery,
+  findOrphanProfiles,
+  saveModelDiscovery,
+  summarizeModelSpec,
+  withDeletedAlias,
+  withUpdatedRouteProfile,
+  type ModelDiscoveryConfig,
+  type OrphanProfileEntry,
+} from './discovery';
 import { getSettingValue, type SettingEntry } from '@/routes/admin/settings/types';
 // Re-export the constants/types that other routes import from
 // `'./models'` (e.g. RoutingModeSection consumes AUTO_TARGETS +
@@ -78,6 +107,11 @@ import type { Provider } from '../provider-types';
 const NO_MODELS: ModelRow[] = [];
 const NO_PROVIDERS: Provider[] = [];
 const NO_ROUTE_HEALTH: Record<string, RouteHealthEntry> = {};
+const NO_DISCOVERY: ModelDiscoveryConfig = {};
+const NO_ROUTES: RouteRow[] = [];
+
+type CatalogKindFilter = '' | 'model' | 'alias';
+type ModelsPageTab = 'models' | 'rules' | 'web-tools';
 
 const routesKey = (modelId: string) => ['admin', 'models', modelId, 'routes'];
 
@@ -117,6 +151,7 @@ export function ModelsPage() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | ModelStatus>('');
+  const [kindFilter, setKindFilter] = useState<CatalogKindFilter>('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const modelsQuery = useQuery({
@@ -181,17 +216,32 @@ export function ModelsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
-  const [activeTab, setActiveTab] = useState<'models' | 'rules'>('models');
+  const [activeTab, setActiveTab] = useState<ModelsPageTab>('models');
   const [createRuleOpen, setCreateRuleOpen] = useState(false);
   const [dryRunOpen, setDryRunOpen] = useState(false);
-  const [aliasTargetModel, setAliasTargetModel] = useState<string | null>(null);
+  const [aliasDialog, setAliasDialog] = useState<AliasDialogMode | null>(null);
+  const [deleteAliasName, setDeleteAliasName] = useState<string | null>(null);
+  const [orphansExpanded, setOrphansExpanded] = useState(false);
+  const [removingOrphanKey, setRemovingOrphanKey] = useState<string | null>(null);
+  const [webConfigOpen, setWebConfigOpen] = useState(false);
+  const [webTestOpen, setWebTestOpen] = useState(false);
 
-  // Global default routing strategy. The wizard's mode picker uses it
-  // to label "this model uses the global default" vs "this model
-  // overrides". Falls back to `latency_health` so the UI keeps working
-  // even if the settings endpoint is flaky.
+  // 模型发现配置（别名 + 上游路由能力覆盖），通过 models:read / models:write 专用端点读写。
+  const discoveryQuery = useQuery({
+    queryKey: DISCOVERY_QUERY_KEY,
+    queryFn: ({ signal }) => fetchModelDiscovery(signal),
+    enabled: hasPermission('models:read'),
+  });
+  const discovery = discoveryQuery.data ?? NO_DISCOVERY;
+  const handleDiscoverySaved = async (next: ModelDiscoveryConfig) => {
+    queryClient.setQueryData(DISCOVERY_QUERY_KEY, next);
+  };
+
+  // Global default routing strategy. Falls back to `latency_health` when caller
+  // lacks settings:read or the endpoint is unavailable.
   const settingsQuery = useQuery({
     queryKey: ['admin', 'settings'],
+    enabled: hasPermission('settings:read'),
     queryFn: ({ signal }) =>
       api<Record<string, SettingEntry[]>>('/api/admin/settings', {
         signal,
@@ -216,8 +266,12 @@ export function ModelsPage() {
           })
       : skipToken,
   });
-  const invalidateRoutes = (modelId: string) =>
-    queryClient.invalidateQueries({ queryKey: routesKey(modelId) });
+  const invalidateRoutes = async (modelId: string): Promise<void> => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: routesKey(modelId) }),
+      queryClient.invalidateQueries({ queryKey: ['admin', 'model-routes', 'all'] }),
+    ]);
+  };
   /// Per-route live health (state + EWMA latency), keyed by route_id.
   /// Only fetched while the detail drawer is open, and polled on a 5s
   /// cadence so the badge / latency column reflects what the breaker is
@@ -256,6 +310,20 @@ export function ModelsPage() {
     targetModel: ModelRow | null;
   }>({ open: false, route: null, targetModel: null });
   const [deleteRoute, setDeleteRoute] = useState<RouteRow | null>(null);
+
+  // 仅当存在别名、存在能力覆盖或打开路由编辑器时拉取全量路由，用于：
+  // 1) 准确计算别名跨分页目标的活跃状态与提供商；
+  // 2) 提示同上游模型覆盖的跨模型共享；
+  // 3) 发现未关联任何现有路由的历史孤儿能力覆盖。
+  const hasDiscoveryEntries =
+    Object.keys(discovery.aliases ?? {}).length > 0 ||
+    Object.keys(discovery.profiles ?? {}).length > 0;
+  const allRoutesQuery = useQuery({
+    queryKey: ['admin', 'model-routes', 'all'],
+    enabled: hasPermission('models:read') && (hasDiscoveryEntries || routeEditor.open),
+    queryFn: () => fetchAllPaginated<RouteRow>('/api/admin/model-routes', 200, 'items'),
+  });
+  const allRoutes = allRoutesQuery.data ?? NO_ROUTES;
 
   // Batch import — BatchImportDialog owns its 2-step flow. We track
   // just open/initial-provider here so deeplink `?import=<pid>` can
@@ -376,8 +444,37 @@ export function ModelsPage() {
       setDeleteModel(null);
       setDetailModelId(null);
       await invalidateModels();
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'model-routes', 'all'] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('common.error'));
+    }
+  };
+
+  const confirmDeleteAlias = async () => {
+    if (!deleteAliasName) return;
+    try {
+      const next = withDeletedAlias(discovery, deleteAliasName);
+      const saved = await saveModelDiscovery(next, discovery);
+      toast.success(t('models.aliases.deletedToast', { alias: deleteAliasName }));
+      setDeleteAliasName(null);
+      await handleDiscoverySaved(saved);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('common.error'));
+    }
+  };
+
+  const removeOrphanProfile = async (entry: OrphanProfileEntry) => {
+    const key = `${entry.providerId}\u0000${entry.upstreamModel}`;
+    setRemovingOrphanKey(key);
+    try {
+      const next = withUpdatedRouteProfile(discovery, entry.providerId, entry.upstreamModel, null);
+      const saved = await saveModelDiscovery(next, discovery);
+      toast.success(t('models.capability.orphanRemoved'));
+      await handleDiscoverySaved(saved);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('common.error'));
+    } finally {
+      setRemovingOrphanKey(null);
     }
   };
 
@@ -503,8 +600,22 @@ export function ModelsPage() {
     });
   };
 
-  const statusFilterFields = useMemo<FilterField[]>(
+  const catalogFilterFields = useMemo<FilterField[]>(
     () => [
+      {
+        key: 'kind',
+        label: t('models.filterKind'),
+        icon: <Layers className="h-3.5 w-3.5" />,
+        value: kindFilter,
+        onChange: (val) => {
+          setKindFilter(val as CatalogKindFilter);
+          setPage(1);
+        },
+        options: [
+          { value: 'model', label: t('models.kind.model') },
+          { value: 'alias', label: t('models.kind.alias') },
+        ],
+      },
       {
         key: 'status',
         label: t('models.filterStatus'),
@@ -521,61 +632,157 @@ export function ModelsPage() {
         ],
       },
     ],
-    [statusFilter, t],
+    [kindFilter, statusFilter, t],
   );
+
+  // 为每个别名汇总真实目标路由状态与去重提供商名称。
+  const aliasEntries = useMemo(() => {
+    const aliasesMap = discovery.aliases ?? {};
+    const activeRoutesByModel = new Map<string, Set<string>>();
+    for (const r of allRoutes) {
+      if (!r.enabled) continue;
+      let set = activeRoutesByModel.get(r.model_id);
+      if (!set) {
+        set = new Set();
+        activeRoutesByModel.set(r.model_id, set);
+      }
+      set.add(r.provider_id);
+    }
+    const modelById = new Map(models.map((m) => [m.model_id, m]));
+    const q = debouncedSearch.toLowerCase();
+
+    return Object.entries(aliasesMap)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, alias]) => {
+        let activeTargetCount = 0;
+        const providerNames = new Set<string>();
+        for (const target of alias.targets) {
+          const fromAll = activeRoutesByModel.get(target);
+          if (fromAll && fromAll.size > 0) {
+            activeTargetCount += 1;
+            for (const pid of fromAll) {
+              const found = providers.find((p) => p.id === pid);
+              providerNames.add(found?.display_name || found?.name || pid);
+            }
+          } else {
+            const localRow = modelById.get(target);
+            if (localRow && localRow.enabled_route_count > 0) {
+              activeTargetCount += 1;
+              for (const pname of localRow.providers) providerNames.add(pname);
+            }
+          }
+        }
+        return {
+          name,
+          alias,
+          activeTargetCount,
+          providers: [...providerNames],
+        };
+      })
+      .filter((item) => {
+        if (kindFilter === 'model') return false;
+        if (kindFilter === '' && page !== 1) return false;
+        if (statusFilter === 'unrouted') return false;
+        if (statusFilter === 'active' && item.activeTargetCount === 0) return false;
+        if (statusFilter === 'disabled' && item.activeTargetCount > 0) return false;
+        if (q) {
+          const hitName = item.name.toLowerCase().includes(q);
+          const hitTarget = item.alias.targets.some((target) => target.toLowerCase().includes(q));
+          if (!hitName && !hitTarget) return false;
+        }
+        return true;
+      });
+  }, [allRoutes, debouncedSearch, discovery.aliases, kindFilter, models, page, providers, statusFilter]);
+
+  const visibleModels = kindFilter === 'alias' ? NO_MODELS : models;
+
+  // 仅当全量路由已加载完毕时检测是否存在未关联任何路由的历史孤儿能力覆盖。
+  const orphanProfiles = useMemo(() => {
+    if (!allRoutesQuery.isSuccess) return [];
+    return findOrphanProfiles(discovery, allRoutes);
+  }, [allRoutes, allRoutesQuery.isSuccess, discovery]);
 
   /* ---------- render ---------- */
 
   return (
-    <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'models' | 'rules')} className="flex flex-col flex-1 min-h-0">
+    <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as ModelsPageTab)} className="flex flex-col flex-1 min-h-0">
       <PageHeader
         title={t('models.title')}
         description={t('models.subtitle')}
         className="mb-2"
         actions={
-          <>
-            <Button
-              variant="outline"
-              onClick={() => setDryRunOpen(true)}
-              disabled={!hasPermission('models:read')}
-            >
-              <Compass className="h-4 w-4" />
-              {t('models.dryRun.button')}
-            </Button>
-            {activeTab === 'models' ? (
-              <>
+          activeTab === 'web-tools' ? (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => setWebTestOpen(true)}
+                disabled={!hasPermission('models:write')}
+              >
+                <FlaskConical className="h-4 w-4" />
+                {t('models.webTools.testButton')}
+              </Button>
+              <Button
+                onClick={() => setWebConfigOpen(true)}
+                disabled={!hasPermission('models:write')}
+              >
+                <Settings2 className="h-4 w-4" />
+                {t('models.webTools.configureButton')}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => setDryRunOpen(true)}
+                disabled={!hasPermission('models:read')}
+              >
+                <Compass className="h-4 w-4" />
+                {t('models.dryRun.button')}
+              </Button>
+              {activeTab === 'models' ? (
+                <>
+                  <Button
+                    variant="outline"
+                    onClick={() => setAliasDialog({ kind: 'create' })}
+                    disabled={!hasPermission('models:write')}
+                  >
+                    <Tag className="h-4 w-4" />
+                    {t('models.aliases.addButton')}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => setBatchImport({ open: true, initialProviderId: null })}
+                    disabled={providers.length === 0 || !hasPermission('models:write')}
+                  >
+                    <Plus className="h-4 w-4" />
+                    {t('models.addRoutes')}
+                  </Button>
+                  <Button
+                    onClick={openCreateModel}
+                    disabled={!hasPermission('models:write')}
+                  >
+                    <Plus className="h-4 w-4" />
+                    {t('models.addModel')}
+                  </Button>
+                </>
+              ) : (
                 <Button
-                  variant="outline"
-                  onClick={() => setBatchImport({ open: true, initialProviderId: null })}
-                  disabled={providers.length === 0 || !hasPermission('models:write')}
-                >
-                  <Plus className="h-4 w-4" />
-                  {t('models.addRoutes')}
-                </Button>
-                <Button
-                  onClick={openCreateModel}
+                  onClick={() => setCreateRuleOpen(true)}
                   disabled={!hasPermission('models:write')}
                 >
                   <Plus className="h-4 w-4" />
-                  {t('models.addModel')}
+                  {t('models.rules.add')}
                 </Button>
-              </>
-            ) : (
-              <Button
-                onClick={() => setCreateRuleOpen(true)}
-                disabled={!hasPermission('models:write')}
-              >
-                <Plus className="h-4 w-4" />
-                {t('models.rules.add')}
-              </Button>
-            )}
-          </>
+              )}
+            </>
+          )
         }
       />
 
       <TabsList className="mb-3 self-start">
         <TabsTrigger value="models">{t('models.tabs.catalog')}</TabsTrigger>
         <TabsTrigger value="rules">{t('models.tabs.rules')}</TabsTrigger>
+        <TabsTrigger value="web-tools">{t('models.tabs.webTools')}</TabsTrigger>
       </TabsList>
 
       <TabsContent value="models" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
@@ -602,7 +809,7 @@ export function ModelsPage() {
           placeholder: t('models.searchPlaceholder'),
           className: 'max-w-sm sm:w-72',
         }}
-        fields={statusFilterFields}
+        fields={catalogFilterFields}
         trailing={
           selectedIds.size > 0 ? (
             <>
@@ -658,17 +865,21 @@ export function ModelsPage() {
             acts as the sticky containing block and the header scrolls
             away with the body. */}
         <CardContent className="p-0 overflow-auto flex-1 [&>[data-slot=table-container]]:overflow-visible">
-          {loading ? (
+          {loading && aliasEntries.length === 0 ? (
             <div className="space-y-4 p-4">
               {[...Array(3)].map((_, i) => (
                 <Skeleton key={i} className="h-12 w-full" />
               ))}
             </div>
-          ) : models.length === 0 ? (
+          ) : aliasEntries.length === 0 && visibleModels.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center">
               <Brain className="mb-3 h-10 w-10 text-muted-foreground" />
-              <p className="text-sm text-muted-foreground">{t('models.noModels')}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{t('models.noModelsHint')}</p>
+              <p className="text-sm text-muted-foreground">
+                {kindFilter === 'alias' ? t('models.aliases.empty') : t('models.noModels')}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {kindFilter === 'alias' ? t('models.aliases.emptyHint') : t('models.noModelsHint')}
+              </p>
             </div>
           ) : (
             <Table>
@@ -678,11 +889,13 @@ export function ModelsPage() {
               <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b shadow-[inset_0_-1px_0_var(--border)]">
                 <TableRow>
                   <TableHead className="w-10">
-                    <Checkbox
-                      checked={headerCheckState}
-                      onCheckedChange={toggleSelectAll}
-                      aria-label={t('models.selectAll')}
-                    />
+                    {visibleModels.length > 0 && (
+                      <Checkbox
+                        checked={headerCheckState}
+                        onCheckedChange={toggleSelectAll}
+                        aria-label={t('models.selectAll')}
+                      />
+                    )}
                   </TableHead>
                   <TableHead>{t('models.col.modelId')}</TableHead>
                   <TableHead>{t('models.col.displayName')}</TableHead>
@@ -693,14 +906,27 @@ export function ModelsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {models.map((m) => (
+                {aliasEntries.map((item) => (
+                  <AliasRowCell
+                    key={`alias:${item.name}`}
+                    name={item.name}
+                    alias={item.alias}
+                    activeTargetCount={item.activeTargetCount}
+                    providers={item.providers}
+                    onEdit={() => setAliasDialog({ kind: 'edit', name: item.name })}
+                    onDelete={() => setDeleteAliasName(item.name)}
+                  />
+                ))}
+                {visibleModels.map((m) => (
                   <ModelRowCell
                     key={m.id}
                     model={m}
                     selected={selectedIds.has(m.id)}
+                    aliasRefs={aliasesReferencingModel(discovery, m.model_id)}
                     onToggleSelect={() => toggleSelect(m.id)}
                     onOpen={() => openDetail(m.model_id)}
-                    onAddToAlias={() => setAliasTargetModel(m.model_id)}
+                    onEditAlias={(aliasName) => setAliasDialog({ kind: 'edit', name: aliasName })}
+                    onAddToAlias={() => setAliasDialog({ kind: 'attach', modelId: m.model_id })}
                     onDelete={() => setDeleteModel(m)}
                   />
                 ))}
@@ -708,15 +934,67 @@ export function ModelsPage() {
             </Table>
           )}
         </CardContent>
-        <div data-slot="card-footer" className="border-t">
-          <DataTablePagination
-            total={totalModels}
-            page={page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
-        </div>
+        {orphanProfiles.length > 0 && (
+          <div className="border-t bg-muted/20 px-4 py-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setOrphansExpanded((prev) => !prev)}
+              className="flex w-full items-center gap-1.5 text-muted-foreground hover:text-foreground"
+            >
+              <ChevronRight
+                className={cn('h-3.5 w-3.5 transition-transform', orphansExpanded && 'rotate-90')}
+              />
+              <span>{t('models.capability.orphanSummary', { count: orphanProfiles.length })}</span>
+            </button>
+            {orphansExpanded && (
+              <ul className="mt-2 space-y-1.5">
+                {orphanProfiles.map((entry) => {
+                  const rowKey = `${entry.providerId}\u0000${entry.upstreamModel}`;
+                  const badges = summarizeModelSpec(entry.spec, t);
+                  return (
+                    <li
+                      key={rowKey}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{providerLabel(entry.providerId)}</span>
+                        <span className="text-muted-foreground">/</span>
+                        <span className="font-mono">{entry.upstreamModel}</span>
+                        {badges.map((badge) => (
+                          <Badge key={badge} variant="secondary" className="text-[10px] font-normal">
+                            {badge}
+                          </Badge>
+                        ))}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-xs text-destructive hover:text-destructive"
+                        disabled={!hasPermission('models:write') || removingOrphanKey === rowKey}
+                        onClick={() => void removeOrphanProfile(entry)}
+                      >
+                        <Trash2 className="mr-1 h-3 w-3" />
+                        {t('common.remove')}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+        {kindFilter !== 'alias' && (
+          <div data-slot="card-footer" className="border-t">
+            <DataTablePagination
+              total={totalModels}
+              page={page}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+            />
+          </div>
+        )}
       </Card>
 
       <ModelEditorDialog
@@ -733,8 +1011,11 @@ export function ModelsPage() {
         targetModel={routeEditor.targetModel}
         providers={providers}
         routeHealth={routeHealth}
+        discovery={discovery}
+        allRoutes={allRoutes}
         onClose={() => setRouteEditor({ open: false, route: null, targetModel: null })}
         onSaved={invalidateRoutes}
+        onDiscoverySaved={handleDiscoverySaved}
       />
 
       <BatchImportDialog
@@ -791,6 +1072,18 @@ export function ModelsPage() {
         loading={bulkDeleting}
       />
 
+      <ConfirmDialog
+        open={deleteAliasName !== null}
+        onOpenChange={(o) => {
+          if (!o) setDeleteAliasName(null);
+        }}
+        title={t('models.aliases.deleteTitle')}
+        description={t('models.aliases.deleteConfirm', { name: deleteAliasName ?? '' })}
+        confirmLabel={t('common.delete')}
+        variant="destructive"
+        onConfirm={confirmDeleteAlias}
+      />
+
       <ModelDetailSheet
         model={detailModelId ? models.find((m) => m.model_id === detailModelId) ?? null : null}
         routes={routesQuery.data}
@@ -798,6 +1091,7 @@ export function ModelsPage() {
         routeHealth={routeHealth}
         globalStrategy={globalStrategy}
         pricing={pricing}
+        discovery={discovery}
         providerLabel={providerLabel}
         onClose={() => setDetailModelId(null)}
         onEditModel={openEditModel}
@@ -808,17 +1102,29 @@ export function ModelsPage() {
         onSetAllRoutesEnabled={setAllRoutesEnabled}
         onUpdateModelStrategy={updateModelStrategy}
         onBatchUpdateWeights={batchUpdateWeights}
+        onEditAlias={(aliasName) => setAliasDialog({ kind: 'edit', name: aliasName })}
+        onAddToAlias={(modelId) => setAliasDialog({ kind: 'attach', modelId })}
       />
 
-      <AddToAliasDialog
-        open={aliasTargetModel !== null}
-        modelId={aliasTargetModel}
-        onClose={() => setAliasTargetModel(null)}
+      <AliasEditorDialog
+        mode={aliasDialog}
+        discovery={discovery}
+        onClose={() => setAliasDialog(null)}
+        onSaved={handleDiscoverySaved}
       />
       </TabsContent>
 
       <TabsContent value="rules" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
         <RoutingRulesPanel createOpen={createRuleOpen} onCreateOpenChange={setCreateRuleOpen} />
+      </TabsContent>
+
+      <TabsContent value="web-tools" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
+        <WebToolsPanel
+          configOpen={webConfigOpen}
+          onConfigOpenChange={setWebConfigOpen}
+          testOpen={webTestOpen}
+          onTestOpenChange={setWebTestOpen}
+        />
       </TabsContent>
 
       <RoutingDryRunDialog open={dryRunOpen} onOpenChange={setDryRunOpen} />
