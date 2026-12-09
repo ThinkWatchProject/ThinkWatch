@@ -52,7 +52,6 @@
     "copied": "已複製！",
     "done": "完成",
     "edit": "編輯",
-    "all": "全部",
     "none": "無",
     "selectAll": "全選",
     "clearAll": "清除",
@@ -873,7 +872,10 @@
       "limits": "限額"
     },
     "viewUsage": "檢視用量",
-    "viewLogs": "檢視日誌"
+    "viewLogs": "檢視日誌",
+    "searchPlaceholder": "搜尋金鑰名稱、前綴或成本中心…",
+    "usage30d": "近 30 天用量",
+    "usageRequests": "{{count}} 次"
   },
   "models": {
     "upstreamRefuses": "上游不提供",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "1 小時快取寫 ×"
     },
     "status": {
-      "all": "全部模型",
       "active": "已啟用",
       "disabled": "已停用",
       "unrouted": "未路由"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "MCP 工具",
     "subtitle": "瀏覽 MCP 伺服器提供的工具",
-    "allServers": "所有伺服器",
     "noTools": "尚未探索到任何工具。",
     "noToolsHint": "請在伺服器上使用「探索工具」來建立此清單。",
     "noDescription": "無說明",
@@ -1398,17 +1398,20 @@
     "assignedAt": "指派時間"
   },
   "analytics": {
-    "teamFilter": "團隊",
-    "allTeams": "全部團隊",
-    "apiKeyFilter": "API 金鑰",
-    "allApiKeys": "全部 API 金鑰",
-    "clearApiKey": "清除 API 金鑰篩選",
     "searchApiKeys": "搜尋名稱、前綴或電子郵件…",
     "noMatchingApiKeys": "找不到符合的 API 金鑰",
     "inactiveKeyTag": "已停用",
-    "filteredByKey": "目前依 API 金鑰篩選：",
     "viewKeyCosts": "檢視此金鑰成本",
-    "viewKeyLogs": "檢視此金鑰日誌"
+    "viewKeyLogs": "檢視此金鑰日誌",
+    "filterField": {
+      "apiKey": "API 金鑰",
+      "team": "團隊",
+      "model": "模型",
+      "provider": "供應商"
+    },
+    "searchModels": "搜尋模型…",
+    "searchProviders": "搜尋供應商…",
+    "viewKeyUsage": "檢視此金鑰用量"
   },
   "analyticsUsage": {
     "title": "用量分析",
@@ -1423,7 +1426,8 @@
     "inputTokens": "輸入 Token",
     "outputTokens": "輸出 Token",
     "totalCost": "總成本",
-    "noUsage": "尚無用量資料。"
+    "noUsage": "尚無用量資料。",
+    "clickToFilterModel": "點擊依此模型篩選"
   },
   "analyticsCosts": {
     "title": "成本分析",
@@ -1462,7 +1466,8 @@
       "deltaUp": "較上一週期上升 {{pct}}%",
       "deltaDown": "較上一週期下降 {{pct}}%",
       "noPrior": "無上一週期資料"
-    }
+    },
+    "clickToDrillDown": "點擊篩選並向下拆解"
   },
   "limits": {
     "title": "速率限制與預算",
@@ -2216,7 +2221,10 @@
       "imagePart": "圖片",
       "charCount": "{{count}} 字元",
       "expandText": "展開全部（共 {{chars}} 字元）",
-      "collapseText": "收合"
+      "collapseText": "收合",
+      "searchButton": "搜尋正文",
+      "chipLabel": "正文含",
+      "clearSearch": "清除正文搜尋"
     },
     "col": {
       "time": "時間",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "Custom"
     }
+  },
+  "filters": {
+    "filter": "篩選",
+    "addFilter": "新增篩選",
+    "chooseField": "選擇篩選欄位",
+    "searchOptions": "搜尋選項…",
+    "noOptions": "找不到符合的選項",
+    "backToFields": "返回欄位列表",
+    "removeField": "移除{{field}}篩選",
+    "clearAll": "清除",
+    "clearSearch": "清除搜尋"
   }
 }

@@ -3,12 +3,12 @@ import { useTranslation } from 'react-i18next';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useResetOnChange } from '@/hooks/use-reset-on-change';
 import { Card, CardContent } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Wrench, AlertCircle, Search, ChevronRight, ChevronDown } from 'lucide-react';
+import { Wrench, AlertCircle, ChevronRight, ChevronDown, Server } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { ServiceLogo } from '@/components/ui/service-logo';
 import { Button } from '@/components/ui/button';
+import { PageHeader } from '@/components/layout/page-header';
+import { FilterBar, type FilterField } from '@/components/filters/filter-bar';
 import {
   Table,
   TableBody,
@@ -42,6 +42,8 @@ interface McpServer {
   name: string;
 }
 
+const NO_SERVERS: McpServer[] = [];
+
 export function McpToolsPage() {
   const { t } = useTranslation();
   const [filterServer, setFilterServer] = useState('');
@@ -57,7 +59,7 @@ export function McpToolsPage() {
     queryKey: ['mcp', 'servers'],
     queryFn: ({ signal }) => api<McpServer[]>('/api/mcp/servers', { signal }),
   });
-  const servers = serversQuery.data ?? [];
+  const servers = serversQuery.data ?? NO_SERVERS;
 
   // Debounce the search box so we're not hammering the API on every
   // keystroke.
@@ -91,12 +93,27 @@ export function McpToolsPage() {
   const loading = toolsQuery.isPending || toolsQuery.isPlaceholderData;
   const error = (toolsQuery.error ?? serversQuery.error)?.message ?? '';
 
+  const serverFilterFields = useMemo<FilterField[]>(
+    () => [
+      {
+        key: 'server_id',
+        label: t('mcpTools.col.server'),
+        icon: <Server className="h-3.5 w-3.5" />,
+        value: filterServer,
+        onChange: setFilterServer,
+        options: servers.map((s) => ({ value: s.id, label: s.name })),
+      },
+    ],
+    [filterServer, servers, t],
+  );
+
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <div className="mb-4">
-        <h1 className="text-2xl font-semibold tracking-tight">{t('mcpTools.title')}</h1>
-        <p className="text-muted-foreground">{t('mcpTools.subtitle')}</p>
-      </div>
+      <PageHeader
+        title={t('mcpTools.title')}
+        description={t('mcpTools.subtitle')}
+        className="mb-4"
+      />
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -105,36 +122,21 @@ export function McpToolsPage() {
         </Alert>
       )}
 
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="relative w-full max-w-sm">
-          <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder={t('mcpTools.searchPlaceholder')}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="pl-8"
-          />
-        </div>
-        <Select
-          value={filterServer || '__all__'}
-          onValueChange={(v) => setFilterServer(v === '__all__' ? '' : v)}
-        >
-          <SelectTrigger className="w-52">
-            <SelectValue placeholder={t('mcpTools.allServers')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="__all__">{t('mcpTools.allServers')}</SelectItem>
-            {servers.map((s) => (
-              <SelectItem key={s.id} value={s.id}>
-                {s.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <span className="ml-auto text-xs text-muted-foreground">
-          {total} {t('mcpTools.toolsFound')}
-        </span>
-      </div>
+      <FilterBar
+        className="mb-4"
+        search={{
+          value: query,
+          onChange: setQuery,
+          placeholder: t('mcpTools.searchPlaceholder'),
+          className: 'max-w-sm sm:w-72',
+        }}
+        fields={serverFilterFields}
+        trailing={
+          <span className="text-xs text-muted-foreground">
+            {total} {t('mcpTools.toolsFound')}
+          </span>
+        }
+      />
 
       <Card className="flex flex-col min-h-0 flex-1 py-0 gap-0">
         {/* `overflow-y-auto` (not `overflow-auto`) kills horizontal

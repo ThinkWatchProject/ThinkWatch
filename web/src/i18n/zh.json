@@ -52,7 +52,6 @@
     "copied": "已复制！",
     "done": "完成",
     "edit": "编辑",
-    "all": "全部",
     "none": "无",
     "selectAll": "全选",
     "clearAll": "清空",
@@ -873,7 +872,10 @@
       "limits": "限额"
     },
     "viewUsage": "查看用量",
-    "viewLogs": "查看日志"
+    "viewLogs": "查看日志",
+    "searchPlaceholder": "搜索密钥名称、前缀或成本中心…",
+    "usage30d": "近 30 天用量",
+    "usageRequests": "{{count}} 次"
   },
   "models": {
     "upstreamRefuses": "上游不提供",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "1 小时缓存写 ×"
     },
     "status": {
-      "all": "全部模型",
       "active": "已启用",
       "disabled": "已停用",
       "unrouted": "未路由"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "MCP 工具",
     "subtitle": "浏览 MCP 服务器提供的工具",
-    "allServers": "所有服务器",
     "noTools": "尚未发现任何工具。",
     "noToolsHint": "在服务器上使用「发现工具」来填充此列表。",
     "noDescription": "无描述",
@@ -1398,17 +1398,20 @@
     "assignedAt": "分配时间"
   },
   "analytics": {
-    "teamFilter": "团队",
-    "allTeams": "全部团队",
-    "apiKeyFilter": "API 密钥",
-    "allApiKeys": "全部 API 密钥",
-    "clearApiKey": "清除 API 密钥筛选",
     "searchApiKeys": "搜索名称、前缀或邮箱…",
     "noMatchingApiKeys": "无匹配的 API 密钥",
     "inactiveKeyTag": "已停用",
-    "filteredByKey": "当前按 API 密钥筛选：",
     "viewKeyCosts": "查看该密钥成本",
-    "viewKeyLogs": "查看该密钥日志"
+    "viewKeyLogs": "查看该密钥日志",
+    "filterField": {
+      "apiKey": "API 密钥",
+      "team": "团队",
+      "model": "模型",
+      "provider": "提供商"
+    },
+    "searchModels": "搜索模型…",
+    "searchProviders": "搜索提供商…",
+    "viewKeyUsage": "查看该密钥用量"
   },
   "analyticsUsage": {
     "title": "用量分析",
@@ -1423,7 +1426,8 @@
     "inputTokens": "输入令牌",
     "outputTokens": "输出令牌",
     "totalCost": "总成本",
-    "noUsage": "暂无用量数据。"
+    "noUsage": "暂无用量数据。",
+    "clickToFilterModel": "点击按此模型筛选"
   },
   "analyticsCosts": {
     "title": "成本分析",
@@ -1462,7 +1466,8 @@
       "deltaUp": "较上一周期上升 {{pct}}%",
       "deltaDown": "较上一周期下降 {{pct}}%",
       "noPrior": "无上一周期数据"
-    }
+    },
+    "clickToDrillDown": "点击筛选并下钻拆解"
   },
   "limits": {
     "title": "限速与配额",
@@ -2216,7 +2221,10 @@
       "imagePart": "图片",
       "charCount": "{{count}} 字",
       "expandText": "展开全部（共 {{chars}} 字）",
-      "collapseText": "收起"
+      "collapseText": "收起",
+      "searchButton": "搜索正文",
+      "chipLabel": "正文含",
+      "clearSearch": "清除正文搜索"
     },
     "col": {
       "time": "时间",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "Custom"
     }
+  },
+  "filters": {
+    "filter": "筛选",
+    "addFilter": "添加筛选",
+    "chooseField": "选择筛选字段",
+    "searchOptions": "搜索选项…",
+    "noOptions": "无匹配选项",
+    "backToFields": "返回字段列表",
+    "removeField": "移除{{field}}筛选",
+    "clearAll": "清除",
+    "clearSearch": "清除搜索"
   }
 }

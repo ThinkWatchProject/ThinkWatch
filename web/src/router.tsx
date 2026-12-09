@@ -196,14 +196,26 @@ const usageRoute = createRoute({
   component: gate(UsagePage as unknown as React.ComponentType, '/analytics/usage'),
   validateSearch: (
     s: Record<string, unknown>,
-  ): { api_key_id?: string; range?: AnalyticsRange } => {
+  ): {
+    api_key_id?: string;
+    team_id?: string;
+    model?: string;
+    provider?: string;
+    range?: AnalyticsRange;
+  } => {
     const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
+    const teamId = typeof s.team_id === 'string' && s.team_id.trim() ? s.team_id.trim() : undefined;
+    const model = typeof s.model === 'string' && s.model.trim() ? s.model.trim() : undefined;
+    const provider = typeof s.provider === 'string' && s.provider.trim() ? s.provider.trim() : undefined;
     const range =
       typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
         ? (s.range as AnalyticsRange)
         : undefined;
     return {
       ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
+      ...(teamId ? { team_id: teamId } : {}),
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {}),
       ...(range ? { range } : {}),
     };
   },
@@ -215,8 +227,18 @@ const costsRoute = createRoute({
   component: gate(CostsPage as unknown as React.ComponentType, '/analytics/costs'),
   validateSearch: (
     s: Record<string, unknown>,
-  ): { api_key_id?: string; range?: AnalyticsRange; group_by?: string } => {
+  ): {
+    api_key_id?: string;
+    team_id?: string;
+    model?: string;
+    provider?: string;
+    range?: AnalyticsRange;
+    group_by?: string;
+  } => {
     const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
+    const teamId = typeof s.team_id === 'string' && s.team_id.trim() ? s.team_id.trim() : undefined;
+    const model = typeof s.model === 'string' && s.model.trim() ? s.model.trim() : undefined;
+    const provider = typeof s.provider === 'string' && s.provider.trim() ? s.provider.trim() : undefined;
     const range =
       typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
         ? (s.range as AnalyticsRange)
@@ -224,6 +246,9 @@ const costsRoute = createRoute({
     const groupBy = typeof s.group_by === 'string' && s.group_by.trim() ? s.group_by.trim() : undefined;
     return {
       ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
+      ...(teamId ? { team_id: teamId } : {}),
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {}),
       ...(range ? { range } : {}),
       ...(groupBy ? { group_by: groupBy } : {}),
     };

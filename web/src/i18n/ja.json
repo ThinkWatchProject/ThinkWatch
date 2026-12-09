@@ -52,7 +52,6 @@
     "copied": "コピーしました",
     "done": "完了",
     "edit": "編集",
-    "all": "すべて",
     "none": "なし",
     "selectAll": "すべて選択",
     "clearAll": "クリア",
@@ -873,7 +872,10 @@
       "limits": "制限"
     },
     "viewUsage": "利用状況を表示",
-    "viewLogs": "ログを表示"
+    "viewLogs": "ログを表示",
+    "searchPlaceholder": "キー名・プレフィックス・コストセンターで検索…",
+    "usage30d": "過去 30 日の利用量",
+    "usageRequests": "{{count}} 件"
   },
   "models": {
     "upstreamRefuses": "アップストリーム非対応",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "1時間キャッシュ書込 ×"
     },
     "status": {
-      "all": "すべてのモデル",
       "active": "有効",
       "disabled": "無効",
       "unrouted": "未ルーティング"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "MCP ツール",
     "subtitle": "MCP サーバーで利用可能なツールの閲覧",
-    "allServers": "すべてのサーバー",
     "noTools": "検出されたツールはまだありません。",
     "noToolsHint": "サーバー画面で「ツールを検出」を実行して一覧を読み込んでください。",
     "noDescription": "説明なし",
@@ -1398,17 +1398,20 @@
     "assignedAt": "割り当て日時"
   },
   "analytics": {
-    "teamFilter": "チーム",
-    "allTeams": "すべてのチーム",
-    "apiKeyFilter": "API キー",
-    "allApiKeys": "すべての API キー",
-    "clearApiKey": "API キー絞り込みを解除",
     "searchApiKeys": "名前・プレフィックス・メールで検索…",
     "noMatchingApiKeys": "一致する API キーがありません",
     "inactiveKeyTag": "無効",
-    "filteredByKey": "API キーで絞り込み中：",
     "viewKeyCosts": "コスト内訳を表示",
-    "viewKeyLogs": "ゲートウェイログを表示"
+    "viewKeyLogs": "ゲートウェイログを表示",
+    "filterField": {
+      "apiKey": "API キー",
+      "team": "チーム",
+      "model": "モデル",
+      "provider": "プロバイダー"
+    },
+    "searchModels": "モデルを検索…",
+    "searchProviders": "プロバイダーを検索…",
+    "viewKeyUsage": "利用状況の内訳を表示"
   },
   "analyticsUsage": {
     "title": "利用状況分析",
@@ -1423,7 +1426,8 @@
     "inputTokens": "入力トークン",
     "outputTokens": "出力トークン",
     "totalCost": "合計コスト",
-    "noUsage": "利用状況データはまだありません。"
+    "noUsage": "利用状況データはまだありません。",
+    "clickToFilterModel": "クリックしてこのモデルで絞り込み"
   },
   "analyticsCosts": {
     "title": "コスト分析",
@@ -1462,7 +1466,8 @@
       "deltaUp": "前期比 +{{pct}}%",
       "deltaDown": "前期比 -{{pct}}%",
       "noPrior": "前期データなし"
-    }
+    },
+    "clickToDrillDown": "クリックして絞り込み・ドリルダウン"
   },
   "limits": {
     "title": "レート制限と予算",
@@ -2216,7 +2221,10 @@
       "imagePart": "画像",
       "charCount": "{{count}} 文字",
       "expandText": "すべて表示（{{chars}} 文字）",
-      "collapseText": "折りたたむ"
+      "collapseText": "折りたたむ",
+      "searchButton": "本文を検索",
+      "chipLabel": "本文",
+      "clearSearch": "本文検索をクリア"
     },
     "col": {
       "time": "時刻",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "Custom"
     }
+  },
+  "filters": {
+    "filter": "フィルター",
+    "addFilter": "フィルターを追加",
+    "chooseField": "絞り込み項目",
+    "searchOptions": "項目を検索…",
+    "noOptions": "一致する項目がありません",
+    "backToFields": "項目一覧へ戻る",
+    "removeField": "{{field}}の絞り込みを解除",
+    "clearAll": "クリア",
+    "clearSearch": "検索をクリア"
   }
 }

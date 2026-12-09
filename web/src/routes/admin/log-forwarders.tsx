@@ -9,6 +9,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { Checkbox } from '@/components/ui/checkbox';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -367,22 +368,21 @@ export function LogForwardersPage() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('logForwarders.title')}</h1>
-          <p className="text-muted-foreground">{t('logForwarders.subtitle')}</p>
-        </div>
-        <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-          <DialogTrigger asChild>
-            <Button
-              onClick={() => { resetForm(); setDialogOpen(true); }}
-              disabled={!hasPermission('log_forwarders:write')}
-            >
-              <Plus className="mr-2 h-4 w-4" />
-              {t('logForwarders.addForwarder')}
-            </Button>
-          </DialogTrigger>
-          <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
+      <PageHeader
+        title={t('logForwarders.title')}
+        description={t('logForwarders.subtitle')}
+        actions={
+          <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+            <DialogTrigger asChild>
+              <Button
+                onClick={() => { resetForm(); setDialogOpen(true); }}
+                disabled={!hasPermission('log_forwarders:write')}
+              >
+                <Plus className="h-4 w-4" />
+                {t('logForwarders.addForwarder')}
+              </Button>
+            </DialogTrigger>
+            <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t('logForwarders.addForwarder')}</DialogTitle>
               <DialogDescription>{t('logForwarders.dialogDescription')}</DialogDescription>
@@ -498,8 +498,9 @@ export function LogForwardersPage() {
               </Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>
-      </div>
+          </Dialog>
+        }
+      />
 
       {/* Error banner */}
       {error && (

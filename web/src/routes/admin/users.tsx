@@ -35,13 +35,15 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Plus, MoreHorizontal, Pencil, Trash2, LogOut as LogOutIcon, KeyRound, Ban, CheckCircle, Users as UsersIcon, AlertCircle, Copy, Check, Search, ChevronRight, ChevronDown, X } from 'lucide-react';
+import { Plus, MoreHorizontal, Pencil, Trash2, LogOut as LogOutIcon, KeyRound, Ban, CheckCircle, Users as UsersIcon, AlertCircle, Copy, Check, ChevronRight, ChevronDown, X } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { api, apiPost, apiPatch, apiDelete, hasPermission } from '@/lib/api';
 import type { TeamSummary } from '@/lib/types';
 import { useTeams } from '@/hooks/use-teams';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
+import { FilterBar } from '@/components/filters/filter-bar';
 import { policyToPerms, type PermissionDef, type PolicyDocument } from './roles/types';
 import { UserLimitsTab } from '@/components/limits/user-limits-tab';
 import { BulkOverrideDialog } from '@/components/limits/bulk-override-dialog';
@@ -423,12 +425,11 @@ export function UsersPage() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('users.title')}</h1>
-          <p className="text-muted-foreground">{t('users.subtitle')}</p>
-        </div>
-        <div className="flex items-center gap-2">
+      <PageHeader
+        title={t('users.title')}
+        description={t('users.subtitle')}
+        className="mb-4"
+        actions={
           <Dialog open={createOpen} onOpenChange={(open) => { setCreateOpen(open); if (!open) resetCreateForm(); }}>
             <DialogTrigger asChild>
               <Button disabled={!hasPermission('users:create')}>
@@ -472,8 +473,8 @@ export function UsersPage() {
             </form>
           </DialogContent>
           </Dialog>
-        </div>
-      </div>
+        }
+      />
 
       <BulkOverrideDialog
         open={bulkOverrideOpen}
@@ -500,78 +501,78 @@ export function UsersPage() {
         </Alert>
       )}
 
-      {/* Search + selection-action bar on one row. Search sits on the
-          left and takes its natural width; when rows are selected the
-          right side flips into the action cluster (count label +
-          enable/disable/delete/apply-override/clear). Keeps the
-          toolbar compact — no row-shift when selection appears. */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="relative w-full max-w-sm">
-          <Search className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('users.searchPlaceholder')}
-            className="pl-8"
-          />
-        </div>
-        {selectedUserIds.size > 0 && (
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-sm text-muted-foreground">
-              {t('users.bulk.selected', { count: selectedUserIds.size })}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setBulkAction('activate')}
-              disabled={bulkBusy || !hasPermission('users:update')}
-            >
-              <CheckCircle className="mr-1 h-3.5 w-3.5" />
-              {t('users.bulk.enable')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setBulkAction('deactivate')}
-              disabled={bulkBusy || !hasPermission('users:update')}
-            >
-              <Ban className="mr-1 h-3.5 w-3.5" />
-              {t('users.bulk.disable')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="destructive"
-              onClick={() => setBulkAction('delete')}
-              disabled={bulkBusy || !hasPermission('users:update')}
-            >
-              <Trash2 className="mr-1 h-3.5 w-3.5" />
-              {t('users.bulk.delete')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setBulkOverrideOpen(true)}
-              disabled={bulkBusy || !hasPermission('rate_limits:write')}
-            >
-              <Gauge className="mr-1 h-3.5 w-3.5" />
-              {t('users.bulk.applyOverride')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={() => setSelectedUserIds(new Set())}
-              disabled={bulkBusy}
-            >
-              {t('users.bulk.clearSelection')}
-            </Button>
-          </div>
-        )}
-      </div>
+      <FilterBar
+        className="mb-4"
+        search={{
+          value: search,
+          onChange: setSearch,
+          placeholder: t('users.searchPlaceholder'),
+          className: 'max-w-sm sm:w-72',
+        }}
+        trailing={
+          selectedUserIds.size > 0 ? (
+            <>
+              <span className="mr-1 text-xs text-muted-foreground">
+                {t('users.bulk.selected', { count: selectedUserIds.size })}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8"
+                onClick={() => setBulkAction('activate')}
+                disabled={bulkBusy || !hasPermission('users:update')}
+              >
+                <CheckCircle className="h-3.5 w-3.5" />
+                {t('users.bulk.enable')}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8"
+                onClick={() => setBulkAction('deactivate')}
+                disabled={bulkBusy || !hasPermission('users:update')}
+              >
+                <Ban className="h-3.5 w-3.5" />
+                {t('users.bulk.disable')}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="h-8"
+                onClick={() => setBulkAction('delete')}
+                disabled={bulkBusy || !hasPermission('users:update')}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t('users.bulk.delete')}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8"
+                onClick={() => setBulkOverrideOpen(true)}
+                disabled={bulkBusy || !hasPermission('rate_limits:write')}
+              >
+                <Gauge className="h-3.5 w-3.5" />
+                {t('users.bulk.applyOverride')}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-8"
+                onClick={() => setSelectedUserIds(new Set())}
+                disabled={bulkBusy}
+              >
+                {t('users.bulk.clearSelection')}
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
 
       <Card className="flex flex-col min-h-0 flex-1 py-0 gap-0">
         <CardContent className="p-0 overflow-auto flex-1 [&>[data-slot=table-container]]:overflow-visible">
