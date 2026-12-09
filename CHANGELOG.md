@@ -11,6 +11,12 @@ target.
 
 ## [Unreleased]
 
+## [4.6.2] — 2026-12-10
+
+### Fixed
+
+- **Gateway request body size limit (`413 Payload Too Large`)**: Disabled Axum's default 2 MiB extractor body limit (`DefaultBodyLimit::disable()`) on both the gateway and console routers so `RequestBodyLimitLayer` is authoritative, raised the gateway request body limit to 100 MiB (matching the `gateway.body_limit_bytes` upper bound), and raised the resource admission cap in `think-watch-common` from 64 MiB to 100 MiB to support large multi-turn `/v1/responses` and multimodal payloads.
+
 ## [4.6.1] — 2026-12-09
 
 ### Added
