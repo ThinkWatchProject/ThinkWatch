@@ -4,6 +4,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/layout/page-header';
 import { SegmentedRange } from '@/components/filters/segmented-range';
+import { Button } from '@/components/ui/button';
 
 import { GettingStartedCard } from '@/components/dashboard/getting-started-card';
 import { LiveLogPanel, LiveLogPauseButton } from '@/components/dashboard/live-log-panel';
@@ -226,20 +227,22 @@ export function DashboardPage() {
               onChange={setRange}
               label={t('dashboard.rangeLabel')}
             />
-            <button
+            <Button
               type="button"
+              variant={compare ? 'secondary' : 'outline'}
+              size="default"
               role="switch"
               aria-checked={compare}
               onClick={() => setCompare((v) => !v)}
-              className={`h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+              className={
                 compare
-                  ? 'border-primary/60 bg-primary/10 text-primary'
-                  : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
-              }`}
+                  ? 'border-primary/60 bg-primary/10 text-xs text-primary hover:bg-primary/15'
+                  : 'text-xs text-muted-foreground'
+              }
               title={t('dashboard.compareHint')}
             >
               {t('dashboard.compare')}
-            </button>
+            </Button>
             <div
               className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground"
               aria-live="polite"

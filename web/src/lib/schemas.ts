@@ -59,18 +59,20 @@ export const ProviderHealthSchema = z.object({
 
 export const LiveLogRowSchema = z.object({
   kind: z.union([z.literal('api'), z.literal('mcp')]),
+  /** 服务端生成的聚合行稳定标识（不包含 user_id）。 */
   id: z.string(),
-  user_id: z.string(),
+  /** 根据 user_id 动态映射的当前用户名。 */
+  user_name: z.string(),
   subject: z.string(),
-  /** Latest status in the aggregated group. */
+  /** 分组内最新事件的状态。 */
   status: z.string(),
-  /** Average latency across the group's events, ms. */
+  /** 分组内事件的平均延迟（毫秒）。 */
   latency_ms: z.number(),
-  /** Sum of tokens across the group's events. */
+  /** 分组内事件的 Token 总和。 */
   tokens: z.number(),
-  /** Latest event timestamp. */
+  /** 最新事件时间戳。 */
   created_at: z.string(),
-  /** Raw events folded into this row (≥1). >1 surfaces as a ×N chip. */
+  /** 折叠进该行的原始事件数量（≥1）。 */
   count: z.number(),
 });
 
@@ -80,14 +82,15 @@ export const LiveLogRowSchema = z.object({
 // rest of the dashboard tiles.
 
 export const TopActiveUserSchema = z.object({
-  user_id: z.string(),
+  /** 根据 user_id 动态映射的当前用户名。 */
+  user_name: z.string(),
+  /** 根据 user_id 动态映射的当前邮箱。 */
   user_email: z.string(),
-  /** Gateway requests in the window. */
+  /** 窗口内的 AI 网关请求数。 */
   request_count: z.number(),
-  /** Sum of input+output tokens across the user's gateway requests. */
+  /** 窗口内输入与输出 Token 总和。 */
   total_tokens: z.number(),
-  /** MCP tool invocations in the window. Counted independently of
-   *  `request_count` so MCP-only callers aren't hidden. */
+  /** 窗口内的 MCP 工具调用次数。 */
   mcp_call_count: z.number(),
   last_active: z.string(),
 });

@@ -5,13 +5,14 @@
  * the list to all / AI-only / MCP-only.
  */
 
-import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { memo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Inbox } from 'lucide-react';
 
 import { Card } from '@/components/ui/card';
 import { ServiceLogo } from '@/components/ui/service-logo';
 import { StatusIndicator } from '@/components/ui/status-indicator';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { ProviderHealth } from '@/lib/schemas';
 
 import type { ProviderFilter } from './types';
@@ -36,49 +37,24 @@ export function ProviderFilterTabs({
     { key: 'ai', label: t('dashboard.providerFilter.ai') },
     { key: 'mcp', label: t('dashboard.providerFilter.mcp') },
   ];
-  // Arrow-key navigation between tabs (W3C tablist pattern). Left/Right
-  // wrap around; Home/End jump to the first/last tab.
-  const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
-    const idx = tabs.findIndex((t) => t.key === value);
-    if (idx < 0) return;
-    let next: number;
-    if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
-    else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = tabs.length - 1;
-    else return;
-    e.preventDefault();
-    onChange(tabs[next].key);
-  };
   return (
-    <div
-      role="tablist"
-      aria-label="Filter upstream by kind"
-      className="flex items-center gap-px rounded border bg-muted/40 p-px text-[10px] uppercase tracking-wider"
-    >
-      {tabs.map((tab) => {
-        const active = value === tab.key;
-        return (
-          <button
+    <Tabs value={value} onValueChange={(v) => onChange(v as ProviderFilter)}>
+      <TabsList
+        aria-label="Filter upstream by kind"
+        className="h-5 rounded border bg-muted/40 p-px text-[10px] uppercase tracking-wider"
+      >
+        {tabs.map((tab) => (
+          <TabsTrigger
             key={tab.key}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            tabIndex={active ? 0 : -1}
-            onKeyDown={onKeyDown}
-            onClick={() => onChange(tab.key)}
-            className={`rounded-sm px-1.5 py-0.5 font-mono transition-colors ${
-              active
-                ? 'bg-background text-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
+            value={tab.key}
+            className="gap-1 rounded-sm px-1.5 py-0 font-mono text-[10px] uppercase"
           >
             {tab.label}
-            <span className="ml-1 tabular-nums opacity-60">{counts[tab.key]}</span>
-          </button>
-        );
-      })}
-    </div>
+            <span className="tabular-nums opacity-60">{counts[tab.key]}</span>
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 

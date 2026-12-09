@@ -17,6 +17,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { formatCoreMsg, type CoreMsg } from './core-msg';
 import type { Provider } from './provider-types';
 
 interface L1Stage {
@@ -30,7 +31,7 @@ interface L1Result {
   total_ms: number;
   skipped?: { stage: L1Stage; reason: string }[];
   failed?: L1Stage | null;
-  error?: { code: string; text: string } | null;
+  error?: CoreMsg | null;
 }
 
 interface L3Estimate {
@@ -234,8 +235,8 @@ export function ProviderProbeDialog({
                     {t('providers.probe.failedAt', { stage: stageLabel(l1Result.failed, t) })}
                   </p>
                 )}
-                {l1Result.error?.text && (
-                  <p className="text-xs text-destructive">{l1Result.error.text}</p>
+                {l1Result.error && (
+                  <p className="text-xs text-destructive">{formatCoreMsg(l1Result.error, t)}</p>
                 )}
               </div>
             )}
@@ -270,18 +271,20 @@ export function ProviderProbeDialog({
               {suggestions.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {suggestions.map((m) => (
-                    <button
+                    <Button
                       key={m.id}
                       type="button"
+                      variant="outline"
+                      size="xs"
                       onClick={() => {
                         setModelInput(m.id);
                         setEstimate(null);
                         setL3Result(null);
                       }}
-                      className="rounded border px-2 py-0.5 font-mono text-xs text-muted-foreground hover:border-primary hover:text-foreground"
+                      className="font-mono text-muted-foreground hover:text-foreground"
                     >
                       {m.id}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               )}

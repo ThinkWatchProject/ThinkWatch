@@ -98,7 +98,7 @@ export function TopUsersPanel({
         >
           {users.map((u, i) => (
             <TopUserRow
-              key={u.user_id}
+              key={u.user_email || `user-${i}`}
               rank={i + 1}
               user={u}
               locale={locale}
@@ -131,8 +131,11 @@ const TopUserRow = memo(
     locale: string;
     onSelectUser?: (user: TopActiveUser) => void;
   }) {
-    const label = user.user_email || user.user_id;
-    const subLabel = user.user_email ? user.user_id.slice(0, 8) : null;
+    const label = user.user_name || user.user_email || '—';
+    const subLabel =
+      user.user_name && user.user_email && user.user_name !== user.user_email
+        ? user.user_email
+        : null;
     return (
       <li className="flex items-center gap-2.5 px-3 py-1.5 text-xs hover:bg-muted/30">
         <span className="w-4 shrink-0 text-right font-mono tabular-nums text-[10px] text-muted-foreground">
@@ -143,15 +146,20 @@ const TopUserRow = memo(
             <button
               type="button"
               onClick={() => onSelectUser(user)}
-              className="truncate text-left font-mono underline-offset-4 hover:text-primary hover:underline"
+              title={label}
+              className="truncate text-left font-medium underline-offset-4 hover:text-primary hover:underline"
             >
               {label}
             </button>
           ) : (
-            <span className="truncate font-mono">{label}</span>
+            <span className="truncate font-medium" title={label}>
+              {label}
+            </span>
           )}
           {subLabel && (
-            <span className="truncate text-[10px] text-muted-foreground">{subLabel}</span>
+            <span className="truncate font-mono text-[10px] text-muted-foreground" title={subLabel}>
+              {subLabel}
+            </span>
           )}
         </div>
         <TopUserStat value={user.request_count} locale={locale} />
@@ -164,7 +172,7 @@ const TopUserRow = memo(
     prev.rank === next.rank &&
     prev.locale === next.locale &&
     prev.onSelectUser === next.onSelectUser &&
-    prev.user.user_id === next.user.user_id &&
+    prev.user.user_name === next.user.user_name &&
     prev.user.user_email === next.user.user_email &&
     prev.user.request_count === next.user.request_count &&
     prev.user.total_tokens === next.user.total_tokens &&

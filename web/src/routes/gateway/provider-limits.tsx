@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -55,10 +56,16 @@ export function UsageLimitsFields({ id, drafts, onChange }: {
               </div>
             )}
             {row.measure === 'tokens' && (
-              <label className="col-span-2 flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={row.cacheReads} onChange={(event) => update(row, { cacheReads: event.target.checked })} />
-                {t('providers.usageCacheReads')}
-              </label>
+              <div className="col-span-2 flex items-center gap-2">
+                <Checkbox
+                  id={`${prefix}-cache-reads`}
+                  checked={row.cacheReads}
+                  onCheckedChange={(checked) => update(row, { cacheReads: checked === true })}
+                />
+                <Label htmlFor={`${prefix}-cache-reads`} className="font-normal">
+                  {t('providers.usageCacheReads')}
+                </Label>
+              </div>
             )}
             <div className="col-span-2">
               <Button type="button" size="sm" variant="ghost" onClick={() => onChange(drafts.filter((draft) => draft.id !== row.id))}>

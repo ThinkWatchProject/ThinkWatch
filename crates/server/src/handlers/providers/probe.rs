@@ -85,7 +85,12 @@ pub(crate) async fn probe_l1(
     )?;
     let options = ProviderOptions::from_config(&provider.config_json);
     let proxies = state.provider_egress.core_proxies();
-    let hop = match resolve_l1_proxy_hop(&provider.name, options.proxy.as_deref(), &proxies) {
+    let hop = match resolve_l1_proxy_hop(
+        &provider.name,
+        &target_url,
+        options.proxy.as_deref(),
+        &proxies,
+    ) {
         Ok(hop) => hop,
         Err(result) => return Ok(Json(*result)),
     };
@@ -369,34 +374,206 @@ fn l1_target_url(
     Ok(base_url.to_string())
 }
 
+fn l1_config_fail(why: tw_api::Msg) -> Box<L1Result> {
+    Box::new(L1Result {
+        ok: false,
+        segments: Vec::new(),
+        total_ms: 0,
+        skipped: Vec::new(),
+        failed: Some(l1::Stage {
+            step: l1::Step::Config,
+            peer: l1::Peer::Proxy,
+        }),
+        error: Some(why),
+    })
+}
+
 fn resolve_l1_proxy_hop(
     provider_name: &str,
+    target_url: &str,
     proxy: Option<&str>,
     proxies: &[tw_config::Proxy],
 ) -> Result<Option<l1::ProxyHop>, Box<L1Result>> {
-    let effective = proxy.unwrap_or(tw_config::SYSTEM);
-    let core_provider = tw_config::Provider {
-        name: provider_name.to_string(),
-        proxy: effective.to_string(),
-        ..Default::default()
-    };
-    let core_config = tw_config::Config {
-        proxies: proxies.to_vec(),
-        ..Default::default()
-    };
-    l1::hop_for(&core_config, &core_provider).map_err(|why| {
-        Box::new(L1Result {
-            ok: false,
-            segments: Vec::new(),
-            total_ms: 0,
-            skipped: Vec::new(),
-            failed: Some(l1::Stage {
-                step: l1::Step::Config,
-                peer: l1::Peer::Proxy,
-            }),
-            error: Some(why),
-        })
+    resolve_l1_proxy_hop_with(provider_name, target_url, proxy, proxies, |key| {
+        std::env::var(key).ok()
     })
+}
+
+fn resolve_l1_proxy_hop_with(
+    provider_name: &str,
+    target_url: &str,
+    proxy: Option<&str>,
+    proxies: &[tw_config::Proxy],
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<l1::ProxyHop>, Box<L1Result>> {
+    match proxy {
+        // 部署默认（None）与系统代理（system）均与实际出站 reqwest::Client 行为对齐：
+        // 读取当前进程代理环境变量，未配置代理或命中 NO_PROXY 时直接测量直连链路。
+        None | Some(tw_config::SYSTEM) => {
+            resolve_env_proxy_hop(target_url, get_env).map_err(l1_config_fail)
+        }
+        Some(explicit) => {
+            let core_provider = tw_config::Provider {
+                name: provider_name.to_string(),
+                proxy: explicit.to_string(),
+                ..Default::default()
+            };
+            let core_config = tw_config::Config {
+                proxies: proxies.to_vec(),
+                ..Default::default()
+            };
+            l1::hop_for(&core_config, &core_provider).map_err(l1_config_fail)
+        }
+    }
+}
+
+fn invalid_env_proxy_msg(detail: String) -> tw_api::Msg {
+    let text = format!("Invalid system proxy configuration: {detail}");
+    tw_api::Msg {
+        code: "l1.config.invalid_env_proxy".into(),
+        args: std::collections::BTreeMap::from([("detail".into(), detail)]),
+        text,
+    }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn matches_no_proxy(no_proxy: &str, target_host: &str, target_port: Option<u16>) -> bool {
+    for raw in no_proxy.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (host_part, port_part) = if let Some(rest) = entry.strip_prefix('[') {
+            let Some((inside, after)) = rest.split_once(']') else {
+                continue;
+            };
+            let port = after.strip_prefix(':');
+            (inside, port)
+        } else if entry.matches(':').count() == 1 {
+            let (h, p) = entry.split_once(':').unwrap_or((entry, ""));
+            (h, Some(p))
+        } else {
+            (entry, None)
+        };
+        if let Some(port_str) = port_part {
+            let Ok(rule_port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            if target_port != Some(rule_port) {
+                continue;
+            }
+        }
+        let rule_host = host_part.trim_start_matches('.').to_ascii_lowercase();
+        if rule_host.is_empty() {
+            continue;
+        }
+        if target_host == rule_host
+            || (target_host.len() > rule_host.len()
+                && target_host.ends_with(&rule_host)
+                && target_host.as_bytes()[target_host.len() - rule_host.len() - 1] == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_env_proxy_hop(
+    target_url: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<l1::ProxyHop>, tw_api::Msg> {
+    let Ok(parsed_target) = url::Url::parse(target_url) else {
+        return Ok(None);
+    };
+    let target_host = parsed_target
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let target_port = parsed_target.port_or_known_default();
+
+    let non_empty = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            get_env(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    };
+
+    if let Some(no_proxy) = non_empty(&["NO_PROXY", "no_proxy"])
+        && !target_host.is_empty()
+        && matches_no_proxy(&no_proxy, &target_host, target_port)
+    {
+        return Ok(None);
+    }
+
+    let env_keys: &[&str] = if parsed_target.scheme().eq_ignore_ascii_case("https") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let Some(raw_proxy) = non_empty(env_keys) else {
+        return Ok(None);
+    };
+
+    let with_scheme = if raw_proxy.contains("://") {
+        raw_proxy
+    } else {
+        format!("http://{raw_proxy}")
+    };
+    let proxy_url =
+        url::Url::parse(&with_scheme).map_err(|e| invalid_env_proxy_msg(e.to_string()))?;
+    let (kind, default_port) = match proxy_url.scheme() {
+        "http" => (tw_config::ProxyKind::Http, 80),
+        "socks5" => (tw_config::ProxyKind::Socks5, 1080),
+        "socks5h" => (tw_config::ProxyKind::Socks5h, 1080),
+        other => {
+            return Err(invalid_env_proxy_msg(format!(
+                "unsupported proxy scheme `{other}`"
+            )));
+        }
+    };
+    let Some(proxy_host) = proxy_url.host_str() else {
+        return Err(invalid_env_proxy_msg("missing proxy host".into()));
+    };
+    let proxy_port = proxy_url.port().unwrap_or(default_port);
+    let auth = if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        Some((
+            percent_decode_str(proxy_url.username()),
+            percent_decode_str(proxy_url.password().unwrap_or("")),
+        ))
+    } else {
+        None
+    };
+
+    Ok(Some(l1::ProxyHop {
+        kind,
+        addr: format!("{proxy_host}:{proxy_port}"),
+        auth,
+    }))
 }
 
 fn resolve_probe_dialect(m: &ProviderMaterials) -> Dialect {
@@ -494,28 +671,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_l1_proxy_handles_direct_named_and_system() {
+    fn resolve_l1_proxy_handles_direct_named_and_env_system_proxy() {
         let proxies = vec![tw_config::Proxy {
             name: "corp".into(),
             kind: tw_config::ProxyKind::Socks5h,
             addr: "127.0.0.1:1080".into(),
             auth: None,
         }];
+        let no_env = |_: &str| None;
+        let target = "https://api.example.com/v1";
+
+        // 显式直连
         assert!(
-            resolve_l1_proxy_hop("p", Some("direct"), &proxies)
+            resolve_l1_proxy_hop_with("p", target, Some("direct"), &proxies, no_env)
                 .unwrap()
                 .is_none()
         );
-        let hop = resolve_l1_proxy_hop("p", Some("corp"), &proxies)
+
+        // 命名代理
+        let hop = resolve_l1_proxy_hop_with("p", target, Some("corp"), &proxies, no_env)
             .unwrap()
             .expect("应解析出命名代理");
         assert_eq!(hop.addr, "127.0.0.1:1080");
 
-        let sys_err = resolve_l1_proxy_hop("p", None, &proxies).unwrap_err();
-        assert!(!sys_err.ok);
+        // 部署默认（None）与系统代理（system）在未配置环境变量代理时均按直连测速
+        assert!(
+            resolve_l1_proxy_hop_with("p", target, None, &proxies, no_env)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_l1_proxy_hop_with("p", target, Some("system"), &proxies, no_env)
+                .unwrap()
+                .is_none()
+        );
+
+        // 配置 HTTPS_PROXY 环境变量（带认证）时自动解析为 ProxyHop
+        let with_https_proxy = |k: &str| match k {
+            "HTTPS_PROXY" => Some("socks5h://alice:p%40ss@127.0.0.1:7890".into()),
+            _ => None,
+        };
+        let env_hop = resolve_l1_proxy_hop_with("p", target, None, &proxies, with_https_proxy)
+            .unwrap()
+            .expect("应从环境变量解析出代理");
+        assert_eq!(env_hop.kind, tw_config::ProxyKind::Socks5h);
+        assert_eq!(env_hop.addr, "127.0.0.1:7890");
         assert_eq!(
-            sys_err.error.as_ref().map(|m| m.code.as_str()),
-            Some("l1.config.system_proxy")
+            env_hop.auth,
+            Some(("alice".to_string(), "p@ss".to_string()))
+        );
+
+        // 命中 NO_PROXY 时自动绕过环境变量代理走直连
+        let bypassed = |k: &str| match k {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".into()),
+            "NO_PROXY" => Some("localhost, .example.com".into()),
+            _ => None,
+        };
+        assert!(
+            resolve_l1_proxy_hop_with("p", target, None, &proxies, bypassed)
+                .unwrap()
+                .is_none()
+        );
+
+        // 非法代理协议返回明确的配置错误码
+        let bad_scheme = |k: &str| match k {
+            "HTTPS_PROXY" => Some("ftp://127.0.0.1:21".into()),
+            _ => None,
+        };
+        let err = resolve_l1_proxy_hop_with("p", target, Some("system"), &proxies, bad_scheme)
+            .unwrap_err();
+        assert!(!err.ok);
+        assert_eq!(
+            err.error.as_ref().map(|m| m.code.as_str()),
+            Some("l1.config.invalid_env_proxy")
         );
     }
 

@@ -11,6 +11,26 @@ target.
 
 ## [Unreleased]
 
+## [4.5.0] — 2026-12-09
+
+This release upgrades ThinkWatch Core to `v0.103.0`, refines upstream protocol detection and L1 diagnostics, enriches live dashboard user visibility, and localizes Core error codes across all 6 console languages.
+
+### Added
+
+- **ThinkWatch Core `v0.103.0` & security updates**: Upgraded all shared Core crates to `v0.103.0` (adding pricing-table model capability fallbacks and dialect `TargetCapabilities` hints) and updated `serde_json` to `1.0.157`, `serde` to `1.0.230`, and `pin-project-lite` to `0.2.19` for the latest RustSec fixes.
+- **L1 probe environment proxy alignment**: L1 connectivity diagnostics now resolve `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` environment proxies consistently with outbound gateway requests and return structured configuration error codes on invalid proxy settings.
+- **Localized Core diagnostic messages**: Added structured Core error code mapping (`core-msg.ts`) across all 6 console locales with CI parity enforcement in `check-i18n.mjs`.
+- **Dashboard user display names & OpenAPI schemas**: Live log stream and top active users panels now resolve dynamic user display names (with proper empty fallbacks) and expose complete OpenAPI schemas (`ProviderKind`, `TopActiveUserRow`, `TopActiveUsersResponse`).
+
+### Changed
+
+- **Smarter protocol detection & multi-protocol aggregator safety**: `gpt-5+`, `codex`, and `o<N>` reasoning models now prioritize OpenAI Responses during protocol probing; changing a provider's default protocol preserves learned per-route protocols so multi-family aggregators (e.g., Claude + GPT) no longer overwrite each other.
+- **Provider balance & quota snapshots**: Manual status refreshes now persist updated balance and subscription quota snapshots immediately.
+
+### Fixed
+
+- Fixed **Add to Alias** dialog to read existing aliases from the grouped `/api/admin/settings` response shape, along with polish across provider editors, log body rendering, and setup/auth indicators.
+
 ## [4.4.0] — 2026-12-09
 
 This release unifies the admin console's page headers, dynamic filtering experience, and click-to-drill-down analytics workflow across all management and reporting views.

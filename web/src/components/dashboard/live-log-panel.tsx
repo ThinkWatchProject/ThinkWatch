@@ -1,10 +1,7 @@
 /**
- * Live log feed — unified gateway + MCP rows pushed over WS every 4s.
+ * 实时日志面板 — 通过 WebSocket 每 4 秒推送网关与 MCP 的统一聚合流。
  *
- * Each row collapses N raw events into a single `(kind, user_id,
- * subject)` group with a count chip; the panel auto-scrolls newest-
- * first, and an eyebrow pause toggle ([`LiveLogPauseButton`]) freezes
- * the visible list without breaking the upstream stream.
+ * 每行展示折叠后的调用分组与次数角标，按最新活跃时间倒序排列，用户列展示服务端动态解析的当前用户名。
  */
 
 import { memo, useEffect, useRef, useState } from 'react';
@@ -12,10 +9,11 @@ import { useTranslation } from 'react-i18next';
 import { useResetOnChange } from '@/hooks/use-reset-on-change';
 import { Pause, Play } from 'lucide-react';
 
+import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import type { LiveLogRow } from '@/lib/schemas';
 
-import { fmtTime, kindBadgeClass, shortId, statusBadgeClass } from './format';
+import { fmtTime, kindBadgeClass, statusBadgeClass } from './format';
 
 /**
  * Tokens cell with a brief flash when the value grows. The
@@ -91,7 +89,9 @@ const LiveLogRowItem = memo(function LiveLogRowItem({
           {r.kind}
         </span>
       </div>
-      <div className="truncate">{shortId(r.user_id || null, 12)}</div>
+      <div className="truncate font-sans" title={r.user_name || undefined}>
+        {r.user_name || '—'}
+      </div>
       <div className="hidden truncate lg:block">
         {r.subject || '—'}
         {r.count > 1 && (
@@ -141,20 +141,22 @@ export function LiveLogPauseButton({
 }) {
   const { t } = useTranslation();
   return (
-    <button
+    <Button
       type="button"
+      variant={paused ? 'secondary' : 'outline'}
+      size="xs"
       onClick={onToggle}
-      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider transition-colors ${
+      className={
         paused
-          ? 'border-primary/60 bg-primary/10 text-primary'
-          : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
-      }`}
+          ? 'h-5 border-primary/60 bg-primary/10 text-[10px] uppercase tracking-wider text-primary hover:bg-primary/15'
+          : 'h-5 text-[10px] uppercase tracking-wider text-muted-foreground'
+      }
       aria-pressed={paused}
       title={paused ? t('dashboard.resume') : t('dashboard.pause')}
     >
-      {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+      {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
       {paused ? t('dashboard.resume') : t('dashboard.pause')}
-    </button>
+    </Button>
   );
 }
 
@@ -217,14 +219,9 @@ export function LiveLogPanel({
       ) : (
         <ul className="min-h-0 flex-1 overflow-y-auto font-mono text-xs">
           {displayed.map((r, i) => (
-            // Composite key by aggregation tuple, NOT r.id —
-            // `argMax(id)` rotates each time a new event lands in
-            // the group, which would force React to unmount/remount
-            // the row on every tick and cancel any in-flight
-            // animations. Stable identity = animation can detect
-            // "this row's tokens just grew."
+            // 使用服务端生成的聚合分组稳定标识 r.id 作为 key，保持跨 WS 帧的组件实例稳定以正常触发 Token 增长动画。
             <LiveLogRowItem
-              key={`${r.kind}-${r.user_id}-${r.subject}`}
+              key={r.id}
               r={r}
               i={i}
               cols={cols}

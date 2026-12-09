@@ -16,6 +16,7 @@ import {
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import {
@@ -679,42 +680,18 @@ export function BodyViewer({
     <div className="space-y-3 rounded-md border bg-card p-3.5">
       {/* 顶部工具栏：解析 / 报文记录切换 + 方言与采集状态 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label={t('logs.bodies.viewModeLabel')}
-          className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-xs"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'parsed'}
-            onClick={() => selectView('parsed')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors',
-              activeView === 'parsed'
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <MessageSquareText className="h-3.5 w-3.5" />
-            {t('logs.bodies.viewParsed')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'raw'}
-            onClick={() => selectView('raw')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors',
-              activeView === 'raw'
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <FileCode2 className="h-3.5 w-3.5" />
-            {t('logs.bodies.viewRaw')}
-          </button>
-        </div>
+        <Tabs value={activeView} onValueChange={(v) => selectView(v as 'parsed' | 'raw')}>
+          <TabsList aria-label={t('logs.bodies.viewModeLabel')} className="h-7">
+            <TabsTrigger value="parsed" className="px-2.5 text-xs">
+              <MessageSquareText className="size-3.5" />
+              {t('logs.bodies.viewParsed')}
+            </TabsTrigger>
+            <TabsTrigger value="raw" className="px-2.5 text-xs">
+              <FileCode2 className="size-3.5" />
+              {t('logs.bodies.viewRaw')}
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         <div className="flex flex-wrap items-center gap-2">
           {parsedGateway?.dialect && (
