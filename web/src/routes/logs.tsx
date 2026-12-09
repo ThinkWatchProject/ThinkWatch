@@ -13,6 +13,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Search, FileText, ChevronDown, ChevronRight, Plus, Minus, X, BarChart3 } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { api, hasPermission } from '@/lib/api';
@@ -20,6 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { DateTimeRangePicker } from '@/components/ui/datetime-picker';
 import { Pagination, PaginationContent, PaginationItem, PaginationNext, PaginationPrevious } from '@/components/ui/pagination';
+import { PageHeader } from '@/components/layout/page-header';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -587,8 +589,17 @@ export function UnifiedLogsPage() {
     () => setExpandedRow(null),
   );
 
+  const [bodyPopoverOpen, setBodyPopoverOpen] = useState(false);
+
   const handleSearch = () => {
+    setBodyPopoverOpen(false);
     updateSearch({ q: searchInput, body_q: bodySearchInput, page: 0 });
+  };
+
+  const clearBodySearch = () => {
+    setBodySearchInput('');
+    setBodyPopoverOpen(false);
+    updateSearch({ body_q: '', page: 0 });
   };
 
   /**
@@ -664,26 +675,27 @@ export function UnifiedLogsPage() {
     app: 'level:error target:auth',
   };
 
-  // Count chips so we can tell the user explicitly when nothing is
-  // narrowing the result set — silent "0 chips" + a non-empty results
-  // table is the exact failure mode that triggered this fix.
+  const canSearchBodies =
+    (category === 'gateway' || category === 'mcp') && hasPermission('logs:read_bodies');
   const parsedActive = parseQuery(searchInput);
   const activeFilterCount =
     Object.keys(parsedActive.params).filter((k) => k !== 'q').length +
     parsedActive.excludes.length +
-    (parsedActive.params.q ? 1 : 0);
+    (parsedActive.params.q ? 1 : 0) +
+    (canSearchBodies && activeBodyQuery.trim() ? 1 : 0);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <div className="mb-4">
-        <h1 className="text-2xl font-semibold tracking-tight">{t('unifiedLogs.title', 'Logs')}</h1>
-        <p className="text-muted-foreground">{t('unifiedLogs.subtitle', 'Unified log explorer')}</p>
-      </div>
+      <PageHeader
+        title={t('unifiedLogs.title', 'Logs')}
+        description={t('unifiedLogs.subtitle', 'Unified log explorer')}
+        className="mb-4"
+      />
 
-      <div className="flex gap-2 items-center mb-4">
+      {/* 第一行：类别 + 主搜索框 + 时间范围 + 搜索按钮（避免正文搜索挤压输入宽度） */}
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <Select value={category} onValueChange={handleCategoryChange}>
           <SelectTrigger className="w-40 shrink-0">
-            {/* Show only the short label in the closed trigger */}
             <span className="truncate">{t(`unifiedLogs.${category}`)}</span>
           </SelectTrigger>
           <SelectContent className="max-w-sm">
@@ -699,29 +711,16 @@ export function UnifiedLogsPage() {
             ))}
           </SelectContent>
         </Select>
-        <Input
-          placeholder={t('logs.searchPlaceholder', 'Search…')}
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-          className="flex-1 font-mono text-sm"
-        />
-        {(category === 'gateway' || category === 'mcp') && hasPermission('logs:read_bodies') && (
-          // Body substring search — only renders for gateway/mcp
-          // (only categories with body columns) AND only for users
-          // with `logs:read_bodies` (server-side enforcement is the
-          // authority; this just prevents UI noise). Server silently
-          // ignores `body_q` for users without the perm, so the URL
-          // stays safe even if shared across sessions.
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input
-            placeholder={t('logs.bodies.searchPlaceholder')}
-            title={t('logs.bodies.searchHint')}
-            value={bodySearchInput}
-            onChange={(e) => setBodySearchInput(e.target.value)}
+            placeholder={t('logs.searchPlaceholder', 'Search…')}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-            className="flex-1 font-mono text-sm"
+            className="pl-8 font-mono text-sm"
           />
-        )}
+        </div>
         <DateTimeRangePicker
           className="shrink-0"
           from={from}
@@ -730,32 +729,98 @@ export function UnifiedLogsPage() {
           onToChange={setTo}
         />
         <Button onClick={handleSearch} className="shrink-0">
-          <Search className="h-4 w-4 mr-1" />
+          <Search className="h-4 w-4" />
           {t('common.search')}
         </Button>
       </div>
 
-      <div className="-mt-1 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-        <span>{t('logs.utcNotice')}</span>
-        <span className="opacity-70">
-          {t('logs.syntaxHintLabel', 'Try')}: <code className="font-mono">{syntaxHints[category]}</code>
-        </span>
+      {/* 第二行：正文搜索 Chip + 命中计数 + 语法示例 + UTC 提示 */}
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {canSearchBodies && (
+          <Popover open={bodyPopoverOpen} onOpenChange={setBodyPopoverOpen}>
+            {activeBodyQuery.trim() ? (
+              <div
+                className="inline-flex h-7 items-center rounded-md border bg-muted/40 text-xs shadow-xs"
+                title={t('logs.bodies.searchHint')}
+              >
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="inline-flex h-full items-center gap-1.5 rounded-l-md px-2 text-left transition-colors hover:bg-accent/60"
+                  >
+                    <FileText className="h-3 w-3 shrink-0 text-muted-foreground" />
+                    <span className="text-muted-foreground">{t('logs.bodies.chipLabel')}</span>
+                    <span className="text-muted-foreground/60">=</span>
+                    <span className="max-w-[160px] truncate font-mono font-medium text-foreground">
+                      {activeBodyQuery}
+                    </span>
+                  </button>
+                </PopoverTrigger>
+                <button
+                  type="button"
+                  onClick={clearBodySearch}
+                  aria-label={t('logs.bodies.clearSearch')}
+                  className="inline-flex h-full items-center rounded-r-md border-l border-border/60 px-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ) : (
+              <PopoverTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1.5 border-dashed px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                  title={t('logs.bodies.searchHint')}
+                >
+                  <FileText className="h-3 w-3" />
+                  {t('logs.bodies.searchButton')}
+                </Button>
+              </PopoverTrigger>
+            )}
+            <PopoverContent align="start" className="w-80 space-y-2 p-3">
+              <div className="text-xs font-medium">{t('logs.bodies.searchButton')}</div>
+              <p className="text-[11px] text-muted-foreground">{t('logs.bodies.searchHint')}</p>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  autoFocus
+                  placeholder={t('logs.bodies.searchPlaceholder')}
+                  value={bodySearchInput}
+                  onChange={(e) => setBodySearchInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSearch();
+                    }
+                  }}
+                  className="h-8 flex-1 font-mono text-xs"
+                />
+                <Button size="sm" className="h-8" onClick={handleSearch}>
+                  {t('common.search')}
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        )}
+
         {activeFilterCount === 0 ? (
-          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
             {t('logs.noFilterShowingAll', 'No filter — showing all logs')}
             {total > 0 && ` · ${total.toLocaleString()} ${t('logs.totalCountSuffix', 'results')}`}
           </span>
         ) : (
-          // When filters ARE active, surface a one-line summary so the
-          // user can confirm "yes, my filter applied, and it matched N
-          // out of the time window" without scrolling to the pagination.
-          <span className="rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
+          <span className="rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
             {t('logs.filterSummary', {
               count: activeFilterCount,
               matches: total.toLocaleString(),
             })}
           </span>
         )}
+
+        <span className="text-[11px] opacity-75">
+          {t('logs.syntaxHintLabel', 'Try')}: <code className="font-mono">{syntaxHints[category]}</code>
+        </span>
+        <span className="ml-auto text-[11px]">{t('logs.utcNotice')}</span>
       </div>
 
       <QueryTokenChips input={searchInput} onChange={setSearchInput} />

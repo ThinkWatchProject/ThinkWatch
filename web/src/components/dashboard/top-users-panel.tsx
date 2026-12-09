@@ -47,9 +47,11 @@ export function TopUsersTotalBadge({
 export function TopUsersPanel({
   data,
   locale,
+  onSelectUser,
 }: {
   data: TopActiveUsersResponse | null;
   locale: string;
+  onSelectUser?: (user: TopActiveUser) => void;
 }) {
   const { t } = useTranslation();
   const users = data?.users ?? null;
@@ -95,7 +97,13 @@ export function TopUsersPanel({
           aria-label={t('dashboard.activeUsersEyebrow')}
         >
           {users.map((u, i) => (
-            <TopUserRow key={u.user_id} rank={i + 1} user={u} locale={locale} />
+            <TopUserRow
+              key={u.user_id}
+              rank={i + 1}
+              user={u}
+              locale={locale}
+              onSelectUser={onSelectUser}
+            />
           ))}
         </ul>
       )}
@@ -116,27 +124,32 @@ const TopUserRow = memo(
     rank,
     user,
     locale,
+    onSelectUser,
   }: {
     rank: number;
     user: TopActiveUser;
     locale: string;
+    onSelectUser?: (user: TopActiveUser) => void;
   }) {
-    // Email present → primary label is email, secondary is short user_id.
-    // Email blank (pre-email-column rows / anonymous) → fall back to the
-    // user_id so the row never reads as "user with no name."
     const label = user.user_email || user.user_id;
     const subLabel = user.user_email ? user.user_id.slice(0, 8) : null;
-    // Three right-aligned numbers — labels live in the sticky header
-    // up top so the rows themselves stay scannable. Zero values dim so
-    // operators can tell "MCP-only" callers from "API-only" at a glance
-    // without reading every digit.
     return (
-      <li className="flex items-center gap-2.5 px-3 py-1.5 text-xs">
+      <li className="flex items-center gap-2.5 px-3 py-1.5 text-xs hover:bg-muted/30">
         <span className="w-4 shrink-0 text-right font-mono tabular-nums text-[10px] text-muted-foreground">
           {rank}
         </span>
         <div className="flex min-w-0 flex-1 flex-col leading-tight">
-          <span className="truncate font-mono">{label}</span>
+          {onSelectUser ? (
+            <button
+              type="button"
+              onClick={() => onSelectUser(user)}
+              className="truncate text-left font-mono underline-offset-4 hover:text-primary hover:underline"
+            >
+              {label}
+            </button>
+          ) : (
+            <span className="truncate font-mono">{label}</span>
+          )}
           {subLabel && (
             <span className="truncate text-[10px] text-muted-foreground">{subLabel}</span>
           )}
@@ -150,6 +163,7 @@ const TopUserRow = memo(
   (prev, next) =>
     prev.rank === next.rank &&
     prev.locale === next.locale &&
+    prev.onSelectUser === next.onSelectUser &&
     prev.user.user_id === next.user.user_id &&
     prev.user.user_email === next.user.user_email &&
     prev.user.request_count === next.user.request_count &&

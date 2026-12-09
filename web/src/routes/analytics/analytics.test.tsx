@@ -2,7 +2,6 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithQueryClient } from '@/test/render';
-import { ApiKeyFilter } from '@/components/filters/api-key-filter';
 import type { AnalyticsKeyOption } from '@/hooks/use-analytics-keys';
 import { UsagePage } from './usage';
 import { CostsPage } from './costs';
@@ -53,36 +52,23 @@ const SAMPLE_KEYS: AnalyticsKeyOption[] = [
   },
 ];
 
+const SAMPLE_FILTERS = {
+  models: ['gpt-5', 'claude-4'],
+  providers: ['openai', 'anthropic'],
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockSearch = {};
 });
 
-describe('ApiKeyFilter', () => {
-  it('支持按名称或前缀搜索并选择指定 API 密钥', async () => {
-    const onChange = vi.fn();
+describe('UsagePage 动态筛选与点击下钻', () => {
+  it('将 URL 中的 api_key_id、model、provider 与 range 透传给用量与统计接口，并支持点击模型快速过滤', async () => {
     const user = userEvent.setup();
-    renderWithQueryClient(
-      <ApiKeyFilter keys={SAMPLE_KEYS} value="" onChange={onChange} />,
-    );
-
-    await user.click(screen.getByRole('combobox'));
-    const searchInput = screen.getByRole('textbox');
-    await user.type(searchInput, 'codex');
-
-    expect(screen.getByText('codex')).toBeInTheDocument();
-    expect(screen.queryByText('legacy-bot')).not.toBeInTheDocument();
-
-    await user.click(screen.getByText('codex'));
-    expect(onChange).toHaveBeenCalledWith(SAMPLE_KEYS[0].id);
-  });
-});
-
-describe('UsagePage 按 API 密钥深链筛选', () => {
-  it('将 URL 中的 api_key_id 与 range 透传给用量与统计接口', async () => {
-    mockSearch = { api_key_id: SAMPLE_KEYS[0].id, range: '7d' };
+    mockSearch = { api_key_id: SAMPLE_KEYS[0].id, provider: 'openai', range: '7d' };
     mockApi.mockImplementation(async (url: string) => {
       if (url.startsWith('/api/analytics/keys')) return SAMPLE_KEYS;
+      if (url.startsWith('/api/analytics/filters')) return SAMPLE_FILTERS;
       if (url.startsWith('/api/analytics/usage/stats')) {
         return { total_tokens: 12345, total_requests: 9 };
       }
@@ -104,25 +90,41 @@ describe('UsagePage 按 API 密钥深链筛选', () => {
     renderWithQueryClient(<UsagePage />);
 
     await waitFor(() => {
-      expect(screen.getByText('gpt-5')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'gpt-5' })).toBeInTheDocument();
     });
 
     const calledUrls = mockApi.mock.calls.map(([u]) => String(u));
     expect(calledUrls).toContain(
-      `/api/analytics/usage?api_key_id=${SAMPLE_KEYS[0].id}&range=7d`,
+      `/api/analytics/usage?api_key_id=${SAMPLE_KEYS[0].id}&provider=openai&range=7d`,
     );
     expect(calledUrls).toContain(
-      `/api/analytics/usage/stats?api_key_id=${SAMPLE_KEYS[0].id}&range=7d`,
+      `/api/analytics/usage/stats?api_key_id=${SAMPLE_KEYS[0].id}&provider=openai&range=7d`,
     );
     expect(screen.getAllByText('$0.1234').length).toBeGreaterThanOrEqual(2);
+
+    // 点击明细表中的模型，添加 model 筛选 Chip
+    await user.click(screen.getByRole('button', { name: 'gpt-5' }));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: '/analytics/usage',
+        search: expect.objectContaining({
+          api_key_id: SAMPLE_KEYS[0].id,
+          provider: 'openai',
+          model: 'gpt-5',
+          range: '7d',
+        }),
+      }),
+    );
   });
 });
 
-describe('CostsPage 支持 api_key 维度与密钥筛选', () => {
-  it('按 group_by=api_key 与 api_key_id 查询并展示密钥费用行', async () => {
-    mockSearch = { api_key_id: SAMPLE_KEYS[0].id, group_by: 'api_key', range: '30d' };
+describe('CostsPage 动态筛选与点击下钻', () => {
+  it('按 group_by=api_key 与多维筛选查询，点击密钥行自动下钻到该密钥的模型成本拆解', async () => {
+    const user = userEvent.setup();
+    mockSearch = { group_by: 'api_key', range: '30d' };
     mockApi.mockImplementation(async (url: string) => {
       if (url.startsWith('/api/analytics/keys')) return SAMPLE_KEYS;
+      if (url.startsWith('/api/analytics/filters')) return SAMPLE_FILTERS;
       if (url.startsWith('/api/analytics/costs/stats')) {
         return { total_cost_mtd: '4.50', total_cost: '4.50', budget_usage_pct: null };
       }
@@ -131,13 +133,19 @@ describe('CostsPage 支持 api_key 维度与密钥筛选', () => {
           items: [
             {
               dimensions: { api_key: 'codex (tw-a91f…)' },
+              dimension_ids: { api_key: SAMPLE_KEYS[0].id },
               request_count: 15,
               input_tokens: 8000,
               output_tokens: 1500,
               total_cost: '4.5000',
             },
           ],
-          total: { request_count: 15, input_tokens: 8000, output_tokens: 1500, total_cost: '4.5000' },
+          total: {
+            request_count: 15,
+            input_tokens: 8000,
+            output_tokens: 1500,
+            total_cost: '4.5000',
+          },
         };
       }
       return [];
@@ -145,16 +153,18 @@ describe('CostsPage 支持 api_key 维度与密钥筛选', () => {
 
     renderWithQueryClient(<CostsPage />);
 
-    await waitFor(() => {
-      expect(screen.getAllByText('codex (tw-a91f…)').length).toBeGreaterThanOrEqual(2);
-    });
+    const drillBtn = await screen.findByRole('button', { name: 'codex (tw-a91f…)' });
+    await user.click(drillBtn);
 
-    const calledUrls = mockApi.mock.calls.map(([u]) => String(u));
-    expect(calledUrls).toContain(
-      `/api/analytics/costs?api_key_id=${SAMPLE_KEYS[0].id}&group_by=api_key&range=30d`,
-    );
-    expect(calledUrls).toContain(
-      `/api/analytics/costs/stats?api_key_id=${SAMPLE_KEYS[0].id}&range=30d&compare=true`,
+    // 默认按 api_key 维度点击后，加上 api_key_id 并切回默认 model 维度（URL 省略 group_by）
+    expect(mockNavigate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: '/analytics/costs',
+        search: {
+          api_key_id: SAMPLE_KEYS[0].id,
+          range: '30d',
+        },
+      }),
     );
   });
 });

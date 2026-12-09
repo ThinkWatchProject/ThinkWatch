@@ -31,6 +31,12 @@ pub struct RangeQuery {
     /// 可选的 API 密钥筛选条件（后端按密钥 lineage_id 做轮换透明聚合，并与用户/团队权限取交集）。
     #[serde(default)]
     pub api_key_id: Option<uuid::Uuid>,
+    /// 可选的模型 ID 精确筛选条件。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 可选的供应商名称精确筛选条件。
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -92,6 +92,7 @@ function ProviderRowImpl({
   downLabel,
   noTrafficTooltip,
   successRateTooltipFormat,
+  onSelectProvider,
 }: {
   row: ProviderHealth;
   healthyLabel: string;
@@ -99,6 +100,7 @@ function ProviderRowImpl({
   downLabel: string;
   noTrafficTooltip: string;
   successRateTooltipFormat: (rate: number) => string;
+  onSelectProvider?: (provider: ProviderHealth) => void;
 }) {
   const cbReal = row.cb_state || '';
   // success_rate may be null (no traffic in the window). When it is,
@@ -121,11 +123,22 @@ function ProviderRowImpl({
   // probably one-off 429s buried in noise. Null (no traffic) skips
   // the badge entirely.
   const throttled = row.throttled_rate !== null && row.throttled_rate >= 5;
+  const clickable = Boolean(onSelectProvider && row.kind === 'ai');
   return (
     <li className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted/30">
       <ServiceLogo service={row.provider} className="shrink-0" />
       <div className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate font-mono">{row.provider}</span>
+        {clickable ? (
+          <button
+            type="button"
+            onClick={() => onSelectProvider?.(row)}
+            className="truncate text-left font-mono underline-offset-4 hover:text-primary hover:underline"
+          >
+            {row.provider}
+          </button>
+        ) : (
+          <span className="truncate font-mono">{row.provider}</span>
+        )}
         <span className="truncate text-[10px] uppercase tracking-wide text-muted-foreground">
           {row.kind} · {row.requests.toLocaleString()} req · {latency}ms
         </span>
@@ -167,6 +180,7 @@ const ProviderRow = memo(ProviderRowImpl, (prev, next) => {
   // memoizes it across renders so a stable reference means stable
   // output for a given input.
   if (prev.successRateTooltipFormat !== next.successRateTooltipFormat) return false;
+  if (prev.onSelectProvider !== next.onSelectProvider) return false;
   const a = prev.row;
   const b = next.row;
   return (
@@ -180,7 +194,13 @@ const ProviderRow = memo(ProviderRowImpl, (prev, next) => {
   );
 });
 
-export function ProviderHealthPanel({ rows }: { rows: ProviderHealth[] | null }) {
+export function ProviderHealthPanel({
+  rows,
+  onSelectProvider,
+}: {
+  rows: ProviderHealth[] | null;
+  onSelectProvider?: (provider: ProviderHealth) => void;
+}) {
   const { t } = useTranslation();
   // Resolve labels once per render; ProviderRow is memoized by prop
   // identity so passing strings (not function references) keeps the row
@@ -220,6 +240,7 @@ export function ProviderHealthPanel({ rows }: { rows: ProviderHealth[] | null })
               downLabel={downLabel}
               noTrafficTooltip={noTrafficTooltip}
               successRateTooltipFormat={successRateTooltipFormat}
+              onSelectProvider={onSelectProvider}
             />
           ))}
         </ul>
