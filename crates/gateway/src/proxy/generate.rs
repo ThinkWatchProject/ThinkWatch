@@ -2649,39 +2649,45 @@ data: [DONE]
 
     #[test]
     fn cross_dialect_conversion_respects_pricing_table_capabilities() {
-        // 价目表声明 `supports_sampling_params: false` 时，跨方言转换应自动剥离采样参数。
-        let chat = outbound(
-            CHAT,
-            "/v1/chat/completions",
-            serde_json::json!({
-                "model": "m",
-                "temperature": 0.7,
-                "top_p": 0.9,
-                "messages": [{"role": "user", "content": "hi"}]
-            }),
-            None,
-        );
-        let wire = chat
-            .address(
-                UpstreamProtocol::AnthropicMessages,
-                "anthropic.claude-opus-4-7",
-                true,
-            )
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        let sent: Value = serde_json::from_slice(&wire.body).unwrap();
-        assert!(sent.get("temperature").is_none(), "{sent}");
-        assert!(sent.get("top_p").is_none(), "{sent}");
+        let sample = br#"{
+            "test-no-sampling": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "supports_sampling_params": false
+            },
+            "test-no-cache": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "supports_prompt_caching": false
+            }
+        }"#;
+        crate::proxy::model_discovery::with_test_price_book(sample, || {
+            // 价目表声明 `supports_sampling_params: false` 时，跨方言转换应自动剥离采样参数。
+            let chat = outbound(
+                CHAT,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "m",
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                None,
+            );
+            let wire = chat
+                .address(UpstreamProtocol::AnthropicMessages, "test-no-sampling", true)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let sent: Value = serde_json::from_slice(&wire.body).unwrap();
+            assert!(sent.get("temperature").is_none(), "{sent}");
+            assert!(sent.get("top_p").is_none(), "{sent}");
 
-        // 价目表声明 `supports_prompt_caching: false` 时，不自动注入缓存断点。
-        let no_cache_wire = chat
-            .address(
-                UpstreamProtocol::AnthropicMessages,
-                "anthropic.claude-mythos-preview",
-                true,
-            )
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        let no_cache_body = String::from_utf8(no_cache_wire.body).unwrap();
-        assert!(!no_cache_wire.auto_cache);
-        assert!(!no_cache_body.contains("cache_control"), "{no_cache_body}");
+            // 价目表声明 `supports_prompt_caching: false` 时，不自动注入缓存断点。
+            let no_cache_wire = chat
+                .address(UpstreamProtocol::AnthropicMessages, "test-no-cache", true)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let no_cache_body = String::from_utf8(no_cache_wire.body).unwrap();
+            assert!(!no_cache_wire.auto_cache);
+            assert!(!no_cache_body.contains("cache_control"), "{no_cache_body}");
+        });
     }
 }
