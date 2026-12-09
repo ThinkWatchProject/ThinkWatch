@@ -52,7 +52,6 @@
     "copied": "복사됨!",
     "done": "완료",
     "edit": "편집",
-    "all": "전체",
     "none": "없음",
     "selectAll": "전체 선택",
     "clearAll": "지우기",
@@ -873,7 +872,10 @@
       "limits": "한도"
     },
     "viewUsage": "사용량 보기",
-    "viewLogs": "로그 보기"
+    "viewLogs": "로그 보기",
+    "searchPlaceholder": "키 이름, 접두사 또는 비용 센터 검색…",
+    "usage30d": "최근 30일 사용량",
+    "usageRequests": "{{count}}회"
   },
   "models": {
     "upstreamRefuses": "업스트림 거부",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "1시간 캐시 쓰기 ×"
     },
     "status": {
-      "all": "모든 모델",
       "active": "활성",
       "disabled": "비활성",
       "unrouted": "미라우팅"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "MCP 도구",
     "subtitle": "MCP 서버에서 사용 가능한 도구 탐색",
-    "allServers": "모든 서버",
     "noTools": "탐색된 도구가 아직 없습니다.",
     "noToolsHint": "서버에서 \"도구 탐색\"을 실행하여 이 목록을 채우세요.",
     "noDescription": "설명 없음",
@@ -1398,17 +1398,20 @@
     "assignedAt": "할당 일시"
   },
   "analytics": {
-    "teamFilter": "팀",
-    "allTeams": "모든 팀",
-    "apiKeyFilter": "API 키",
-    "allApiKeys": "모든 API 키",
-    "clearApiKey": "API 키 필터 지우기",
     "searchApiKeys": "이름, 접두사 또는 이메일로 검색…",
     "noMatchingApiKeys": "일치하는 API 키가 없습니다",
     "inactiveKeyTag": "비활성",
-    "filteredByKey": "선택된 API 키:",
     "viewKeyCosts": "비용 내역 보기",
-    "viewKeyLogs": "게이트웨이 로그 보기"
+    "viewKeyLogs": "게이트웨이 로그 보기",
+    "filterField": {
+      "apiKey": "API 키",
+      "team": "팀",
+      "model": "모델",
+      "provider": "공급자"
+    },
+    "searchModels": "모델 검색…",
+    "searchProviders": "공급자 검색…",
+    "viewKeyUsage": "사용량 내역 보기"
   },
   "analyticsUsage": {
     "title": "사용량 분석",
@@ -1423,7 +1426,8 @@
     "inputTokens": "입력 토큰",
     "outputTokens": "출력 토큰",
     "totalCost": "총 비용",
-    "noUsage": "사용 가능한 사용량 데이터가 아직 없습니다."
+    "noUsage": "사용 가능한 사용량 데이터가 아직 없습니다.",
+    "clickToFilterModel": "클릭하여 이 모델로 필터링"
   },
   "analyticsCosts": {
     "title": "비용 분석",
@@ -1462,7 +1466,8 @@
       "deltaUp": "직전 기간 대비 {{pct}}% 증가",
       "deltaDown": "직전 기간 대비 {{pct}}% 감소",
       "noPrior": "직전 기간 데이터 없음"
-    }
+    },
+    "clickToDrillDown": "클릭하여 필터링 및 드릴다운"
   },
   "limits": {
     "title": "속도 제한 및 예산",
@@ -2216,7 +2221,10 @@
       "imagePart": "이미지",
       "charCount": "{{count}}자",
       "expandText": "전체 펼치기 ({{chars}}자)",
-      "collapseText": "접기"
+      "collapseText": "접기",
+      "searchButton": "본문 검색",
+      "chipLabel": "본문",
+      "clearSearch": "본문 검색 지우기"
     },
     "col": {
       "time": "시간",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "맞춤형"
     }
+  },
+  "filters": {
+    "filter": "필터",
+    "addFilter": "필터 추가",
+    "chooseField": "필터 기준",
+    "searchOptions": "옵션 검색…",
+    "noOptions": "일치하는 옵션이 없습니다",
+    "backToFields": "필드 목록으로 돌아가기",
+    "removeField": "{{field}} 필터 제거",
+    "clearAll": "초기화",
+    "clearSearch": "검색 지우기"
   }
 }

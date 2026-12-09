@@ -12,6 +12,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
+import { FilterBar, type FilterField } from '@/components/filters/filter-bar';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { RoleWizard } from '@/components/roles/RoleWizard';
 import { useRoleForm, fromRoleResponse, emptyRoleForm, buildRolePayload } from '@/components/roles/useRoleForm';
@@ -45,7 +47,6 @@ function PolicyEditorFallback() {
   return <Skeleton className="h-[380px] w-full rounded-md" />;
 }
 import { toast } from 'sonner';
-import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
@@ -77,7 +78,6 @@ import {
   Plus,
   Pencil,
   Trash2,
-  Search,
   AlertTriangle,
   Lock,
   Download,
@@ -757,28 +757,52 @@ export function RolesPage() {
     }
   };
 
+  const roleFilterFields = useMemo<FilterField[]>(() => {
+    const systemCount = roles.filter((r) => r.is_system).length;
+    const customCount = roles.filter((r) => !r.is_system).length;
+    return [
+      {
+        key: 'kind',
+        label: t('roles.filterByKind'),
+        icon: <Shield className="h-3.5 w-3.5" />,
+        value: filter === 'all' ? '' : filter,
+        onChange: (val) => setFilter((val || 'all') as 'all' | 'system' | 'custom'),
+        options: [
+          {
+            value: 'system',
+            label: t('roles.systemRoles'),
+            badge: String(systemCount),
+          },
+          {
+            value: 'custom',
+            label: t('roles.customRoles'),
+            badge: String(customCount),
+          },
+        ],
+      },
+    ];
+  }, [filter, roles, t]);
+
   // ------------------------------------------------------------------
   // Render
   // ------------------------------------------------------------------
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('roles.title')}</h1>
-          <p className="text-muted-foreground">{t('roles.subtitle')}</p>
-        </div>
-        <div className="flex items-center gap-2">
+      <PageHeader
+        title={t('roles.title')}
+        description={t('roles.subtitle')}
+        actions={
+          <>
           {/* Export every CUSTOM role to a JSON file. System roles are
               skipped because they're seeded by the migration anyway and
               re-importing them would just collide on the unique name. */}
           <Button
             variant="outline"
-            size="sm"
             onClick={() => exportRoles(roles)}
             disabled={roles.filter((r) => !r.is_system).length === 0}
           >
-            <Download className="mr-1 h-3.5 w-3.5" />
+            <Download className="h-4 w-4" />
             {t('roles.exportAll')}
           </Button>
           {/* Hidden file input + visible button. Imported file is
@@ -798,11 +822,10 @@ export function RolesPage() {
           />
           <Button
             variant="outline"
-            size="sm"
             onClick={() => importInputRef.current?.click()}
             disabled={importing || !hasPermission('roles:create')}
           >
-            <Upload className="mr-1 h-3.5 w-3.5" />
+            <Upload className="h-4 w-4" />
             {importing ? t('common.loading') : t('roles.importRoles')}
           </Button>
         <Dialog
@@ -814,7 +837,7 @@ export function RolesPage() {
         >
           <DialogTrigger asChild>
             <Button disabled={!hasPermission('roles:create')}>
-              <Plus className="mr-2 h-4 w-4" />
+              <Plus className="h-4 w-4" />
               {t('roles.addRole')}
             </Button>
           </DialogTrigger>
@@ -946,22 +969,19 @@ export function RolesPage() {
             />
           </DialogContent>
         </Dialog>
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {/* Filters */}
-      <div className="flex items-center gap-2">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('roles.searchPlaceholder')}
-            className="pl-8"
-          />
-        </div>
-        <RoleKindTabs value={filter} onChange={setFilter} counts={countsByKind(roles)} />
-      </div>
+      <FilterBar
+        search={{
+          value: search,
+          onChange: setSearch,
+          placeholder: t('roles.searchPlaceholder'),
+          className: 'max-w-sm sm:w-72',
+        }}
+        fields={roleFilterFields}
+      />
 
       {/* Unified table */}
       <Card className="flex flex-col min-h-0 flex-1 gap-0 py-0">
@@ -1528,60 +1548,6 @@ export function RolesPage() {
 // ----------------------------------------------------------------------------
 // Sub-components
 // ----------------------------------------------------------------------------
-
-function countsByKind(roles: RoleResponse[]) {
-  return {
-    all: roles.length,
-    system: roles.filter((r) => r.is_system).length,
-    custom: roles.filter((r) => !r.is_system).length,
-  };
-}
-
-function RoleKindTabs({
-  value,
-  onChange,
-  counts,
-}: {
-  value: 'all' | 'system' | 'custom';
-  onChange: (v: 'all' | 'system' | 'custom') => void;
-  counts: { all: number; system: number; custom: number };
-}) {
-  const { t } = useTranslation();
-  const tabs: { key: 'all' | 'system' | 'custom'; label: string }[] = [
-    { key: 'all', label: t('common.all') },
-    { key: 'system', label: t('roles.systemRoles') },
-    { key: 'custom', label: t('roles.customRoles') },
-  ];
-  return (
-    <div
-      role="tablist"
-      aria-label={t('roles.filterByKind')}
-      className="flex items-center gap-px rounded-md border bg-muted/40 p-px text-xs"
-    >
-      {tabs.map((tab) => {
-        const active = value === tab.key;
-        return (
-          <button
-            key={tab.key}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            tabIndex={active ? 0 : -1}
-            onClick={() => onChange(tab.key)}
-            className={`rounded px-2 py-1 transition-colors ${
-              active
-                ? 'bg-background text-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {tab.label}
-            <span className="ml-1.5 tabular-nums opacity-60">{counts[tab.key]}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 function hasDangerous(selected: Set<string>, dangerous: Set<string>): boolean {
   for (const key of selected) if (dangerous.has(key)) return true;

@@ -5,7 +5,8 @@ use crate::handlers::{
     access_logs::{AccessLogEntry, AccessLogsResponse},
     admin::{SuperAdminIds, UpdateSettingsRequest},
     analytics::{
-        AnalyticsKeyOption, CostBreakdown, CostItem, CostStats, CostTotals, UsageRow, UsageStats,
+        AnalyticsFilterOptions, AnalyticsKeyOption, ApiKeyUsageSummary, CostBreakdown, CostItem,
+        CostStats, CostTotals, UsageRow, UsageStats,
     },
     api_keys::{ForceRevokeRequest, PolicyScopeResponse, UpdateKeyRequest},
     app_logs::{AppLogEntryResponse, AppLogsResponse},
@@ -180,6 +181,8 @@ use crate::services::team_repository::Team;
         crate::handlers::user_limits::reset_user_counter,
         // Analytics
         crate::handlers::analytics::list_analytics_keys,
+        crate::handlers::analytics::list_key_usage_summary,
+        crate::handlers::analytics::list_analytics_filters,
         crate::handlers::analytics::get_usage_stats,
         crate::handlers::analytics::get_usage,
         crate::handlers::analytics::get_cost_stats,
@@ -253,7 +256,7 @@ use crate::services::team_repository::Team;
             LimitsDashboard, EffectiveRule, EffectiveCap, UsageDay, LimitsAuditEvent,
             ResetCounterRequest, ResetCounterResponse,
             // Analytics
-            AnalyticsKeyOption, UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
+            AnalyticsKeyOption, ApiKeyUsageSummary, AnalyticsFilterOptions, UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
             // Dashboard
             DashboardStats, ProviderHealth, RpmBucket, LiveLogRow, DashboardLive, WsTicketResponse,
             DashboardLayout,

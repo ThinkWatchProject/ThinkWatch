@@ -48,6 +48,8 @@ const DEFAULT_PRESET: ApiKeyPreset = { name: '', surfaces: ['ai_gateway', 'mcp_g
 
 export interface ApiKey {
   id: string;
+  /** 轮换透明谱系标识，供密钥列表精确关联近 30 天用量汇总。 */
+  lineage_id?: string;
   name: string;
   key_prefix: string;
   user_id: string | null;

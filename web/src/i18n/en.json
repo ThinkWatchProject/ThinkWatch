@@ -52,7 +52,6 @@
     "copied": "Copied!",
     "done": "Done",
     "edit": "Edit",
-    "all": "All",
     "none": "None",
     "selectAll": "Select all",
     "clearAll": "Clear",
@@ -873,7 +872,10 @@
       "limits": "Limits"
     },
     "viewUsage": "View usage",
-    "viewLogs": "View logs"
+    "viewLogs": "View logs",
+    "searchPlaceholder": "Search keys…",
+    "usage30d": "30d Usage",
+    "usageRequests": "{{count}} req"
   },
   "models": {
     "upstreamRefuses": "upstream refuses",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "1h cache write ×"
     },
     "status": {
-      "all": "All models",
       "active": "Active",
       "disabled": "Disabled",
       "unrouted": "Unrouted"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "MCP Tools",
     "subtitle": "Browse tools available from MCP servers",
-    "allServers": "All servers",
     "noTools": "No tools discovered yet.",
     "noToolsHint": "Use \"Discover Tools\" on a server to populate this list.",
     "noDescription": "No description",
@@ -1398,17 +1398,20 @@
     "assignedAt": "Assigned"
   },
   "analytics": {
-    "teamFilter": "Team",
-    "allTeams": "All Teams",
-    "apiKeyFilter": "API Key",
-    "allApiKeys": "All API keys",
-    "clearApiKey": "Clear API key filter",
     "searchApiKeys": "Search by name, prefix, or email…",
     "noMatchingApiKeys": "No matching API keys",
     "inactiveKeyTag": "Inactive",
-    "filteredByKey": "Filtered by API key:",
     "viewKeyCosts": "View cost breakdown",
-    "viewKeyLogs": "View gateway logs"
+    "viewKeyLogs": "View gateway logs",
+    "filterField": {
+      "apiKey": "API Key",
+      "team": "Team",
+      "model": "Model",
+      "provider": "Provider"
+    },
+    "searchModels": "Search models…",
+    "searchProviders": "Search providers…",
+    "viewKeyUsage": "View usage breakdown"
   },
   "analyticsUsage": {
     "title": "Usage Analytics",
@@ -1423,7 +1426,8 @@
     "inputTokens": "Input Tokens",
     "outputTokens": "Output Tokens",
     "totalCost": "Total Cost",
-    "noUsage": "No usage data available yet."
+    "noUsage": "No usage data available yet.",
+    "clickToFilterModel": "Click to filter by this model"
   },
   "analyticsCosts": {
     "title": "Cost Analytics",
@@ -1462,7 +1466,8 @@
       "deltaUp": "Up {{pct}}% vs. previous period",
       "deltaDown": "Down {{pct}}% vs. previous period",
       "noPrior": "no prior period"
-    }
+    },
+    "clickToDrillDown": "Click to filter and drill down"
   },
   "limits": {
     "title": "Rate limits & budgets",
@@ -2216,7 +2221,10 @@
       "imagePart": "Image",
       "charCount": "{{count}} chars",
       "expandText": "Show all ({{chars}} chars)",
-      "collapseText": "Collapse"
+      "collapseText": "Collapse",
+      "searchButton": "Search body",
+      "chipLabel": "Body",
+      "clearSearch": "Clear body search"
     },
     "col": {
       "time": "Time",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "Custom"
     }
+  },
+  "filters": {
+    "filter": "Filter",
+    "addFilter": "Add filter",
+    "chooseField": "Filter by",
+    "searchOptions": "Search…",
+    "noOptions": "No matching options",
+    "backToFields": "Back to fields",
+    "removeField": "Remove {{field}} filter",
+    "clearAll": "Clear",
+    "clearSearch": "Clear search"
   }
 }

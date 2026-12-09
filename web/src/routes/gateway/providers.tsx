@@ -22,6 +22,7 @@ import { Badge } from '@/components/ui/badge';
 import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
@@ -385,25 +386,27 @@ export function ProvidersPage() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex-1 min-h-0">
-      <div className="flex items-center justify-between mb-2">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('providers.title')}</h1>
-          <p className="text-muted-foreground">{t('providers.subtitle')}</p>
-        </div>
-        {tab === 'providers' ? (
-          <Button disabled={!hasPermission('providers:create')} onClick={() => setCreateDialogOpen(true)}>
-            <Plus className="h-4 w-4" />
-            {t('providers.addProvider')}
-          </Button>
-        ) : (
-          hasPermission('settings:write') && (
+      <PageHeader
+        title={t('providers.title')}
+        description={t('providers.subtitle')}
+        className="mb-2"
+        actions={
+          tab === 'providers' ? (
+            <Button
+              disabled={!hasPermission('providers:create')}
+              onClick={() => setCreateDialogOpen(true)}
+            >
+              <Plus className="h-4 w-4" />
+              {t('providers.addProvider')}
+            </Button>
+          ) : hasPermission('settings:write') ? (
             <Button onClick={() => setCreateProxyOpen(true)}>
               <Plus className="h-4 w-4" />
               {t('providers.proxies.add')}
             </Button>
-          )
-        )}
-      </div>
+          ) : undefined
+        }
+      />
       <TabsList>
         <TabsTrigger value="providers">{t('providers.title')}</TabsTrigger>
         <TabsTrigger value="proxies">{t('providers.outboundProxy')}</TabsTrigger>
