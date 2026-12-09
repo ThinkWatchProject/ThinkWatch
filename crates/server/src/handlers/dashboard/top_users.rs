@@ -243,16 +243,18 @@ async fn fetch_top_active_users_uncached(
                 + Send,
         >,
     >;
+    // 内层子查询使用 `created_at AS row_at`，避免外层 `toString(max(row_at)) AS last_active`
+    // 的 SELECT 别名在 ClickHouse 中遮蔽 `argMax(user_email, row_at)` 的列引用（否则触发 Code 184 嵌套聚合错误）。
     let rows_fut: RowsFut = match user_filter {
         None => Box::pin(
             ch.query(
                 "SELECT \
                     cast(user_id AS String) AS user_id, \
-                    cast(argMax(user_email, last_active) AS String) AS user_email, \
+                    cast(argMax(user_email, row_at) AS String) AS user_email, \
                     toUInt64(sum(api_count)) AS request_count, \
                     toInt64(sum(token_total)) AS total_tokens, \
                     toUInt64(sum(mcp_count)) AS mcp_call_count, \
-                    toString(max(last_active)) AS last_active \
+                    toString(max(row_at)) AS last_active \
                  FROM ( \
                     SELECT \
                         user_id AS user_id, \
@@ -260,7 +262,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(1) AS api_count, \
                         toUInt64(0) AS mcp_count, \
                         toInt64(ifNull(input_tokens, 0)) + toInt64(ifNull(output_tokens, 0)) AS token_total, \
-                        created_at AS last_active \
+                        created_at AS row_at \
                     FROM gateway_logs \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL \
                     UNION ALL \
@@ -270,7 +272,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(0) AS api_count, \
                         toUInt64(1) AS mcp_count, \
                         toInt64(0) AS token_total, \
-                        created_at AS last_active \
+                        created_at AS row_at \
                     FROM mcp_logs \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL \
                  ) \
@@ -287,11 +289,11 @@ async fn fetch_top_active_users_uncached(
             ch.query(
                 "SELECT \
                     cast(user_id AS String) AS user_id, \
-                    cast(argMax(user_email, last_active) AS String) AS user_email, \
+                    cast(argMax(user_email, row_at) AS String) AS user_email, \
                     toUInt64(sum(api_count)) AS request_count, \
                     toInt64(sum(token_total)) AS total_tokens, \
                     toUInt64(sum(mcp_count)) AS mcp_call_count, \
-                    toString(max(last_active)) AS last_active \
+                    toString(max(row_at)) AS last_active \
                  FROM ( \
                     SELECT \
                         user_id AS user_id, \
@@ -299,7 +301,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(1) AS api_count, \
                         toUInt64(0) AS mcp_count, \
                         toInt64(ifNull(input_tokens, 0)) + toInt64(ifNull(output_tokens, 0)) AS token_total, \
-                        created_at AS last_active \
+                        created_at AS row_at \
                     FROM gateway_logs \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL AND has(?, user_id) \
                     UNION ALL \
@@ -309,7 +311,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(0) AS api_count, \
                         toUInt64(1) AS mcp_count, \
                         toInt64(0) AS token_total, \
-                        created_at AS last_active \
+                        created_at AS row_at \
                     FROM mcp_logs \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL AND has(?, user_id) \
                  ) \
