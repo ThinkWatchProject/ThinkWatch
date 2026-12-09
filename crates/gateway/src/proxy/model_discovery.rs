@@ -366,6 +366,21 @@ pub fn spawn_pricing_refresh(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     });
 }
 
+/// 测试辅助：串行临时替换全局价目表并在回调结束后恢复，避免并行测试互相污染。
+#[cfg(test)]
+pub(crate) fn with_test_price_book<R>(raw: &[u8], f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = price_book();
+    refresh_price_book_from_bytes(raw, "2026-12-09".into()).expect("测试价目表解析失败");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    price_book_store().store(previous);
+    match result {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// 复用 Core 唯一的「手动能力覆盖 > 上游目录上报 > LiteLLM 价目表」三级解析逻辑。
 fn resolve_route_spec(
     manual: Option<&ModelSpec>,
@@ -829,7 +844,6 @@ mod tests {
     fn refreshed_price_book_immediately_supplies_effort_for_new_models() {
         use ReasoningLevel::*;
 
-        let previous = price_book();
         let sample = br#"{
             "gpt-6.2-sol-refresh-test": {
                 "input_cost_per_token": 2e-6,
@@ -841,20 +855,16 @@ mod tests {
                 "supports_max_reasoning_effort": true
             }
         }"#;
-        let count = refresh_price_book_from_bytes(sample, "2026-12-09".into()).unwrap();
-        assert_eq!(count, 1);
-
-        let spec = resolve_route_spec(None, None, "gpt-6.2-sol-refresh-test");
-        assert_eq!(spec.context_window, Some(922_000));
-        assert_eq!(
-            spec.reasoning_effort,
-            Some(ReasoningEffort {
-                supported_levels: vec![Low, Medium, High, Xhigh, Max],
-                default_level: Some(Medium),
-            })
-        );
-
-        // 恢复原价目表，避免影响并行测试
-        price_book_store().store(previous);
+        with_test_price_book(sample, || {
+            let spec = resolve_route_spec(None, None, "gpt-6.2-sol-refresh-test");
+            assert_eq!(spec.context_window, Some(922_000));
+            assert_eq!(
+                spec.reasoning_effort,
+                Some(ReasoningEffort {
+                    supported_levels: vec![Low, Medium, High, Xhigh, Max],
+                    default_level: Some(Medium),
+                })
+            );
+        });
     }
 }
