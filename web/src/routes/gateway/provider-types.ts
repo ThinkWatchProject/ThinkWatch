@@ -1,3 +1,4 @@
+import type { CoreMsg } from './core-msg';
 import type { ProviderOptions } from './provider-options-draft';
 
 export interface AccountMeta {
@@ -56,8 +57,10 @@ export interface ProviderStatusSummary {
   balance?: {
     wallet?: { amount: number; currency: string } | null;
     quota?: { used: number; limit: number; unit: string } | null;
+    windows?: { used: number; limit: number; unit: string; window: string; resets_at_ms: number | null }[];
     spent?: { amount: number; currency: string; period: string } | null;
-    error?: { text: string } | null;
+    expires_at_ms?: number | null;
+    error?: CoreMsg | null;
   } | null;
   subscription?: {
     windows: { window: string; used_percent: number; resets_at_ms: number | null }[];

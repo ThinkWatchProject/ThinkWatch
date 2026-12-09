@@ -303,10 +303,18 @@ async fn analytics_and_dashboard_queries_read_their_rows() {
                 "{name} health: {live}"
             );
         }
-        assert!(
-            !live["recent_logs"].as_array().unwrap().is_empty(),
-            "recent logs: {live}"
-        );
+        let recent = live["recent_logs"].as_array().unwrap();
+        assert!(!recent.is_empty(), "recent logs: {live}");
+        for row in recent {
+            assert!(row.get("user_id").is_none(), "不得暴露 user_id: {row}");
+            assert_eq!(row["user_name"], s.member.user.display_name, "{row}");
+        }
+        let top = live["top_users"]["users"].as_array().unwrap();
+        assert!(!top.is_empty(), "top users: {live}");
+        for row in top {
+            assert!(row.get("user_id").is_none(), "不得暴露 user_id: {row}");
+            assert_eq!(row["user_name"], s.member.user.display_name, "{row}");
+        }
     }
     get(
         &admin,

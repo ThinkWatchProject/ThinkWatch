@@ -51,6 +51,27 @@ describe('ProviderProbeDialog', () => {
     expect(screen.getByText('50 ms')).toBeInTheDocument();
   });
 
+  it('localizes L1 failure error codes with structured arguments', async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      ok: false,
+      total_ms: 15,
+      segments: [],
+      failed: { step: 'tcp', peer: 'upstream' },
+      error: {
+        code: 'l1.tcp.refused',
+        args: { addr: '127.0.0.1:443' },
+        text: 'raw fallback text',
+      },
+    });
+
+    renderWithQueryClient(<ProviderProbeDialog open onOpenChange={vi.fn()} provider={sampleProvider} />);
+    await user.click(screen.getByRole('button', { name: 'Run link test' }));
+
+    expect(await screen.findByText('Connection failed')).toBeInTheDocument();
+    expect(screen.getByText('127.0.0.1:443 refused the connection. Check the host and port.')).toBeInTheDocument();
+  });
+
   it('estimates L3 cost before confirming and running the speed test', async () => {
     const user = userEvent.setup();
     vi.mocked(apiPost)

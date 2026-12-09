@@ -1000,18 +1000,14 @@ pub async fn update_provider(
         repo::update(&mut tx, id, display_name, base_url, &config_json, min_speed).await?;
     tx.commit().await?;
 
-    // A new base URL or credential can mean an entirely different
-    // upstream, so every dialect we learned for this provider's routes
-    // is now a guess about a host that may no longer be there. Clear
-    // them and let the runtime relearn on first use — stale beats
-    // wrong, and the relearn is invisible to the caller.
-    if req.base_url.is_some()
+    // 仅当端点地址或凭据发生变化时，才清空该提供商下已学到的路由级协议与探测缓存；
+    // 单独调整提供商默认协议时保留各路由已区分好的协议，避免聚合提供商下 Claude 与 GPT 互相覆盖。
+    let endpoint_or_auth_changed = req.base_url.is_some()
         || req.headers.is_some()
-        || req.upstream_protocol.is_some()
         || req.account_login_id.is_some()
         || bedrock_auth_changed
-        || oauth_changed
-    {
+        || oauth_changed;
+    if endpoint_or_auth_changed {
         let cleared = match repo::clear_learned_protocols(&state.db, id).await {
             Ok(cleared) => cleared,
             Err(error) => {
@@ -1019,13 +1015,7 @@ pub async fn update_provider(
                 0
             }
         };
-        // Same reasoning for the probe cache: "this upstream refuses
-        // model X" described the old endpoint. Dropping it is also the
-        // path back for an operator who fixed access upstream and
-        // re-saved their credentials.
         let forgotten = crate::protocol_probe::clear_for_provider(&state.db, id).await;
-        // And for the reasoning efforts it refused: another upstream may
-        // take them.
         think_watch_gateway::proxy::effort::forget_provider(&state.redis, id).await;
         if cleared > 0 || forgotten > 0 {
             tracing::info!(

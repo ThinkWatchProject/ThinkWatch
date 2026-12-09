@@ -355,14 +355,16 @@ export function SetupPage() {
               aria-invalid={adminTouched.password && !!adminErrors.password}
               className="pr-9"
             />
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               onClick={() => setPasswordRevealed((v) => !v)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               aria-label={passwordRevealed ? t('common.hide') : t('common.show')}
             >
-              {passwordRevealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
+              {passwordRevealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </Button>
           </div>
           <p className="text-xs text-muted-foreground">
             {t('setup.admin.passwordHint')}
@@ -387,14 +389,16 @@ export function SetupPage() {
               aria-invalid={adminTouched.confirmPassword && !!adminErrors.confirmPassword}
               className="pr-9"
             />
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               onClick={() => setPasswordRevealed((v) => !v)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               aria-label={passwordRevealed ? t('common.hide') : t('common.show')}
             >
-              {passwordRevealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
+              {passwordRevealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </Button>
           </div>
           {adminTouched.confirmPassword && adminErrors.confirmPassword && (
             <p className="text-xs text-destructive">{adminErrors.confirmPassword}</p>
