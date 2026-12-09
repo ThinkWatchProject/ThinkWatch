@@ -5194,6 +5194,7 @@ dependencies = [
  "tw-dialect",
  "tw-gateway",
  "tw-guard",
+ "tw-pricing",
  "tw-types",
  "utoipa",
  "uuid",

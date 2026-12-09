@@ -11,6 +11,8 @@ vi.mock('@/lib/api', () => ({
   api: vi.fn(),
   apiPatch: vi.fn(),
   apiPost: vi.fn(),
+  apiPut: vi.fn(),
+  hasPermission: vi.fn(() => true),
   ApiError: class ApiError extends Error {
     constructor(
       message: string,
@@ -22,7 +24,7 @@ vi.mock('@/lib/api', () => ({
   },
 }))
 
-import { api, apiPatch, apiPost, ApiError } from '@/lib/api'
+import { api, apiPatch, apiPost, apiPut, ApiError } from '@/lib/api'
 
 const provider = { id: 'prov-1', name: 'bedrock', display_name: 'Bedrock' } as Provider
 
@@ -207,5 +209,54 @@ describe('RouteEditorDialog', () => {
       '/api/admin/model-routes/route-1',
       expect.objectContaining({ priority: 10 }),
     )
+  })
+
+  it('saves per-route upstream capability overrides alongside route updates', async () => {
+    const user = userEvent.setup()
+    const onDiscoverySaved = vi.fn()
+    const expectedSaved = {
+      profiles: {
+        'prov-1': {
+          'us.anthropic.claude-sonnet-4-5-20250929-v1:0': {
+            context_window: 200000,
+          },
+        },
+      },
+    }
+    vi.mocked(apiPut).mockResolvedValueOnce(expectedSaved)
+
+    const client = createQueryClient()
+    const editor = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <RouteEditorDialog
+          open={open}
+          route={route}
+          targetModel={null}
+          providers={[provider]}
+          routeHealth={{}}
+          discovery={{}}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onDiscoverySaved={onDiscoverySaved}
+        />
+      </QueryClientProvider>
+    )
+    render(editor(false)).rerender(editor(true))
+
+    const ctxField = screen.getByLabelText('Context window (tokens)')
+    await user.type(ctxField, '200000')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(apiPatch).toHaveBeenCalledWith(
+      '/api/admin/model-routes/route-1',
+      expect.objectContaining({ upstream_model: route.upstream_model }),
+    )
+    await vi.waitFor(() =>
+      expect(apiPut).toHaveBeenCalledWith('/api/admin/models/discovery', {
+        value: expectedSaved,
+        expected: {},
+      }),
+    )
+    expect(onDiscoverySaved).toHaveBeenCalledWith(expectedSaved)
   })
 })

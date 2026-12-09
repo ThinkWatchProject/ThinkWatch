@@ -488,21 +488,36 @@ impl Outbound {
         model: &str,
         official: bool,
     ) -> Result<Wire, GatewayError> {
-        self.address_with_history(protocol, model, official, &HistoryTarget::default())
+        self.address_with_context(protocol, model, official, &HistoryTarget::default(), None)
     }
 
-    fn address_with_history(
+    fn address_with_context(
         &self,
         protocol: UpstreamProtocol,
         model: &str,
         official: bool,
         history: &HistoryTarget,
+        provider: Option<&tw_config::Provider>,
     ) -> Result<Wire, GatewayError> {
         let client = self.surface.dialect;
-        // Output length when the caller set none and the upstream insists
-        // on one (Anthropic). There is no per-model output limit on file
-        // here, so it goes by the upstream model's name.
-        let default_max_tokens = tw_dialect::official::fallback_max_output_tokens(model);
+        let book = super::model_discovery::builtin_price_book();
+        let priced = book.resolve(None, model);
+        // 输出上限兜底顺序与 Core 保持一致：手工模型规格 > LiteLLM 价目表 > 按模型名前缀推算。
+        let default_max_tokens = match provider {
+            Some(p) => tw_gateway::translate::default_max_tokens(book, p, model),
+            None => priced
+                .as_ref()
+                .and_then(|r| r.price.max_output_tokens)
+                .unwrap_or_else(|| tw_dialect::official::fallback_max_output_tokens(model)),
+        };
+        let target_caps = tw_dialect::ir::TargetCapabilities {
+            sampling_params: priced
+                .as_ref()
+                .and_then(|r| r.price.supports_sampling_params),
+            adaptive_thinking: priced
+                .as_ref()
+                .and_then(|r| r.price.supports_adaptive_thinking),
+        };
         let target = |dialect| Target {
             dialect,
             official,
@@ -611,7 +626,8 @@ impl Outbound {
         decoded.request.model = model.to_string();
         let turned_off =
             off_converted && effort::turn_off_converted(&mut decoded.request, protocol.dialect());
-        let prepared = decoded.encode_with_history(&target(protocol.dialect()), history);
+        let prepared =
+            decoded.encode_with_capabilities(&target(protocol.dialect()), history, &target_caps);
         if prepared.incompatible_history {
             return Err(incompatible_history());
         }
@@ -640,13 +656,26 @@ impl Outbound {
         // The conversion moved the placeholders along with the text; one it
         // assembled from two pieces is numbered here. The text is searched
         // where the upstream's format puts it.
-        let (body, ledger) =
+        let (mut body, ledger) =
             self.redaction
                 .replace(body, &self.ledger, Shape::Generate(protocol.dialect()));
-        // With none of the caller's own, any breakpoints are the ones the
-        // conversion added for Claude.
-        let auto_cache = decoded.request.cache.is_empty()
+        // 价目表明确标明模型不支持 prompt caching 时跳过自动注入缓存断点（与 Core hop.rs 对齐）。
+        let caching_unsupported = priced
+            .as_ref()
+            .is_some_and(|r| r.price.supports_prompt_caching == Some(false));
+        let mut auto_cache = decoded.request.cache.is_empty()
             && tw_dialect::cache::may_have_marks(protocol.dialect(), &body);
+        if auto_cache && caching_unsupported {
+            if let Some(stripped) = tw_dialect::cache::strip_marks(protocol.dialect(), &body) {
+                tracing::debug!(
+                    model,
+                    dialect = protocol.dialect().slug(),
+                    "跳过价目表声明不支持的自动提示缓存断点"
+                );
+                body = stripped;
+            }
+            auto_cache = false;
+        }
         Ok(Wire {
             body,
             path: prepared.path,
@@ -708,17 +737,16 @@ pub(crate) async fn send(
     let upstream = &entry.upstream;
     let official = upstream.is_official();
     let mut provider = upstream.negotiation_provider(entry.provider_id, call_ctx);
-    if let Some(format) = outbound
-        .discovery
-        .profile(entry.provider_id, model)
-        .and_then(|spec| spec.reasoning_history)
-    {
-        provider.reasoning_history = format;
+    if let Some(spec) = outbound.discovery.profile(entry.provider_id, model) {
+        if let Some(format) = spec.reasoning_history {
+            provider.reasoning_history = format;
+        }
+        provider.model_specs.insert(model.to_string(), spec.clone());
     }
     let history = tw_gateway::translate::history_target(&provider, model);
     let first = resources::cpu(usize::MAX, || {
         outbound
-            .address_with_history(entry.protocol, model, official, &history)
+            .address_with_context(entry.protocol, model, official, &history, Some(&provider))
             .map(|wire| wire.for_upstream(upstream, model))
     })
     .await?;
@@ -863,7 +891,7 @@ pub(crate) async fn send(
             );
             let wire = resources::cpu(usize::MAX, || {
                 outbound
-                    .address_with_history(*protocol, model, official, &history)
+                    .address_with_context(*protocol, model, official, &history, Some(&provider))
                     .map(|wire| wire.for_upstream(upstream, model))
             })
             .await?;
@@ -2617,5 +2645,43 @@ data: [DONE]
             assert_eq!(sent["max_tokens"], 4096, "{sent}");
             assert_eq!(sent["max_completion_tokens"], 100, "{sent}");
         }
+    }
+
+    #[test]
+    fn cross_dialect_conversion_respects_pricing_table_capabilities() {
+        // 价目表声明 `supports_sampling_params: false` 时，跨方言转换应自动剥离采样参数。
+        let chat = outbound(
+            CHAT,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "m",
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            None,
+        );
+        let wire = chat
+            .address(
+                UpstreamProtocol::AnthropicMessages,
+                "anthropic.claude-opus-4-7",
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let sent: Value = serde_json::from_slice(&wire.body).unwrap();
+        assert!(sent.get("temperature").is_none(), "{sent}");
+        assert!(sent.get("top_p").is_none(), "{sent}");
+
+        // 价目表声明 `supports_prompt_caching: false` 时，不自动注入缓存断点。
+        let no_cache_wire = chat
+            .address(
+                UpstreamProtocol::AnthropicMessages,
+                "anthropic.claude-mythos-preview",
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let no_cache_body = String::from_utf8(no_cache_wire.body).unwrap();
+        assert!(!no_cache_wire.auto_cache);
+        assert!(!no_cache_body.contains("cache_control"), "{no_cache_body}");
     }
 }

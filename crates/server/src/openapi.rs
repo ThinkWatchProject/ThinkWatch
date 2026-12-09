@@ -3,7 +3,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::handlers::{
     access_logs::{AccessLogEntry, AccessLogsResponse},
-    admin::{SuperAdminIds, UpdateSettingsRequest},
+    admin::{SuperAdminIds, UpdateCasSettingRequest, UpdateSettingsRequest},
     analytics::{
         AnalyticsFilterOptions, AnalyticsKeyOption, ApiKeyUsageSummary, CostBreakdown, CostItem,
         CostStats, CostTotals, UsageRow, UsageStats,
@@ -163,6 +163,10 @@ use crate::services::team_repository::Team;
         crate::handlers::models::delete_model,
         crate::handlers::models::batch_update_route_weights,
         crate::handlers::models::get_route_history,
+        crate::handlers::admin::get_model_discovery,
+        crate::handlers::admin::update_model_discovery,
+        crate::handlers::admin::get_model_web_tools,
+        crate::handlers::admin::update_model_web_tools,
         // Rate Limits & Budgets
         crate::handlers::limits::list_rules,
         crate::handlers::limits::upsert_rule,
@@ -276,6 +280,7 @@ use crate::services::team_repository::Team;
             CreateForwarderRequest, UpdateForwarderRequest, TestResult,
             // Settings
             UpdateSettingsRequest,
+            UpdateCasSettingRequest,
             // OIDC wizard
             crate::handlers::admin::OidcSettingsResponse,
             crate::handlers::admin::OidcActiveSnapshot,

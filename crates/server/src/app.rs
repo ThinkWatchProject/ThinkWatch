@@ -888,6 +888,18 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::models::list_model_ids),
         )
         .route(
+            "/api/admin/models/discovery",
+            get(handlers::admin::get_model_discovery).put(handlers::admin::update_model_discovery),
+        )
+        .route(
+            "/api/admin/models/web-tools",
+            get(handlers::admin::get_model_web_tools).put(handlers::admin::update_model_web_tools),
+        )
+        .route(
+            "/api/admin/models/web-tools/test",
+            post(handlers::admin::test_model_web_tool),
+        )
+        .route(
             "/api/admin/models/{id}",
             patch(handlers::models::update_model).delete(handlers::models::delete_model),
         )

@@ -249,6 +249,44 @@ impl MetadataCache {
 
 static CATALOG_FETCHES: Semaphore = Semaphore::const_new(8);
 
+/// 进程级内置 LiteLLM 价目表单例，供模型目录三级兜底与协议转换能力提示共享。
+pub(crate) fn builtin_price_book() -> &'static tw_pricing::PriceBook {
+    static BOOK: std::sync::OnceLock<tw_pricing::PriceBook> = std::sync::OnceLock::new();
+    BOOK.get_or_init(|| {
+        tw_pricing::PriceBook::builtin().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "内置 LiteLLM 价目表加载失败，降级为空价目表");
+            tw_pricing::PriceBook::new(
+                Arc::new(tw_pricing::Table::empty()),
+                tw_pricing::PricingConfig::default(),
+                std::iter::empty::<(String, String)>(),
+            )
+        })
+    })
+}
+
+/// 复用 Core 唯一的「手动能力覆盖 > 上游目录上报 > 内置 LiteLLM 价目表」三级解析逻辑。
+fn resolve_route_spec(
+    manual: Option<&ModelSpec>,
+    reported: Option<&ReportedSpec>,
+    upstream_model: &str,
+) -> ReportedSpec {
+    let mut provider = tw_config::Provider::default();
+    if let Some(spec) = manual {
+        provider
+            .model_specs
+            .insert(upstream_model.to_owned(), spec.clone());
+    }
+    let resolved =
+        provider.model_spec_with_metadata(builtin_price_book(), upstream_model, reported);
+    ReportedSpec {
+        context_window: resolved.context_window(),
+        max_output_tokens: resolved.max_output_tokens(),
+        reasoning: resolved.reasoning(),
+        image_input: resolved.image_input(),
+        reasoning_effort: resolved.reasoning_effort.map(|s| s.value),
+    }
+}
+
 fn metadata_url(
     base: &str,
     dialect: tw_dialect::ir::Dialect,
@@ -522,27 +560,9 @@ pub(super) async fn codex_catalog(
                     .get(&(route.provider_id, dialect.slug().to_owned()))
                     .and_then(|m| m.get(upstream_model));
                 native.push(metadata.and_then(|metadata| metadata.native.as_ref()));
-                let mut spec = metadata
-                    .map(|metadata| metadata.reported.clone())
-                    .unwrap_or_default();
-                if let Some(manual) = cfg.profile(route.provider_id, upstream_model) {
-                    spec.context_window =
-                        manual.context_window.map(u64::from).or(spec.context_window);
-                    spec.max_output_tokens = manual
-                        .max_output_tokens
-                        .map(u64::from)
-                        .or(spec.max_output_tokens);
-                    spec.reasoning = manual.reasoning.or(spec.reasoning);
-                    spec.image_input = manual.image_input.or(spec.image_input);
-                    spec.reasoning_effort =
-                        manual.reasoning_effort.clone().or(spec.reasoning_effort);
-                }
-                if spec.reasoning == Some(false) {
-                    spec.reasoning_effort = Some(ReasoningEffort {
-                        supported_levels: Vec::new(),
-                        default_level: None,
-                    });
-                }
+                let reported = metadata.map(|metadata| &metadata.reported);
+                let manual = cfg.profile(route.provider_id, upstream_model);
+                let mut spec = resolve_route_spec(manual, reported, upstream_model);
                 if let Some(effort) = &mut spec.reasoning_effort
                     && dialect != tw_dialect::ir::Dialect::Responses
                 {
@@ -656,6 +676,50 @@ mod tests {
         assert_eq!(
             project("alias", &[a, ReportedSpec::default()], None)["supported_reasoning_levels"],
             json!([])
+        );
+    }
+
+    #[test]
+    fn resolve_route_spec_falls_back_to_litellm_pricing_effort_and_respects_precedence() {
+        use ReasoningLevel::*;
+
+        // 1. 无手工覆盖、无上游上报时，自动命中 LiteLLM 内置价目表的档位解析
+        let from_table = resolve_route_spec(None, None, "gpt-5");
+        assert_eq!(
+            from_table.reasoning_effort,
+            Some(ReasoningEffort {
+                supported_levels: vec![Minimal, Low, Medium, High],
+                default_level: Some(Medium),
+            })
+        );
+        assert_eq!(from_table.image_input, Some(true));
+
+        // 2. 上游上报优先于价目表
+        let upstream = ReportedSpec {
+            reasoning_effort: Some(ReasoningEffort {
+                supported_levels: vec![Low, High],
+                default_level: Some(High),
+            }),
+            ..Default::default()
+        };
+        let from_upstream = resolve_route_spec(None, Some(&upstream), "gpt-5");
+        assert_eq!(from_upstream.reasoning_effort, upstream.reasoning_effort);
+
+        // 3. 手工能力覆盖优先于上游上报和价目表
+        let manual = ModelSpec {
+            reasoning_effort: Some(ReasoningEffort {
+                supported_levels: vec![High, Max],
+                default_level: Some(Max),
+            }),
+            ..Default::default()
+        };
+        let from_manual = resolve_route_spec(Some(&manual), Some(&upstream), "gpt-5");
+        assert_eq!(
+            from_manual.reasoning_effort,
+            Some(ReasoningEffort {
+                supported_levels: vec![High, Max],
+                default_level: Some(Max),
+            })
         );
     }
 }
