@@ -28,6 +28,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { AlertCircle, MoreHorizontal, Plus, Trash2, Users } from 'lucide-react';
 import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
@@ -99,16 +100,17 @@ export function TeamsPage() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('teams.title')}</h1>
-          <p className="text-muted-foreground">{t('teams.subtitle')}</p>
-        </div>
-        <Button onClick={openCreate} disabled={!hasPermission('teams:create')}>
-          <Plus className="mr-2 h-4 w-4" />
-          {t('teams.addTeam')}
-        </Button>
-      </div>
+      <PageHeader
+        title={t('teams.title')}
+        description={t('teams.subtitle')}
+        className="mb-4"
+        actions={
+          <Button onClick={openCreate} disabled={!hasPermission('teams:create')}>
+            <Plus className="h-4 w-4" />
+            {t('teams.addTeam')}
+          </Button>
+        }
+      />
 
       {error && (
         <Alert variant="destructive" className="mb-4">

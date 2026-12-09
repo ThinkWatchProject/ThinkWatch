@@ -62,11 +62,18 @@ const makeKey = (overrides: Record<string, unknown> = {}) => ({
 function mockKeysFetch(
   keys: ReturnType<typeof makeKey>[],
   limits: (url: string) => unknown = () => ({ items: [], rules: [], caps: [] }),
+  usageSummary: Array<{
+    api_key_id: string
+    request_count: number
+    total_tokens: number
+    total_cost: string
+  }> = [],
 ) {
   mockApi.mockImplementation(async (url: string) => {
     if (url.startsWith('/api/keys/cost-centers')) return [] as string[]
     if (url.startsWith('/api/keys/policy-scope'))
       return { allowed_models: null, allowed_mcp_tools: null }
+    if (url.startsWith('/api/analytics/keys/summary')) return usageSummary
     if (url.startsWith('/api/admin/limits/')) return limits(url)
     if (url === '/api/gateway/info')
       return {
@@ -422,6 +429,35 @@ describe('ApiKeysPage', () => {
     expect(mockNavigate).toHaveBeenCalledWith({
       to: '/logs',
       search: { category: 'gateway', q: 'api_key_id:key-42' },
+    })
+  })
+
+  it('展示近 30 天用量列（按 lineage_id 关联）并支持点击单元格下钻到用量页', async () => {
+    mockKeysFetch(
+      [makeKey({ id: 'key-42', lineage_id: 'lineage-42', name: 'codex-key' })],
+      undefined,
+      [
+        {
+          api_key_id: 'lineage-42',
+          request_count: 128,
+          total_tokens: 420000,
+          total_cost: '1.25',
+        },
+      ],
+    )
+    const user = userEvent.setup()
+    renderWithQueryClient(<ApiKeysPage />)
+
+    await waitFor(() => {
+      expect(screen.getByText('codex-key')).toBeInTheDocument()
+    })
+
+    const usageBtn = await screen.findByText(/420K tok/)
+    expect(screen.getByText('$1.25')).toBeInTheDocument()
+    await user.click(usageBtn)
+    expect(mockNavigate).toHaveBeenCalledWith({
+      to: '/analytics/usage',
+      search: { api_key_id: 'key-42' },
     })
   })
 })

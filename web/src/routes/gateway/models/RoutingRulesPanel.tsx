@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, Pencil, Plus, Route, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Pencil, Route, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, apiDelete, apiPatch, apiPost, hasPermission } from '@/lib/api';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -125,7 +125,12 @@ function splitList(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function RoutingRulesPanel() {
+interface RoutingRulesPanelProps {
+  createOpen: boolean;
+  onCreateOpenChange: (open: boolean) => void;
+}
+
+export function RoutingRulesPanel({ createOpen, onCreateOpenChange }: RoutingRulesPanelProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const canWrite = hasPermission('models:write');
@@ -136,27 +141,28 @@ export function RoutingRulesPanel() {
   });
 
   const rules = rulesQuery.data ?? [];
-  const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<RoutingRuleView | null>(null);
   const [draft, setDraft] = useState<RuleFormDraft>(emptyDraft);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<RoutingRuleView | null>(null);
 
+  const editorOpen = createOpen || editing !== null;
+
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ['admin', 'routing', 'rules'] });
 
-  function openCreate() {
+  function closeEditor() {
+    onCreateOpenChange(false);
     setEditing(null);
     setDraft(emptyDraft());
     setFormError('');
-    setEditorOpen(true);
   }
 
   function openEdit(rule: RoutingRuleView) {
+    onCreateOpenChange(false);
     setEditing(rule);
     setDraft(draftFromRule(rule));
     setFormError('');
-    setEditorOpen(true);
   }
 
   async function toggleEnabled(rule: RoutingRuleView, enabled: boolean) {
@@ -238,7 +244,7 @@ export function RoutingRulesPanel() {
         });
         toast.success(t('models.rules.created'));
       }
-      setEditorOpen(false);
+      closeEditor();
       await invalidate();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : t('common.error'));
@@ -248,14 +254,8 @@ export function RoutingRulesPanel() {
   }
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-sm text-muted-foreground">{t('models.rules.hint')}</p>
-        <Button onClick={openCreate} disabled={!canWrite}>
-          <Plus className="mr-1 h-4 w-4" />
-          {t('models.rules.add')}
-        </Button>
-      </div>
+    <div className="flex flex-1 min-h-0 flex-col space-y-3">
+      <p className="text-sm text-muted-foreground">{t('models.rules.hint')}</p>
 
       <Card className="flex flex-1 min-h-0 flex-col py-0">
         <CardContent className="flex-1 overflow-auto p-0">
@@ -379,7 +379,7 @@ export function RoutingRulesPanel() {
         </CardContent>
       </Card>
 
-      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+      <Dialog open={editorOpen} onOpenChange={(open) => { if (!open) closeEditor(); }}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
           <form onSubmit={(e) => void handleSubmit(e)}>
             <DialogHeader>
@@ -576,7 +576,7 @@ export function RoutingRulesPanel() {
             </div>
 
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditorOpen(false)}>
+              <Button type="button" variant="outline" onClick={closeEditor}>
                 {t('common.cancel')}
               </Button>
               <Button type="submit" disabled={saving || !draft.name.trim()}>

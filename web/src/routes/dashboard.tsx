@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
+import { PageHeader } from '@/components/layout/page-header';
+import { SegmentedRange } from '@/components/filters/segmented-range';
 
 import { GettingStartedCard } from '@/components/dashboard/getting-started-card';
 import { LiveLogPanel, LiveLogPauseButton } from '@/components/dashboard/live-log-panel';
@@ -30,13 +33,20 @@ import {
   type UsageStats,
 } from '@/components/dashboard/types';
 import { fmtInt } from '@/components/dashboard/format';
-import { api } from '@/lib/api';
+import { api, hasPermission } from '@/lib/api';
 import { bcp47Locale } from '@/i18n';
+import type { ProviderHealth, TopActiveUser } from '@/lib/schemas';
 
 export function DashboardPage() {
   const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
   // 将当前 i18next 语言映射为标准 BCP 47 Locale（用于 Intl.NumberFormat）。
   const locale = bcp47Locale(i18n.language);
+  const canViewAnalytics =
+    hasPermission('analytics:read_own') ||
+    hasPermission('analytics:read_team') ||
+    hasPermission('analytics:read_all');
+  const canViewLogs = hasPermission('logs:read_all');
 
   // Global time-range filter. Selecting a different range remounts the
   // three Suspense cards (see `key={range}` below), which mints fresh
@@ -160,69 +170,91 @@ export function DashboardPage() {
     return allProviders.filter((p) => p.kind === providerFilter);
   }, [allProviders, live, providerFilter]);
 
+  const rangeOptions = useMemo(
+    () =>
+      TIME_RANGES.map((r) => ({
+        value: r,
+        label: t(`dashboard.range.${r}`),
+      })),
+    [t],
+  );
+
+  const handleSelectProvider = useCallback(
+    (provider: ProviderHealth) => {
+      if (provider.kind !== 'ai' || !canViewAnalytics) return;
+      void navigate({
+        to: '/analytics/costs',
+        search: { provider: provider.provider, range },
+      });
+    },
+    [canViewAnalytics, navigate, range],
+  );
+
+  const handleSelectUser = useCallback(
+    (user: TopActiveUser) => {
+      if (canViewLogs && user.user_email) {
+        void navigate({
+          to: '/logs',
+          search: { category: 'gateway', q: `user_email:${user.user_email}` },
+        });
+        return;
+      }
+      if (canViewAnalytics) {
+        void navigate({
+          to: '/analytics/costs',
+          search: { group_by: 'user', range },
+        });
+      }
+    },
+    [canViewAnalytics, canViewLogs, navigate, range],
+  );
+
   return (
     // Full-viewport layout — the entire dashboard fits on one screen with
     // internal scrolling on the lists, never a page-level scrollbar.
     // `min-h-0` cascades through the nested flex containers so the bottom
     // grid can actually shrink to fit.
     <div className="flex h-full min-h-0 flex-1 flex-col gap-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('dashboard.title')}</h1>
-          <p className="text-sm text-muted-foreground">{t('dashboard.subtitle')}</p>
-        </div>
-        <div className="flex items-center gap-4">
-          {/* Global time-range filter — drives all three overview queries. */}
-          <div
-            role="radiogroup"
-            aria-label={t('dashboard.rangeLabel')}
-            className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-xs"
-          >
-            {TIME_RANGES.map((r) => (
-              <button
-                key={r}
-                type="button"
-                role="radio"
-                aria-checked={range === r}
-                onClick={() => setRange(r)}
-                className={`rounded px-2 py-1 font-medium transition-colors ${
-                  range === r
-                    ? 'bg-background text-foreground shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {t(`dashboard.range.${r}`)}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={compare}
-            onClick={() => setCompare((v) => !v)}
-            className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors ${
-              compare
-                ? 'border-primary/60 bg-primary/10 text-primary'
-                : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
-            }`}
-            title={t('dashboard.compareHint')}
-          >
-            {t('dashboard.compare')}
-          </button>
-          <div
-            className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground"
-            aria-live="polite"
-          >
-            <span
-              aria-hidden="true"
-              className={`h-1.5 w-1.5 rounded-full ${
-                connected ? 'animate-pulse bg-foreground' : 'bg-muted-foreground'
-              }`}
+      <PageHeader
+        title={t('dashboard.title')}
+        description={t('dashboard.subtitle')}
+        actions={
+          <div className="flex items-center gap-3">
+            <SegmentedRange
+              value={range}
+              options={rangeOptions}
+              onChange={setRange}
+              label={t('dashboard.rangeLabel')}
             />
-            {connected ? t('dashboard.live') : t('dashboard.reconnecting')}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={compare}
+              onClick={() => setCompare((v) => !v)}
+              className={`h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                compare
+                  ? 'border-primary/60 bg-primary/10 text-primary'
+                  : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
+              }`}
+              title={t('dashboard.compareHint')}
+            >
+              {t('dashboard.compare')}
+            </button>
+            <div
+              className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground"
+              aria-live="polite"
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  connected ? 'animate-pulse bg-foreground' : 'bg-muted-foreground'
+                }`}
+              />
+              {connected ? t('dashboard.live') : t('dashboard.reconnecting')}
+            </div>
           </div>
-        </div>
-      </div>
+        }
+      />
 
       <GettingStartedCard
         signals={{
@@ -322,14 +354,21 @@ export function DashboardPage() {
               />
             }
           >
-            <ProviderHealthPanel rows={filteredProviders} />
+            <ProviderHealthPanel
+              rows={filteredProviders}
+              onSelectProvider={canViewAnalytics ? handleSelectProvider : undefined}
+            />
           </Section>
           <Section
             eyebrow={t('dashboard.activeUsersEyebrow')}
             className="flex min-h-0 flex-1 flex-col"
             action={<TopUsersTotalBadge data={live?.top_users ?? null} locale={locale} />}
           >
-            <TopUsersPanel data={live?.top_users ?? null} locale={locale} />
+            <TopUsersPanel
+              data={live?.top_users ?? null}
+              locale={locale}
+              onSelectUser={canViewLogs || canViewAnalytics ? handleSelectUser : undefined}
+            />
           </Section>
         </div>
       </div>

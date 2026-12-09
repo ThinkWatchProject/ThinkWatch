@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { keepPreviousData, skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import i18n from '@/i18n';
@@ -6,15 +6,7 @@ import { useResetOnChange } from '@/hooks/use-reset-on-change';
 import { useSearch, useNavigate } from '@tanstack/react-router';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import {
   Table,
   TableBody,
@@ -22,12 +14,14 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { AlertCircle, Brain, Compass, Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, Brain, CircleDot, Compass, Plus, Trash2 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
+import { PageHeader } from '@/components/layout/page-header';
+import { FilterBar, type FilterField } from '@/components/filters/filter-bar';
 import { api, apiDelete, apiPatch, apiPost, hasPermission } from '@/lib/api';
 import { toast } from 'sonner';
 import {
@@ -189,6 +183,7 @@ export function ModelsPage() {
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [activeTab, setActiveTab] = useState<'models' | 'rules'>('models');
+  const [createRuleOpen, setCreateRuleOpen] = useState(false);
   const [dryRunOpen, setDryRunOpen] = useState(false);
   const [aliasTargetModel, setAliasTargetModel] = useState<string | null>(null);
 
@@ -509,46 +504,75 @@ export function ModelsPage() {
     });
   };
 
+  const statusFilterFields = useMemo<FilterField[]>(
+    () => [
+      {
+        key: 'status',
+        label: t('models.filterStatus'),
+        icon: <CircleDot className="h-3.5 w-3.5" />,
+        value: statusFilter,
+        onChange: (val) => {
+          setStatusFilter(val as '' | ModelStatus);
+          setPage(1);
+        },
+        options: [
+          { value: 'active', label: t('models.status.active') },
+          { value: 'disabled', label: t('models.status.disabled') },
+          { value: 'unrouted', label: t('models.status.unrouted') },
+        ],
+      },
+    ],
+    [statusFilter, t],
+  );
+
   /* ---------- render ---------- */
 
   return (
     <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'models' | 'rules')} className="flex flex-col flex-1 min-h-0">
-      {/* Header */}
-      <div className="flex items-center justify-between mb-2">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('models.title')}</h1>
-          <p className="text-muted-foreground">{t('models.subtitle')}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            onClick={() => setDryRunOpen(true)}
-            disabled={!hasPermission('models:read')}
-          >
-            <Compass className="mr-1 h-3.5 w-3.5" />
-            {t('models.dryRun.button')}
-          </Button>
-          {activeTab === 'models' && (
-            <>
+      <PageHeader
+        title={t('models.title')}
+        description={t('models.subtitle')}
+        className="mb-2"
+        actions={
+          <>
+            <Button
+              variant="outline"
+              onClick={() => setDryRunOpen(true)}
+              disabled={!hasPermission('models:read')}
+            >
+              <Compass className="h-4 w-4" />
+              {t('models.dryRun.button')}
+            </Button>
+            {activeTab === 'models' ? (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => setBatchImport({ open: true, initialProviderId: null })}
+                  disabled={providers.length === 0 || !hasPermission('models:write')}
+                >
+                  <Plus className="h-4 w-4" />
+                  {t('models.addRoutes')}
+                </Button>
+                <Button
+                  onClick={openCreateModel}
+                  disabled={!hasPermission('models:write')}
+                >
+                  <Plus className="h-4 w-4" />
+                  {t('models.addModel')}
+                </Button>
+              </>
+            ) : (
               <Button
-                variant="outline"
-                onClick={() => setBatchImport({ open: true, initialProviderId: null })}
-                disabled={providers.length === 0 || !hasPermission('models:write')}
-              >
-                <Plus className="mr-1 h-3.5 w-3.5" />
-                {t('models.addRoutes')}
-              </Button>
-              <Button
-                onClick={openCreateModel}
+                onClick={() => setCreateRuleOpen(true)}
                 disabled={!hasPermission('models:write')}
               >
-                <Plus className="mr-1 h-3.5 w-3.5" />
-                {t('models.addModel')}
+                <Plus className="h-4 w-4" />
+                {t('models.rules.add')}
               </Button>
-            </>
-          )}
-        </div>
-      </div>
+            )}
+          </>
+        }
+      />
 
       <TabsList className="mb-3 self-start">
         <TabsTrigger value="models">{t('models.tabs.catalog')}</TabsTrigger>
@@ -571,73 +595,61 @@ export function ModelsPage() {
         </Alert>
       )}
 
-      {/* Search + status filter + cleanup action */}
-      <div className="flex items-center gap-2 mb-4">
-        <Input
-          placeholder={t('models.searchPlaceholder')}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="max-w-sm"
-        />
-        <Select
-          value={statusFilter || '__all__'}
-          onValueChange={(v) => {
-            setStatusFilter(v === '__all__' ? '' : (v as ModelStatus));
-            setPage(1);
-          }}
-        >
-          <SelectTrigger className="w-[170px]">
-            <SelectValue placeholder={t('models.filterStatus')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="__all__">{t('models.status.all')}</SelectItem>
-            <SelectItem value="active">{t('models.status.active')}</SelectItem>
-            <SelectItem value="disabled">{t('models.status.disabled')}</SelectItem>
-            <SelectItem value="unrouted">{t('models.status.unrouted')}</SelectItem>
-          </SelectContent>
-        </Select>
-        {selectedIds.size > 0 && (
-          <div className="ml-auto flex items-center gap-2">
+      <FilterBar
+        className="mb-4"
+        search={{
+          value: search,
+          onChange: setSearch,
+          placeholder: t('models.searchPlaceholder'),
+          className: 'max-w-sm sm:w-72',
+        }}
+        fields={statusFilterFields}
+        trailing={
+          selectedIds.size > 0 ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8"
+                onClick={() => bulkSetEnabled(true)}
+                disabled={!hasPermission('models:write')}
+              >
+                {t('models.bulkEnableAction', { count: selectedIds.size })}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8"
+                onClick={() => bulkSetEnabled(false)}
+                disabled={!hasPermission('models:write')}
+              >
+                {t('models.bulkDisableAction', { count: selectedIds.size })}
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                className="h-8"
+                onClick={() => setBulkDeleteOpen(true)}
+                disabled={!hasPermission('models:write')}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t('models.bulkDeleteAction', { count: selectedIds.size })}
+              </Button>
+            </>
+          ) : statusFilter === 'unrouted' && totalModels > 0 ? (
             <Button
               variant="outline"
               size="sm"
-              onClick={() => bulkSetEnabled(true)}
+              className="h-8"
+              onClick={() => setCleanupOpen(true)}
               disabled={!hasPermission('models:write')}
             >
-              {t('models.bulkEnableAction', { count: selectedIds.size })}
+              <Trash2 className="h-3.5 w-3.5" />
+              {t('models.cleanupAction', { count: totalModels })}
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => bulkSetEnabled(false)}
-              disabled={!hasPermission('models:write')}
-            >
-              {t('models.bulkDisableAction', { count: selectedIds.size })}
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => setBulkDeleteOpen(true)}
-              disabled={!hasPermission('models:write')}
-            >
-              <Trash2 className="mr-1 h-3.5 w-3.5" />
-              {t('models.bulkDeleteAction', { count: selectedIds.size })}
-            </Button>
-          </div>
-        )}
-        {selectedIds.size === 0 && statusFilter === 'unrouted' && totalModels > 0 && (
-          <Button
-            variant="outline"
-            size="sm"
-            className="ml-auto"
-            onClick={() => setCleanupOpen(true)}
-            disabled={!hasPermission('models:write')}
-          >
-            <Trash2 className="mr-1 h-3.5 w-3.5" />
-            {t('models.cleanupAction', { count: totalModels })}
-          </Button>
-        )}
-      </div>
+          ) : undefined
+        }
+      />
 
       {/* Models table */}
       <Card className="flex flex-col min-h-0 flex-1 py-0 gap-0">
@@ -807,7 +819,7 @@ export function ModelsPage() {
       </TabsContent>
 
       <TabsContent value="rules" className="data-[state=active]:flex flex-1 min-h-0 flex-col">
-        <RoutingRulesPanel />
+        <RoutingRulesPanel createOpen={createRuleOpen} onCreateOpenChange={setCreateRuleOpen} />
       </TabsContent>
 
       <RoutingDryRunDialog open={dryRunOpen} onOpenChange={setDryRunOpen} />

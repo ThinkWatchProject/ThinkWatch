@@ -703,6 +703,14 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             "/api/analytics/keys",
             get(handlers::analytics::list_analytics_keys),
         )
+        .route(
+            "/api/analytics/keys/summary",
+            get(handlers::analytics::list_key_usage_summary),
+        )
+        .route(
+            "/api/analytics/filters",
+            get(handlers::analytics::list_analytics_filters),
+        )
         .route("/api/analytics/usage", get(handlers::analytics::get_usage))
         .route(
             "/api/analytics/usage/stats",

@@ -11,7 +11,16 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { DollarSign, TrendingUp, TrendingDown, AlertCircle, Download, ChevronDown } from 'lucide-react';
+import {
+  DollarSign,
+  TrendingUp,
+  TrendingDown,
+  AlertCircle,
+  Download,
+  ChevronDown,
+  ArrowRight,
+  ScrollText,
+} from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -21,12 +30,15 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from '@/components/ui/chart';
-import { api } from '@/lib/api';
+import { api, hasPermission } from '@/lib/api';
 import { toast } from 'sonner';
 import { useTeams } from '@/hooks/use-teams';
 import { useAnalyticsKeys } from '@/hooks/use-analytics-keys';
-import { TeamFilter } from '@/components/filters/team-filter';
-import { ApiKeyFilter } from '@/components/filters/api-key-filter';
+import { useAnalyticsFilters } from '@/hooks/use-analytics-filters';
+import { useAnalyticsFilterFields } from '@/hooks/use-analytics-filter-fields';
+import { PageHeader } from '@/components/layout/page-header';
+import { SegmentedRange } from '@/components/filters/segmented-range';
+import { FilterBar } from '@/components/filters/filter-bar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
@@ -42,21 +54,24 @@ import Decimal from 'decimal.js';
 
 interface CostRow {
   dimensions: Record<string, string>;
+  /** 后端返回的维度原始 ID（如 api_key 的 UUID、model/provider 精确值），供精准点击下钻。 */
+  dimension_ids?: Record<string, string>;
   request_count: number;
   input_tokens: number;
   output_tokens: number;
-  // Decimal string on the wire (CH `Decimal(18, 10)`). Kept as a
-  // string in state so every sort / sum / display goes through
-  // decimal.js instead of round-tripping through f64.
   total_cost: string;
 }
 
 type CostDimension = 'model' | 'api_key' | 'user' | 'cost_center' | 'provider';
-const DIMENSION_OPTIONS: readonly CostDimension[] = ['model', 'api_key', 'user', 'cost_center', 'provider'] as const;
+const DIMENSION_OPTIONS: readonly CostDimension[] = [
+  'model',
+  'api_key',
+  'user',
+  'cost_center',
+  'provider',
+] as const;
 const MAX_DIMENSIONS = 2;
 
-// `var(--color-cost)` resolves through ChartContainer to `var(--chart-2)`
-// — the same accent the dashboard cost stat-card uses.
 const COST_CHART_CONFIG = {
   cost: { label: 'Cost', color: 'var(--chart-2)' },
 } satisfies ChartConfig;
@@ -67,30 +82,47 @@ const TIME_RANGE_OPTIONS: readonly TimeRange[] = ['24h', '7d', '30d', 'mtd'] as 
 interface CostStats {
   total_cost_mtd: string;
   budget_usage_pct: number | null;
-  // Period-scoped totals from the same `range` the chart is showing.
-  // Wire format is a Decimal string (rust_decimal::serde::str on the
-  // server) so JS never sees an f64. Both fields are optional because
-  // older payloads / non-compare requests may omit them.
   total_cost?: string;
   prev_total_cost?: string;
 }
 
-/** Extract the display value for a dimension from a CostRow. */
+/** 提取某维度的展示文本。 */
 function getDimensionValue(row: CostRow, dim: CostDimension): string {
   return row.dimensions[dim] ?? '—';
 }
 
-/** Query string for `/api/analytics/costs`; `extra` adds export-only params. */
+/** 提取某维度可用于点击下钻的原始 ID（仅支持 api_key / model / provider）。 */
+function getDrillDownId(row: CostRow, dim: CostDimension): string | null {
+  if (dim !== 'api_key' && dim !== 'model' && dim !== 'provider') return null;
+  const fromIds = row.dimension_ids?.[dim];
+  if (fromIds) return fromIds;
+  // model 与 provider 本身即精确值（排除空占位）
+  if (dim === 'model' || dim === 'provider') {
+    const val = row.dimensions[dim];
+    return val && val !== '(none)' && val !== '—' ? val : null;
+  }
+  return null;
+}
+
+interface CostFilterParams {
+  teamId: string;
+  apiKeyId: string;
+  model: string;
+  provider: string;
+}
+
+/** 构造 `/api/analytics/costs` 查询串；`extra` 用于附带导出参数。 */
 function costsQueryString(
-  teamId: string,
-  apiKeyId: string,
+  filters: CostFilterParams,
   dimensions: CostDimension[],
   range: TimeRange,
   extra?: Record<string, string>,
 ): string {
   const params = new URLSearchParams();
-  if (teamId) params.set('team_id', teamId);
-  if (apiKeyId) params.set('api_key_id', apiKeyId);
+  if (filters.teamId) params.set('team_id', filters.teamId);
+  if (filters.apiKeyId) params.set('api_key_id', filters.apiKeyId);
+  if (filters.model) params.set('model', filters.model);
+  if (filters.provider) params.set('provider', filters.provider);
   params.set('group_by', dimensions.join(','));
   if (range !== 'mtd') params.set('range', range);
   if (extra) for (const [k, v] of Object.entries(extra)) params.set(k, v);
@@ -116,20 +148,36 @@ export function CostsPage() {
   const navigate = useNavigate();
   const search = useSearch({ from: '/analytics/costs' });
 
-  // Team & API Key 筛选
   const { teams } = useTeams();
-  const [selectedTeam, setSelectedTeam] = useState<string>('');
+  const selectedTeam = search.team_id ?? '';
   const selectedApiKey = search.api_key_id ?? '';
+  const selectedModel = search.model ?? '';
+  const selectedProvider = search.provider ?? '';
   const selectedDimensions = useMemo(() => parseGroupByParam(search.group_by), [search.group_by]);
   const timeRange: TimeRange = search.range ?? 'mtd';
   const [exporting, setExporting] = useState(false);
+
   const { keys: analyticsKeys } = useAnalyticsKeys(selectedTeam);
+  const { models: filterModels, providers: filterProviders } = useAnalyticsFilters(
+    timeRange,
+    selectedTeam,
+  );
 
   const isSingleDimension = selectedDimensions.length === 1;
 
   const updateSearch = useCallback(
-    (patch: { api_key_id?: string; range?: TimeRange; dimensions?: CostDimension[] }) => {
+    (patch: {
+      api_key_id?: string;
+      team_id?: string;
+      model?: string;
+      provider?: string;
+      range?: TimeRange;
+      dimensions?: CostDimension[];
+    }) => {
       const nextKey = patch.api_key_id !== undefined ? patch.api_key_id : selectedApiKey;
+      const nextTeam = patch.team_id !== undefined ? patch.team_id : selectedTeam;
+      const nextModel = patch.model !== undefined ? patch.model : selectedModel;
+      const nextProvider = patch.provider !== undefined ? patch.provider : selectedProvider;
       const nextRange = patch.range ?? timeRange;
       const nextDims = patch.dimensions ?? selectedDimensions;
       const groupByStr = nextDims.join(',');
@@ -137,20 +185,42 @@ export function CostsPage() {
         to: '/analytics/costs',
         search: {
           ...(nextKey ? { api_key_id: nextKey } : {}),
+          ...(nextTeam ? { team_id: nextTeam } : {}),
+          ...(nextModel ? { model: nextModel } : {}),
+          ...(nextProvider ? { provider: nextProvider } : {}),
           ...(nextRange !== 'mtd' ? { range: nextRange } : {}),
           ...(groupByStr !== 'model' ? { group_by: groupByStr } : {}),
         },
         replace: true,
       });
     },
-    [navigate, selectedApiKey, selectedDimensions, timeRange],
+    [
+      navigate,
+      selectedApiKey,
+      selectedTeam,
+      selectedModel,
+      selectedProvider,
+      selectedDimensions,
+      timeRange,
+    ],
   );
 
   const setSelectedApiKey = useCallback(
     (apiKeyId: string) => updateSearch({ api_key_id: apiKeyId }),
     [updateSearch],
   );
-
+  const setSelectedTeam = useCallback(
+    (teamId: string) => updateSearch({ team_id: teamId }),
+    [updateSearch],
+  );
+  const setSelectedModel = useCallback(
+    (model: string) => updateSearch({ model }),
+    [updateSearch],
+  );
+  const setSelectedProvider = useCallback(
+    (provider: string) => updateSearch({ provider }),
+    [updateSearch],
+  );
   const setTimeRange = useCallback(
     (nextRange: TimeRange) => updateSearch({ range: nextRange }),
     [updateSearch],
@@ -172,31 +242,90 @@ export function CostsPage() {
     [selectedDimensions, updateSearch],
   );
 
-  // Each filter combination is its own cache entry, so rapid toggling
-  // (e.g. clicking time-range chips fast) can never let a stale response
-  // overwrite the fresher numbers.
+  /** 点击排行或透视表维度项直接加入对应筛选 Chip 并自动切换更细分组维度。 */
+  const drillDownDimension = useCallback(
+    (dim: CostDimension, rawId: string) => {
+      if (dim === 'api_key') {
+        const nextDim: CostDimension = selectedModel ? 'provider' : 'model';
+        updateSearch({ api_key_id: rawId, dimensions: [nextDim] });
+      } else if (dim === 'model') {
+        const nextDim: CostDimension = selectedApiKey ? 'provider' : 'api_key';
+        updateSearch({ model: rawId, dimensions: [nextDim] });
+      } else if (dim === 'provider') {
+        updateSearch({ provider: rawId, dimensions: ['model'] });
+      }
+    },
+    [selectedApiKey, selectedModel, updateSearch],
+  );
+
+  const filterParams = useMemo<CostFilterParams>(
+    () => ({
+      teamId: selectedTeam,
+      apiKeyId: selectedApiKey,
+      model: selectedModel,
+      provider: selectedProvider,
+    }),
+    [selectedTeam, selectedApiKey, selectedModel, selectedProvider],
+  );
+
   const costsQuery = useQuery({
     queryKey: [
       'analytics',
       'costs',
-      { team_id: selectedTeam, api_key_id: selectedApiKey, group_by: selectedDimensions, range: timeRange },
+      {
+        team_id: selectedTeam,
+        api_key_id: selectedApiKey,
+        model: selectedModel,
+        provider: selectedProvider,
+        group_by: selectedDimensions,
+        range: timeRange,
+      },
     ],
     queryFn: ({ signal }) =>
-      api<{ items: CostRow[]; total: { request_count: number; input_tokens: number; output_tokens: number; total_cost: string } }>(
-        `/api/analytics/costs${costsQueryString(selectedTeam, selectedApiKey, selectedDimensions, timeRange)}`,
-        { signal },
+      api<{
+        items: CostRow[];
+        total: {
+          request_count: number;
+          input_tokens: number;
+          output_tokens: number;
+          total_cost: string;
+        };
+      }>(
+        `/api/analytics/costs${costsQueryString(
+          {
+            teamId: selectedTeam,
+            apiKeyId: selectedApiKey,
+            model: selectedModel,
+            provider: selectedProvider,
+          },
+          selectedDimensions,
+          timeRange,
+        )}`,
+        {
+          signal,
+        },
       ),
   });
+
   const statsQuery = useQuery({
-    queryKey: ['analytics', 'costs', 'stats', { team_id: selectedTeam, api_key_id: selectedApiKey, range: timeRange }],
+    queryKey: [
+      'analytics',
+      'costs',
+      'stats',
+      {
+        team_id: selectedTeam,
+        api_key_id: selectedApiKey,
+        model: selectedModel,
+        provider: selectedProvider,
+        range: timeRange,
+      },
+    ],
     queryFn: ({ signal }) => {
-      // Cost-stats endpoint accepts `range=24h|7d|30d` (anything else
-      // — including `mtd` — falls back to 24h server-side). Forward the
-      // page's range so the period total + delta match the chart, and
-      // request `compare=true` to populate `prev_total_cost`.
       const statsParams = new URLSearchParams();
       if (selectedTeam) statsParams.set('team_id', selectedTeam);
       if (selectedApiKey) statsParams.set('api_key_id', selectedApiKey);
+      if (selectedModel) statsParams.set('model', selectedModel);
+      if (selectedProvider) statsParams.set('provider', selectedProvider);
       if (timeRange !== 'mtd') {
         statsParams.set('range', timeRange);
         statsParams.set('compare', 'true');
@@ -207,6 +336,7 @@ export function CostsPage() {
       });
     },
   });
+
   const rows = costsQuery.data?.items ?? NO_COST_ROWS;
   const stats = statsQuery.data ?? NO_COST_STATS;
   const loading = costsQuery.isPending || statsQuery.isPending;
@@ -216,7 +346,7 @@ export function CostsPage() {
     setExporting(true);
     try {
       const res = await fetch(
-        `/api/analytics/costs${costsQueryString(selectedTeam, selectedApiKey, selectedDimensions, timeRange, { format: 'csv', limit: '1000' })}`,
+        `/api/analytics/costs${costsQueryString(filterParams, selectedDimensions, timeRange, { format: 'csv', limit: '1000' })}`,
         { credentials: 'include' },
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -224,27 +354,47 @@ export function CostsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      // Override the server's Content-Disposition filename with one
-      // that captures the *selected dimensions* — the server only
-      // knows the time window. curl users get the server fallback;
-      // browser users get this richer name.
       a.download = `costs-${selectedDimensions.join('-')}-${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
-      toast.error(t('analyticsCosts.exportFailed', { msg: err instanceof Error ? err.message : 'unknown' }));
+      toast.error(
+        t('analyticsCosts.exportFailed', {
+          msg: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
     } finally {
       setExporting(false);
     }
-  }, [selectedTeam, selectedApiKey, selectedDimensions, timeRange, t]);
+  }, [filterParams, selectedDimensions, timeRange, t]);
 
-  // Chart: top N rows by cost for single-dimension mode. Sort via
-  // Decimal so extreme values don't get compared as f64. The full
-  // label is kept on `fullLabel` for the tooltip — `label` is the
-  // YAxis-visible truncation so a long `huggingface/google/...` slug
-  // doesn't blow up the axis gutter.
+  const filterFields = useAnalyticsFilterFields({
+    apiKeyId: selectedApiKey,
+    teamId: selectedTeam,
+    model: selectedModel,
+    provider: selectedProvider,
+    onApiKeyChange: setSelectedApiKey,
+    onTeamChange: setSelectedTeam,
+    onModelChange: setSelectedModel,
+    onProviderChange: setSelectedProvider,
+    analyticsKeys,
+    teams,
+    models: filterModels,
+    providers: filterProviders,
+  });
+
+  const rangeOptions = useMemo(
+    () =>
+      TIME_RANGE_OPTIONS.map((r) => ({
+        value: r,
+        label: t(`analyticsCosts.range_${r}`),
+      })),
+    [t],
+  );
+
+  // 单维柱状图数据（携带 drillId 供点击条形下钻）
   const chartData = useMemo(() => {
     if (!isSingleDimension) return [];
     const dim = selectedDimensions[0];
@@ -256,49 +406,39 @@ export function CostsPage() {
         return {
           fullLabel,
           label: fullLabel.length > 24 ? '…' + fullLabel.slice(-22) : fullLabel,
-          // Recharts wants a Number for the bar value; Decimal stays
-          // source of truth elsewhere on this page.
           cost: new Decimal(row.total_cost).toNumber(),
+          drillId: getDrillDownId(row, dim),
         };
       });
   }, [rows, isSingleDimension, selectedDimensions]);
 
   const totalCost = useMemo(
-    () =>
-      rows.reduce(
-        (sum, r) => sum.plus(new Decimal(r.total_cost)),
-        new Decimal(0),
-      ),
+    () => rows.reduce((sum, r) => sum.plus(new Decimal(r.total_cost)), new Decimal(0)),
     [rows],
   );
   const budgetPct = stats.budget_usage_pct ?? 0;
 
-  // Period-scoped total + delta vs. the previous equal-length window.
-  // MTD has its own card already, so the period card only renders for
-  // 24h / 7d / 30d. Everything stays in `Decimal` so the precision
-  // story matches the rest of the page.
   const showPeriodCard = timeRange !== 'mtd';
   const periodTotal = useMemo(
-    () =>
-      stats.total_cost != null ? new Decimal(stats.total_cost) : null,
+    () => (stats.total_cost != null ? new Decimal(stats.total_cost) : null),
     [stats.total_cost],
   );
   const periodDeltaPct = useMemo(() => {
     if (!periodTotal || stats.prev_total_cost == null) return null;
     const prev = new Decimal(stats.prev_total_cost);
-    // Avoid divide-by-zero; the hint is irrelevant when there was no
-    // prior spend to compare against.
     if (prev.isZero()) return null;
     return periodTotal.minus(prev).dividedBy(prev).times(100);
   }, [periodTotal, stats.prev_total_cost]);
 
-  // ---- Pivot table data (2-dimension mode) ----
+  // 双维透视表数据（同时保留行头/列头的原始下钻 ID）
   const pivotData = useMemo(() => {
     if (isSingleDimension || selectedDimensions.length < 2) return null;
 
     const [rowDim, colDim] = selectedDimensions;
     const rowKeysSet = new Set<string>();
     const colKeysSet = new Set<string>();
+    const rowDrillIds = new Map<string, string>();
+    const colDrillIds = new Map<string, string>();
     const cellMap = new Map<string, Decimal>();
 
     for (const row of rows) {
@@ -306,6 +446,10 @@ export function CostsPage() {
       const ck = getDimensionValue(row, colDim);
       rowKeysSet.add(rk);
       colKeysSet.add(ck);
+      const rId = getDrillDownId(row, rowDim);
+      if (rId && !rowDrillIds.has(rk)) rowDrillIds.set(rk, rId);
+      const cId = getDrillDownId(row, colDim);
+      if (cId && !colDrillIds.has(ck)) colDrillIds.set(ck, cId);
       const key = `${rk}\0${ck}`;
       const prev = cellMap.get(key) ?? new Decimal(0);
       cellMap.set(key, prev.plus(new Decimal(row.total_cost)));
@@ -314,7 +458,6 @@ export function CostsPage() {
     const rowKeys = [...rowKeysSet].sort();
     const colKeys = [...colKeysSet].sort();
 
-    // Row totals
     const rowTotals = new Map<string, Decimal>();
     for (const rk of rowKeys) {
       let sum = new Decimal(0);
@@ -323,7 +466,6 @@ export function CostsPage() {
       rowTotals.set(rk, sum);
     }
 
-    // Column totals
     const colTotals = new Map<string, Decimal>();
     for (const ck of colKeys) {
       let sum = new Decimal(0);
@@ -332,54 +474,64 @@ export function CostsPage() {
       colTotals.set(ck, sum);
     }
 
-    const grandTotal = [...rowTotals.values()].reduce(
-      (a, b) => a.plus(b),
-      new Decimal(0),
-    );
+    const grandTotal = [...rowTotals.values()].reduce((a, b) => a.plus(b), new Decimal(0));
 
-    return { rowDim, colDim, rowKeys, colKeys, cellMap, rowTotals, colTotals, grandTotal };
+    return {
+      rowDim,
+      colDim,
+      rowKeys,
+      colKeys,
+      rowDrillIds,
+      colDrillIds,
+      cellMap,
+      rowTotals,
+      colTotals,
+      grandTotal,
+    };
   }, [rows, isSingleDimension, selectedDimensions]);
+
+  const activeDim = selectedDimensions[0];
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('analyticsCosts.title')}</h1>
-          <p className="text-muted-foreground">{t('analyticsCosts.subtitle')}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          {/* Time range selector */}
-          <div
-            role="radiogroup"
-            aria-label={t('analyticsCosts.rangeLabel')}
-            className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-xs"
-          >
-            {TIME_RANGE_OPTIONS.map((r) => (
-              <button
-                key={r}
-                type="button"
-                role="radio"
-                aria-checked={timeRange === r}
-                onClick={() => setTimeRange(r)}
-                className={`rounded px-2 py-1 font-medium transition-colors ${
-                  timeRange === r
-                    ? 'bg-background text-foreground shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {t(`analyticsCosts.range_${r}`)}
-              </button>
-            ))}
-          </div>
+      <PageHeader
+        title={t('analyticsCosts.title')}
+        description={t('analyticsCosts.subtitle')}
+        actions={
+          <>
+            <SegmentedRange
+              value={timeRange}
+              options={rangeOptions}
+              onChange={setTimeRange}
+              label={t('analyticsCosts.rangeLabel')}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8"
+              disabled={exporting || rows.length === 0}
+              onClick={handleExport}
+            >
+              <Download className="h-3.5 w-3.5" />
+              {t('analyticsCosts.export')}
+            </Button>
+          </>
+        }
+      />
 
-          {/* Dimension picker — dropdown + badge chips */}
+      <FilterBar
+        leading={
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="gap-1.5">
+              <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
                 {t('analyticsCosts.groupBy')}
                 <span className="inline-flex items-center gap-1">
                   {selectedDimensions.map((dim, idx) => (
-                    <Badge key={dim} variant="secondary" className="gap-0.5 text-[10px] leading-none">
+                    <Badge
+                      key={dim}
+                      variant="secondary"
+                      className="gap-0.5 text-[10px] leading-none"
+                    >
                       {!isSingleDimension && (
                         <span className="text-muted-foreground">
                           {idx === 0 ? t('analyticsCosts.dimRow') : t('analyticsCosts.dimCol')}
@@ -409,20 +561,53 @@ export function CostsPage() {
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button variant="outline" size="sm" disabled={exporting || rows.length === 0} onClick={handleExport}>
-            <Download className="mr-1.5 h-3.5 w-3.5" />
-            {t('analyticsCosts.export')}
-          </Button>
-          <ApiKeyFilter keys={analyticsKeys} value={selectedApiKey} onChange={setSelectedApiKey} />
-          <TeamFilter teams={teams} value={selectedTeam} onChange={setSelectedTeam} />
-        </div>
-      </div>
+        }
+        fields={filterFields}
+        trailing={
+          selectedApiKey ? (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() =>
+                  void navigate({
+                    to: '/analytics/usage',
+                    search: {
+                      api_key_id: selectedApiKey,
+                      ...(selectedTeam ? { team_id: selectedTeam } : {}),
+                      ...(selectedModel ? { model: selectedModel } : {}),
+                      ...(selectedProvider ? { provider: selectedProvider } : {}),
+                      range: timeRange,
+                    },
+                  })
+                }
+              >
+                {t('analytics.viewKeyUsage')}
+                <ArrowRight className="h-3 w-3" />
+              </Button>
+              {hasPermission('logs:read_all') && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() =>
+                    void navigate({
+                      to: '/logs',
+                      search: { category: 'gateway', q: `api_key_id:${selectedApiKey}` },
+                    })
+                  }
+                >
+                  <ScrollText className="h-3 w-3" />
+                  {t('analytics.viewKeyLogs')}
+                </Button>
+              )}
+            </>
+          ) : undefined
+        }
+      />
 
       <div className={`grid gap-4 ${showPeriodCard ? 'md:grid-cols-2' : 'md:grid-cols-1'}`}>
-        {/* MTD cost + (when configured) budget progress in one card.
-            Empty-budget accounts get the lighter, single-stat shape;
-            once a monthly cap is wired in role constraints, the
-            progress bar materialises in the same slot. */}
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium">{t('analyticsCosts.totalCostMtd')}</CardTitle>
@@ -430,7 +615,11 @@ export function CostsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loading ? <Skeleton className="h-8 w-24" /> : `$${new Decimal(stats.total_cost_mtd).toFixed(2)}`}
+              {loading ? (
+                <Skeleton className="h-8 w-24" />
+              ) : (
+                `$${new Decimal(stats.total_cost_mtd).toFixed(2)}`
+              )}
             </div>
             {!loading && stats.budget_usage_pct != null && (
               <div className="mt-3 space-y-1.5">
@@ -447,7 +636,9 @@ export function CostsPage() {
           <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-2">
               <CardTitle className="text-sm font-medium">
-                {t('analyticsCosts.period.title', { range: t(`analyticsCosts.range_${timeRange}`) })}
+                {t('analyticsCosts.period.title', {
+                  range: t(`analyticsCosts.range_${timeRange}`),
+                })}
               </CardTitle>
               <DollarSign className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
@@ -470,8 +661,12 @@ export function CostsPage() {
                     }
                     aria-label={
                       periodDeltaPct.isNegative()
-                        ? t('analyticsCosts.period.deltaDown', { pct: periodDeltaPct.abs().toFixed(1) })
-                        : t('analyticsCosts.period.deltaUp', { pct: periodDeltaPct.toFixed(1) })
+                        ? t('analyticsCosts.period.deltaDown', {
+                            pct: periodDeltaPct.abs().toFixed(1),
+                          })
+                        : t('analyticsCosts.period.deltaUp', {
+                            pct: periodDeltaPct.toFixed(1),
+                          })
                     }
                   >
                     {periodDeltaPct.isNegative() ? (
@@ -495,19 +690,12 @@ export function CostsPage() {
         )}
       </div>
 
-      {/* Bar chart -- only shown for single-dimension mode. Horizontal
-          layout so long labels like `huggingface/google/gemma-4-3b-it`
-          stay readable along the Y axis instead of stacking + overlapping
-          under vertical bars. */}
       {isSingleDimension && (
         <Card>
           <CardHeader>
-            {/* The chart follows the selected grouping, so its title has
-                to as well — it read "Cost by Model" even when the rows
-                below were grouped by user. */}
             <CardTitle className="text-base">
               {t('analyticsCosts.costByDimension', {
-                dimension: t(`analyticsCosts.group.${selectedDimensions[0]}`),
+                dimension: t(`analyticsCosts.group.${activeDim}`),
               })}
             </CardTitle>
           </CardHeader>
@@ -515,15 +703,13 @@ export function CostsPage() {
             {loading ? (
               <Skeleton className="h-48 w-full" />
             ) : chartData.length === 0 ? (
-              <div className="flex h-48 items-center justify-center text-muted-foreground">{t('analyticsCosts.noCosts')}</div>
+              <div className="flex h-48 items-center justify-center text-muted-foreground">
+                {t('analyticsCosts.noCosts')}
+              </div>
             ) : (
               <ChartContainer
                 config={COST_CHART_CONFIG}
                 className="aspect-auto w-full"
-                // Per-row height + breathing room; 36 px / bar lines
-                // up with the YAxis tick spacing recharts picks by
-                // default and keeps a 2-bar chart from collapsing into
-                // one fat slab.
                 style={{ height: Math.max(192, chartData.length * 36 + 32) }}
               >
                 <BarChart
@@ -550,17 +736,25 @@ export function CostsPage() {
                   <ChartTooltip
                     content={
                       <ChartTooltipContent
-                        // Show the full (untruncated) label in the
-                        // tooltip — the YAxis tick truncates to ~24
-                        // chars so the gutter doesn't blow up.
-                        labelFormatter={(_, payload) =>
-                          payload?.[0]?.payload?.fullLabel ?? ''
-                        }
+                        labelFormatter={(_, payload) => payload?.[0]?.payload?.fullLabel ?? ''}
                         formatter={(v) => `$${Number(v).toFixed(4)}`}
                       />
                     }
                   />
-                  <Bar dataKey="cost" fill="var(--color-cost)" radius={[0, 3, 3, 0]} />
+                  <Bar
+                    dataKey="cost"
+                    fill="var(--color-cost)"
+                    radius={[0, 3, 3, 0]}
+                    className={
+                      activeDim === 'api_key' || activeDim === 'model' || activeDim === 'provider'
+                        ? 'cursor-pointer'
+                        : undefined
+                    }
+                    onClick={(data) => {
+                      const drillId = (data as { drillId?: string | null })?.drillId;
+                      if (drillId) drillDownDimension(activeDim, drillId);
+                    }}
+                  />
                 </BarChart>
               </ChartContainer>
             )}
@@ -598,11 +792,10 @@ export function CostsPage() {
               <p className="text-sm text-muted-foreground">{t('analyticsCosts.noCosts')}</p>
             </div>
           ) : isSingleDimension ? (
-            /* ---------- Single-dimension: original flat table ---------- */
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>{t(`analyticsCosts.group.${selectedDimensions[0]}`)}</TableHead>
+                  <TableHead>{t(`analyticsCosts.group.${activeDim}`)}</TableHead>
                   <TableHead className="text-right">{t('analyticsCosts.requests')}</TableHead>
                   <TableHead className="text-right">{t('analyticsCosts.inputTokens')}</TableHead>
                   <TableHead className="text-right">{t('analyticsCosts.outputTokens')}</TableHead>
@@ -616,13 +809,33 @@ export function CostsPage() {
                   const pct = totalCost.greaterThan(0)
                     ? cost.dividedBy(totalCost).times(100).toNumber()
                     : 0;
-                  const label = getDimensionValue(row, selectedDimensions[0]);
+                  const label = getDimensionValue(row, activeDim);
+                  const drillId = getDrillDownId(row, activeDim);
                   return (
-                    <TableRow key={label}>
-                      <TableCell className="font-mono text-xs">{label}</TableCell>
-                      <TableCell className="text-right">{row.request_count.toLocaleString()}</TableCell>
-                      <TableCell className="text-right">{row.input_tokens.toLocaleString()}</TableCell>
-                      <TableCell className="text-right">{row.output_tokens.toLocaleString()}</TableCell>
+                    <TableRow key={drillId ?? label}>
+                      <TableCell className="font-mono text-xs">
+                        {drillId ? (
+                          <button
+                            type="button"
+                            onClick={() => drillDownDimension(activeDim, drillId)}
+                            title={t('analyticsCosts.clickToDrillDown')}
+                            className="inline-flex items-center gap-1 text-left font-mono text-xs text-foreground underline-offset-4 hover:text-primary hover:underline"
+                          >
+                            {label}
+                          </button>
+                        ) : (
+                          label
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {row.request_count.toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {row.input_tokens.toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {row.output_tokens.toLocaleString()}
+                      </TableCell>
                       <TableCell className="text-right">${cost.toFixed(4)}</TableCell>
                       <TableCell className="text-right">{pct.toFixed(1)}%</TableCell>
                     </TableRow>
@@ -631,42 +844,75 @@ export function CostsPage() {
               </TableBody>
             </Table>
           ) : pivotData ? (
-            /* ---------- Two-dimension: pivot table ---------- */
             <div className="overflow-x-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
                     <TableHead>
-                      {t(`analyticsCosts.group.${pivotData.rowDim}`)} / {t(`analyticsCosts.group.${pivotData.colDim}`)}
+                      {t(`analyticsCosts.group.${pivotData.rowDim}`)} /{' '}
+                      {t(`analyticsCosts.group.${pivotData.colDim}`)}
                     </TableHead>
-                    {pivotData.colKeys.map((ck) => (
-                      <TableHead key={ck} className="text-right font-mono text-xs">
-                        {ck}
-                      </TableHead>
-                    ))}
-                    <TableHead className="text-right font-semibold">{t('analyticsCosts.pivotTotal')}</TableHead>
+                    {pivotData.colKeys.map((ck) => {
+                      const colDrillId = pivotData.colDrillIds.get(ck);
+                      return (
+                        <TableHead key={ck} className="text-right font-mono text-xs">
+                          {colDrillId ? (
+                            <button
+                              type="button"
+                              onClick={() => drillDownDimension(pivotData.colDim, colDrillId)}
+                              title={t('analyticsCosts.clickToDrillDown')}
+                              className="font-mono text-xs underline-offset-4 hover:text-primary hover:underline"
+                            >
+                              {ck}
+                            </button>
+                          ) : (
+                            ck
+                          )}
+                        </TableHead>
+                      );
+                    })}
+                    <TableHead className="text-right font-semibold">
+                      {t('analyticsCosts.pivotTotal')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {pivotData.rowKeys.map((rk) => (
-                    <TableRow key={rk}>
-                      <TableCell className="font-mono text-xs">{rk}</TableCell>
-                      {pivotData.colKeys.map((ck) => {
-                        const val = pivotData.cellMap.get(`${rk}\0${ck}`) ?? new Decimal(0);
-                        return (
-                          <TableCell key={ck} className="text-right tabular-nums">
-                            {val.greaterThan(0) ? `$${val.toFixed(2)}` : '—'}
-                          </TableCell>
-                        );
-                      })}
-                      <TableCell className="text-right font-semibold tabular-nums">
-                        ${(pivotData.rowTotals.get(rk) ?? new Decimal(0)).toFixed(2)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {/* Column totals row */}
+                  {pivotData.rowKeys.map((rk) => {
+                    const rowDrillId = pivotData.rowDrillIds.get(rk);
+                    return (
+                      <TableRow key={rk}>
+                        <TableCell className="font-mono text-xs">
+                          {rowDrillId ? (
+                            <button
+                              type="button"
+                              onClick={() => drillDownDimension(pivotData.rowDim, rowDrillId)}
+                              title={t('analyticsCosts.clickToDrillDown')}
+                              className="text-left font-mono text-xs underline-offset-4 hover:text-primary hover:underline"
+                            >
+                              {rk}
+                            </button>
+                          ) : (
+                            rk
+                          )}
+                        </TableCell>
+                        {pivotData.colKeys.map((ck) => {
+                          const val = pivotData.cellMap.get(`${rk}\0${ck}`) ?? new Decimal(0);
+                          return (
+                            <TableCell key={ck} className="text-right tabular-nums">
+                              {val.greaterThan(0) ? `$${val.toFixed(2)}` : '—'}
+                            </TableCell>
+                          );
+                        })}
+                        <TableCell className="text-right font-semibold tabular-nums">
+                          ${(pivotData.rowTotals.get(rk) ?? new Decimal(0)).toFixed(2)}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
                   <TableRow className="border-t-2">
-                    <TableCell className="font-semibold">{t('analyticsCosts.pivotTotal')}</TableCell>
+                    <TableCell className="font-semibold">
+                      {t('analyticsCosts.pivotTotal')}
+                    </TableCell>
                     {pivotData.colKeys.map((ck) => (
                       <TableCell key={ck} className="text-right font-semibold tabular-nums">
                         ${(pivotData.colTotals.get(ck) ?? new Decimal(0)).toFixed(2)}

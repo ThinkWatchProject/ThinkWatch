@@ -52,7 +52,6 @@
     "copied": "¡Copiado!",
     "done": "Listo",
     "edit": "Editar",
-    "all": "Todos",
     "none": "Ninguno",
     "selectAll": "Seleccionar todo",
     "clearAll": "Limpiar",
@@ -873,7 +872,10 @@
       "limits": "Límites"
     },
     "viewUsage": "Ver uso",
-    "viewLogs": "Ver registros"
+    "viewLogs": "Ver registros",
+    "searchPlaceholder": "Buscar claves…",
+    "usage30d": "Uso (30 d)",
+    "usageRequests": "{{count}} sol."
   },
   "models": {
     "upstreamRefuses": "rechazado por upstream",
@@ -933,7 +935,6 @@
       "cacheWrite1h": "Escritura caché 1h ×"
     },
     "status": {
-      "all": "Todos los modelos",
       "active": "Activos",
       "disabled": "Deshabilitados",
       "unrouted": "Sin ruta"
@@ -1368,7 +1369,6 @@
   "mcpTools": {
     "title": "Herramientas MCP",
     "subtitle": "Explora las herramientas disponibles en los servidores MCP",
-    "allServers": "Todos los servidores",
     "noTools": "Aún no se ha descubierto ninguna herramienta.",
     "noToolsHint": "Usa \"Descubrir herramientas\" en un servidor para llenar esta lista.",
     "noDescription": "Sin descripción",
@@ -1398,17 +1398,20 @@
     "assignedAt": "Asignado"
   },
   "analytics": {
-    "teamFilter": "Equipo",
-    "allTeams": "Todos los equipos",
-    "apiKeyFilter": "Clave API",
-    "allApiKeys": "Todas las claves API",
-    "clearApiKey": "Limpiar filtro de clave API",
     "searchApiKeys": "Buscar por nombre, prefijo o correo…",
     "noMatchingApiKeys": "No hay claves API coincidentes",
     "inactiveKeyTag": "Inactiva",
-    "filteredByKey": "Filtrado por clave API:",
     "viewKeyCosts": "Ver desglose de costos",
-    "viewKeyLogs": "Ver registros de pasarela"
+    "viewKeyLogs": "Ver registros de pasarela",
+    "filterField": {
+      "apiKey": "Clave API",
+      "team": "Equipo",
+      "model": "Modelo",
+      "provider": "Proveedor"
+    },
+    "searchModels": "Buscar modelos…",
+    "searchProviders": "Buscar proveedores…",
+    "viewKeyUsage": "Ver desglose de uso"
   },
   "analyticsUsage": {
     "title": "Analítica de uso",
@@ -1423,7 +1426,8 @@
     "inputTokens": "Tokens de entrada",
     "outputTokens": "Tokens de salida",
     "totalCost": "Costo total",
-    "noUsage": "Aún no hay datos de uso disponibles."
+    "noUsage": "Aún no hay datos de uso disponibles.",
+    "clickToFilterModel": "Haz clic para filtrar por este modelo"
   },
   "analyticsCosts": {
     "title": "Analítica de costos",
@@ -1462,7 +1466,8 @@
       "deltaUp": "Aumentó {{pct}}% frente al período anterior",
       "deltaDown": "Disminuyó {{pct}}% frente al período anterior",
       "noPrior": "sin período anterior"
-    }
+    },
+    "clickToDrillDown": "Haz clic para filtrar y desglosar"
   },
   "limits": {
     "title": "Límites de tasa y presupuestos",
@@ -2216,7 +2221,10 @@
       "imagePart": "Imagen",
       "charCount": "{{count}} caracteres",
       "expandText": "Mostrar todo ({{chars}} caracteres)",
-      "collapseText": "Contraer"
+      "collapseText": "Contraer",
+      "searchButton": "Buscar en cuerpo",
+      "chipLabel": "Cuerpo",
+      "clearSearch": "Limpiar búsqueda de cuerpo"
     },
     "col": {
       "time": "Hora",
@@ -2556,5 +2564,16 @@
       "enterprise": "Enterprise",
       "custom": "Personalizado"
     }
+  },
+  "filters": {
+    "filter": "Filtrar",
+    "addFilter": "Añadir filtro",
+    "chooseField": "Filtrar por",
+    "searchOptions": "Buscar opciones…",
+    "noOptions": "No hay opciones coincidentes",
+    "backToFields": "Volver a los campos",
+    "removeField": "Quitar filtro de {{field}}",
+    "clearAll": "Limpiar",
+    "clearSearch": "Limpiar búsqueda"
   }
 }

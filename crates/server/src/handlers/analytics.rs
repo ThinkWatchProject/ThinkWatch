@@ -8,7 +8,7 @@ use think_watch_common::cost_decimal::decode_i128;
 use think_watch_common::errors::AppError;
 
 use crate::app::AppState;
-use crate::handlers::clickhouse_util::{ch_client, ch_read_failed};
+use crate::handlers::clickhouse_util::{ch_available, ch_client, ch_or_default, ch_read_failed};
 use crate::handlers::time_range::{RangeQuery, TimeRange};
 use crate::middleware::auth_guard::AuthUser;
 use crate::services::analytics_repository as repo;
@@ -91,10 +91,12 @@ struct ApiKeyFilter {
     lineage_id: Option<uuid::Uuid>,
 }
 
-/// 统一拼装分析查询中的权限与 API 密钥过滤片段（所有列名均来自编译期白名单常量）。
+/// 统一拼装分析查询中的权限、API 密钥、模型与供应商过滤片段（所有列名均来自编译期白名单常量）。
 struct ScopeSql<'a> {
     user_ids: Option<&'a [String]>,
     api_key: Option<&'a ApiKeyFilter>,
+    model: Option<&'a str>,
+    provider: Option<&'a str>,
 }
 
 impl<'a> ScopeSql<'a> {
@@ -108,6 +110,12 @@ impl<'a> ScopeSql<'a> {
             buf.push_str(kf.column);
             buf.push_str(" = ?");
         }
+        if self.model.is_some() {
+            buf.push_str(" AND model_id = ?");
+        }
+        if self.provider.is_some() {
+            buf.push_str(" AND provider = ?");
+        }
         buf
     }
 
@@ -118,7 +126,46 @@ impl<'a> ScopeSql<'a> {
         if let Some(kf) = self.api_key {
             q = q.bind(kf.value.as_str());
         }
+        if let Some(model) = self.model {
+            q = q.bind(model);
+        }
+        if let Some(provider) = self.provider {
+            q = q.bind(provider);
+        }
         q
+    }
+}
+
+/// 去除首尾空白并忽略空字符串，避免 `?model=` 误拼出精确空值匹配。
+fn normalize_filter(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 统一计算分析查询的窗口起始时间：支持 `24h` / `7d` / `30d` / `mtd`。
+fn resolve_analytics_window_start(
+    range: Option<&str>,
+    default_range: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    match range.unwrap_or(default_range) {
+        "24h" => TimeRange::Day.window_start(now),
+        "7d" => TimeRange::Week.window_start(now),
+        "30d" => TimeRange::Month.window_start(now),
+        "mtd" => now
+            .date_naive()
+            .with_day(1)
+            .unwrap_or(now.date_naive())
+            .and_hms_opt(0, 0, 0)
+            .expect("valid hms")
+            .and_utc(),
+        _ if default_range == "mtd" => now
+            .date_naive()
+            .with_day(1)
+            .unwrap_or(now.date_naive())
+            .and_hms_opt(0, 0, 0)
+            .expect("valid hms")
+            .and_utc(),
+        _ => TimeRange::Month.window_start(now),
     }
 }
 
@@ -219,6 +266,203 @@ pub async fn list_analytics_keys(
     Ok(Json(items))
 }
 
+/// 单把 API 密钥（按轮换谱系聚合）在指定时间窗内的请求数、Token 与费用汇总。
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ApiKeyUsageSummary {
+    /// 密钥稳定标识（优先 `api_key_lineage_id`，历史无谱系日志回退 `api_key_id`）。
+    pub api_key_id: String,
+    pub request_count: i64,
+    pub total_tokens: i64,
+    #[schema(value_type = String)]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_cost: Decimal,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct KeyUsageSummaryQuery {
+    /// 时间范围：`24h` | `7d` | `30d`（默认）| `mtd`。
+    pub range: Option<String>,
+    /// 可选团队范围过滤。
+    pub team_id: Option<uuid::Uuid>,
+}
+
+/// 批量返回当前调用方可见范围内各 API 密钥的聚合用量，供 API 密钥列表页一次查询展示。
+#[utoipa::path(
+    get,
+    path = "/api/analytics/keys/summary",
+    tag = "Analytics",
+    params(KeyUsageSummaryQuery),
+    responses(
+        (status = 200, description = "Aggregated usage summary per API key", body = Vec<ApiKeyUsageSummary>),
+        (status = 401, description = "Unauthorized"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn list_key_usage_summary(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<KeyUsageSummaryQuery>,
+) -> Result<Json<Vec<ApiKeyUsageSummary>>, AppError> {
+    if !ch_available(&state) {
+        return Ok(Json(Vec::new()));
+    }
+    let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
+    if matches!(user_filter, Some(ref v) if v.is_empty()) {
+        return Ok(Json(Vec::new()));
+    }
+
+    let now = chrono::Utc::now();
+    let window_start = resolve_analytics_window_start(params.range.as_deref(), "30d", now);
+    let from = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
+    let ch = ch_client(&state)?;
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: None,
+        model: None,
+        provider: None,
+    };
+    let scope_sql = scope.sql_fragment();
+
+    #[derive(clickhouse::Row, Deserialize)]
+    struct KeySummaryCh {
+        key_id: String,
+        request_count: u64,
+        total_tokens: u64,
+        total_cost: i128,
+    }
+
+    let sql = format!(
+        "SELECT \
+            ifNull(api_key_lineage_id, ifNull(api_key_id, '')) AS key_id, \
+            toUInt64(count()) AS request_count, \
+            toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
+            sum(ifNull(cost_usd, 0)) AS total_cost \
+         FROM gateway_logs \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         WHERE ifNull(api_key_lineage_id, ifNull(api_key_id, '')) != '' \
+         GROUP BY key_id"
+    );
+
+    let rows: Vec<KeySummaryCh> = ch_or_default(
+        scope
+            .bind(ch.query(&sql).bind(&from))
+            .fetch_all::<KeySummaryCh>()
+            .await,
+        "analytics_keys_summary",
+    );
+
+    let items = rows
+        .into_iter()
+        .filter(|r| !r.key_id.is_empty())
+        .map(|r| ApiKeyUsageSummary {
+            api_key_id: r.key_id,
+            request_count: r.request_count as i64,
+            total_tokens: r.total_tokens as i64,
+            total_cost: decode_i128(r.total_cost),
+        })
+        .collect();
+    Ok(Json(items))
+}
+
+/// 分析页动态筛选器候选值（仅包含当前权限与时间窗内真实出现过的模型和供应商，按调用量降序）。
+#[derive(Debug, Default, Serialize, utoipa::ToSchema)]
+pub struct AnalyticsFilterOptions {
+    pub models: Vec<String>,
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct AnalyticsFiltersQuery {
+    /// 时间范围：`24h` | `7d` | `30d`（默认）| `mtd`。
+    pub range: Option<String>,
+    /// 可选团队范围过滤。
+    pub team_id: Option<uuid::Uuid>,
+}
+
+/// 返回分析页动态筛选器的模型与供应商候选项（仅限调用方权限范围内有真实调用记录的项）。
+#[utoipa::path(
+    get,
+    path = "/api/analytics/filters",
+    tag = "Analytics",
+    params(AnalyticsFiltersQuery),
+    responses(
+        (status = 200, description = "Available model and provider filter options", body = AnalyticsFilterOptions),
+        (status = 401, description = "Unauthorized"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn list_analytics_filters(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<AnalyticsFiltersQuery>,
+) -> Result<Json<AnalyticsFilterOptions>, AppError> {
+    if !ch_available(&state) {
+        return Ok(Json(AnalyticsFilterOptions::default()));
+    }
+    let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
+    if matches!(user_filter, Some(ref v) if v.is_empty()) {
+        return Ok(Json(AnalyticsFilterOptions::default()));
+    }
+
+    let now = chrono::Utc::now();
+    let window_start = resolve_analytics_window_start(params.range.as_deref(), "30d", now);
+    let from = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
+    let ch = ch_client(&state)?;
+    let scope = ScopeSql {
+        user_ids: user_filter.as_deref(),
+        api_key: None,
+        model: None,
+        provider: None,
+    };
+    let scope_sql = scope.sql_fragment();
+
+    #[derive(clickhouse::Row, Deserialize)]
+    struct DimVal {
+        val: String,
+    }
+
+    let models_sql = format!(
+        "SELECT ifNull(model_id, '') AS val \
+         FROM gateway_logs \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         WHERE ifNull(model_id, '') != '' \
+         GROUP BY val \
+         ORDER BY count() DESC, val ASC \
+         LIMIT 500"
+    );
+    let providers_sql = format!(
+        "SELECT ifNull(provider, '') AS val \
+         FROM gateway_logs \
+         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         WHERE ifNull(provider, '') != '' \
+         GROUP BY val \
+         ORDER BY count() DESC, val ASC \
+         LIMIT 500"
+    );
+
+    let (model_res, provider_res) = tokio::join!(
+        scope
+            .bind(ch.query(&models_sql).bind(&from))
+            .fetch_all::<DimVal>(),
+        scope
+            .bind(ch.query(&providers_sql).bind(&from))
+            .fetch_all::<DimVal>(),
+    );
+
+    let models = ch_or_default(model_res, "analytics_filter_models")
+        .into_iter()
+        .map(|r| r.val)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let providers = ch_or_default(provider_res, "analytics_filter_providers")
+        .into_iter()
+        .map(|r| r.val)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    Ok(Json(AnalyticsFilterOptions { models, providers }))
+}
+
 /// ClickHouse bucket-start expression for the selected range — mirrors
 /// what `TimeRange::trunc_unit` gives PG. Hourly buckets on 24h,
 /// daily buckets on 7d/30d.
@@ -257,6 +501,11 @@ pub struct UsageStats {
     tag = "Analytics",
     params(
         ("range" = Option<String>, Query, description = "24h | 7d | 30d (default 24h)"),
+        ("compare" = Option<bool>, Query, description = "Include previous window totals"),
+        ("team_id" = Option<uuid::Uuid>, Query, description = "Filter by team ID"),
+        ("api_key_id" = Option<uuid::Uuid>, Query, description = "Filter by API key ID (rotation-transparent)"),
+        ("model" = Option<String>, Query, description = "Filter by exact model ID"),
+        ("provider" = Option<String>, Query, description = "Filter by exact provider name"),
     ),
     responses(
         (status = 200, description = "Usage statistics over the selected range", body = UsageStats),
@@ -294,6 +543,8 @@ pub async fn get_usage_stats(
     let scope = ScopeSql {
         user_ids: user_filter.as_deref(),
         api_key: key_filter.as_ref(),
+        model: normalize_filter(q.model.as_deref()),
+        provider: normalize_filter(q.provider.as_deref()),
     };
     let scope_sql = scope.sql_fragment();
 
@@ -425,6 +676,10 @@ pub struct AnalyticsQuery {
     pub team_id: Option<uuid::Uuid>,
     /// 按指定 API 密钥筛选（轮换透明，聚合同一 lineage_id 下全部代次）。
     pub api_key_id: Option<uuid::Uuid>,
+    /// 按指定模型 ID 精确筛选。
+    pub model: Option<String>,
+    /// 按指定供应商名称精确筛选。
+    pub provider: Option<String>,
     /// Time window: `24h` / `7d` / `30d` / `mtd` (month-to-date).
     /// Defaults to `30d` if absent — without this default, the
     /// query scans the entire CH retention window (~90 days) per
@@ -465,18 +720,7 @@ pub async fn get_usage(
     // the dashboard range selector. Unknown values fall through to
     // the default rather than 400ing.
     let now = chrono::Utc::now();
-    let window_start = match params.range.as_deref().unwrap_or("30d") {
-        "24h" => TimeRange::Day.window_start(now),
-        "7d" => TimeRange::Week.window_start(now),
-        "mtd" => now
-            .date_naive()
-            .with_day(1)
-            .unwrap_or(now.date_naive())
-            .and_hms_opt(0, 0, 0)
-            .expect("valid hms")
-            .and_utc(),
-        _ => TimeRange::Month.window_start(now),
-    };
+    let window_start = resolve_analytics_window_start(params.range.as_deref(), "30d", now);
     let from = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
 
     // `total_cost` here is the raw i128 ClickHouse returns for
@@ -498,6 +742,8 @@ pub async fn get_usage(
     let scope = ScopeSql {
         user_ids: user_filter.as_deref(),
         api_key: key_filter.as_ref(),
+        model: normalize_filter(params.model.as_deref()),
+        provider: normalize_filter(params.provider.as_deref()),
     };
     let scope_sql = scope.sql_fragment();
     let usage_sql = format!(
@@ -582,6 +828,11 @@ pub struct CostBucket(#[serde(with = "rust_decimal::serde::str")] pub Decimal);
     tag = "Analytics",
     params(
         ("range" = Option<String>, Query, description = "24h | 7d | 30d (default 24h)"),
+        ("compare" = Option<bool>, Query, description = "Include previous window totals"),
+        ("team_id" = Option<uuid::Uuid>, Query, description = "Filter by team ID"),
+        ("api_key_id" = Option<uuid::Uuid>, Query, description = "Filter by API key ID (rotation-transparent)"),
+        ("model" = Option<String>, Query, description = "Filter by exact model ID"),
+        ("provider" = Option<String>, Query, description = "Filter by exact provider name"),
     ),
     responses(
         (status = 200, description = "Cost summary over the selected range", body = CostStats),
@@ -611,6 +862,8 @@ pub async fn get_cost_stats(
     let scope = ScopeSql {
         user_ids: user_filter.as_deref(),
         api_key: key_filter.as_ref(),
+        model: normalize_filter(q.model.as_deref()),
+        provider: normalize_filter(q.provider.as_deref()),
     };
     let scope_sql = scope.sql_fragment();
 
@@ -796,6 +1049,9 @@ pub async fn get_cost_stats(
 pub struct CostItem {
     /// Dimension name → display value for each requested `group_by` dimension.
     pub dimensions: std::collections::HashMap<String, String>,
+    /// 维度原始标识（如 `api_key` 对应的真实 UUID、`model`/`provider` 精确值），供前端无损点击下钻。
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub dimension_ids: std::collections::HashMap<String, String>,
     pub request_count: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -937,6 +1193,10 @@ pub struct CostsQuery {
     pub team_id: Option<uuid::Uuid>,
     /// 按指定 API 密钥筛选（轮换透明，聚合同一 lineage_id 下全部代次）。
     pub api_key_id: Option<uuid::Uuid>,
+    /// 按指定模型 ID 精确筛选。
+    pub model: Option<String>,
+    /// 按指定供应商名称精确筛选。
+    pub provider: Option<String>,
 }
 
 #[utoipa::path(
@@ -966,18 +1226,7 @@ pub async fn get_costs(
 
     // Range: default = month-to-date (the page's original semantics).
     let now = chrono::Utc::now();
-    let window_start = match params.range.as_deref().unwrap_or("mtd") {
-        "24h" => TimeRange::Day.window_start(now),
-        "7d" => TimeRange::Week.window_start(now),
-        "30d" => TimeRange::Month.window_start(now),
-        _ => now
-            .date_naive()
-            .with_day(1)
-            .unwrap_or(now.date_naive())
-            .and_hms_opt(0, 0, 0)
-            .expect("valid hms")
-            .and_utc(),
-    };
+    let window_start = resolve_analytics_window_start(params.range.as_deref(), "mtd", now);
     let user_filter = analytics_user_id_filter(&auth_user, &state.db, params.team_id).await?;
     let key_filter = resolve_api_key_filter(&state.db, params.api_key_id).await?;
     if matches!(user_filter, Some(ref v) if v.is_empty()) {
@@ -1035,6 +1284,8 @@ pub async fn get_costs(
     let scope = ScopeSql {
         user_ids: user_filter.as_deref(),
         api_key: key_filter.as_ref(),
+        model: normalize_filter(params.model.as_deref()),
+        provider: normalize_filter(params.provider.as_deref()),
     };
     let scope_sql = scope.sql_fragment();
     let sql = format!(
@@ -1205,24 +1456,40 @@ pub async fn get_costs(
             total_out += out_tok;
             total_cost_sum += cost;
             let mut dimensions = std::collections::HashMap::new();
-            for (i, (d, v)) in dims.iter().zip(dim_values).enumerate() {
+            let mut dimension_ids = std::collections::HashMap::new();
+            for (i, (d, raw_v)) in dims.iter().zip(dim_values).enumerate() {
+                // 记录可用于精准下钻的原始维度值，排除空值与占位标记。
+                match d {
+                    CostGroupBy::ApiKey => {
+                        if uuid::Uuid::parse_str(&raw_v).is_ok() {
+                            dimension_ids.insert(d.key().to_string(), raw_v.clone());
+                        }
+                    }
+                    CostGroupBy::Model | CostGroupBy::Provider | CostGroupBy::User => {
+                        if !raw_v.is_empty() && raw_v != "(none)" {
+                            dimension_ids.insert(d.key().to_string(), raw_v.clone());
+                        }
+                    }
+                    CostGroupBy::CostCenter => {}
+                }
                 // A user or API key that has since been deleted keeps their spend in
                 // the report — fall back to the id rather than dropping the row.
                 let v = if Some(i) == user_idx {
-                    user_labels.get(&v).cloned().unwrap_or(v)
+                    user_labels.get(&raw_v).cloned().unwrap_or(raw_v)
                 } else if Some(i) == api_key_idx {
-                    if v.is_empty() {
+                    if raw_v.is_empty() {
                         "(none)".to_string()
                     } else {
-                        api_key_labels.get(&v).cloned().unwrap_or(v)
+                        api_key_labels.get(&raw_v).cloned().unwrap_or(raw_v)
                     }
                 } else {
-                    v
+                    raw_v
                 };
                 dimensions.insert(d.key().to_string(), v);
             }
             CostItem {
                 dimensions,
+                dimension_ids,
                 request_count: req,
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -1382,7 +1649,9 @@ mod helper_tests {
         assert_eq!(
             ScopeSql {
                 user_ids: None,
-                api_key: None
+                api_key: None,
+                model: None,
+                provider: None,
             }
             .sql_fragment(),
             ""
@@ -1390,7 +1659,9 @@ mod helper_tests {
         assert_eq!(
             ScopeSql {
                 user_ids: Some(&user_ids),
-                api_key: None
+                api_key: None,
+                model: None,
+                provider: None,
             }
             .sql_fragment(),
             " AND has(?, user_id)"
@@ -1398,7 +1669,9 @@ mod helper_tests {
         assert_eq!(
             ScopeSql {
                 user_ids: None,
-                api_key: Some(&kf_lineage)
+                api_key: Some(&kf_lineage),
+                model: None,
+                provider: None,
             }
             .sql_fragment(),
             " AND api_key_lineage_id = ?"
@@ -1406,11 +1679,68 @@ mod helper_tests {
         assert_eq!(
             ScopeSql {
                 user_ids: Some(&user_ids),
-                api_key: Some(&kf_raw)
+                api_key: Some(&kf_raw),
+                model: Some("gpt-5"),
+                provider: Some("openai"),
             }
             .sql_fragment(),
-            " AND has(?, user_id) AND api_key_id = ?"
+            " AND has(?, user_id) AND api_key_id = ? AND model_id = ? AND provider = ?"
         );
+    }
+
+    #[test]
+    fn normalize_filter_trims_and_ignores_blank() {
+        assert_eq!(normalize_filter(None), None);
+        assert_eq!(normalize_filter(Some("")), None);
+        assert_eq!(normalize_filter(Some("   ")), None);
+        assert_eq!(normalize_filter(Some(" gpt-5 ")), Some("gpt-5"));
+    }
+
+    #[test]
+    fn cost_item_omits_empty_dimension_ids_and_keeps_populated() {
+        let mut dimensions = std::collections::HashMap::new();
+        dimensions.insert("api_key".to_string(), "codex (tw-a91f…)".to_string());
+        let empty_item = CostItem {
+            dimensions: dimensions.clone(),
+            dimension_ids: std::collections::HashMap::new(),
+            request_count: 1,
+            input_tokens: 10,
+            output_tokens: 20,
+            total_cost: Decimal::ZERO,
+        };
+        let empty_json = serde_json::to_string(&empty_item).expect("serializes");
+        assert!(!empty_json.contains("dimension_ids"));
+
+        let mut dimension_ids = std::collections::HashMap::new();
+        dimension_ids.insert("api_key".to_string(), uuid::Uuid::nil().to_string());
+        let full_item = CostItem {
+            dimensions,
+            dimension_ids,
+            request_count: 1,
+            input_tokens: 10,
+            output_tokens: 20,
+            total_cost: Decimal::ZERO,
+        };
+        let val = serde_json::to_value(&full_item).expect("serializes");
+        assert_eq!(
+            val["dimension_ids"]["api_key"],
+            serde_json::json!(uuid::Uuid::nil().to_string())
+        );
+    }
+
+    #[test]
+    fn api_key_usage_summary_serializes_cost_as_string() {
+        use rust_decimal::prelude::FromStr;
+        let summary = ApiKeyUsageSummary {
+            api_key_id: uuid::Uuid::nil().to_string(),
+            request_count: 42,
+            total_tokens: 120_000,
+            total_cost: Decimal::from_str("1.2345").unwrap(),
+        };
+        let val = serde_json::to_value(&summary).expect("serializes");
+        assert_eq!(val["total_cost"], serde_json::json!("1.2345"));
+        assert_eq!(val["request_count"], serde_json::json!(42));
+        assert_eq!(val["total_tokens"], serde_json::json!(120_000));
     }
 
     #[test]
@@ -1532,6 +1862,7 @@ mod helper_tests {
         let breakdown = CostBreakdown {
             items: vec![CostItem {
                 dimensions,
+                dimension_ids: std::collections::HashMap::new(),
                 request_count: 42,
                 input_tokens: 1000,
                 output_tokens: 2000,
