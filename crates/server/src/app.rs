@@ -1527,25 +1527,18 @@ async fn load_providers_into_router(
 
     for row in &route_rows {
         if let Some(materials) = provider_map.get(&row.provider_id) {
-            // NULL (never probed) or an unrecognised value — a row
-            // written by a newer build, or hand-edited — both fall back
-            // to the provider type's dialect, which is what this route
-            // used before protocols became per-route.
-            let protocol = materials
-                .protocol
-                .or_else(|| {
-                    row.upstream_protocol
-                        .as_deref()
-                        .and_then(UpstreamProtocol::parse)
-                })
-                .unwrap_or_else(|| {
-                    UpstreamProtocol::default_for_provider_type(&materials.provider_type)
-                });
+            // 协议优先级：路由级显式/探测协议 > 提供商级默认协议 > 提供商类型默认协议
+            let route_protocol = row
+                .upstream_protocol
+                .as_deref()
+                .and_then(UpstreamProtocol::parse);
+            let protocol = route_protocol.or(materials.protocol).unwrap_or_else(|| {
+                UpstreamProtocol::default_for_provider_type(&materials.provider_type)
+            });
             let Some(upstream) = upstreams.get(&row.provider_id).cloned() else {
                 continue;
             };
-            // The dialects this route can fall back to when the upstream
-            // rejects the configured one.
+            // 未锁定提供商级协议时，保留备选方言列表供运行时自动纠偏
             let alternates = match materials.protocol {
                 Some(_) => Vec::new(),
                 None => {

@@ -447,12 +447,13 @@ pub async fn refresh_provider_status(
         || provider.config_json.get("preset").and_then(Value::as_str) == Some("zai");
 
     let (balance, subscription) = if is_subscription {
-        (
-            None,
-            fetch_provider_subscription_quota(&state, &provider).await?,
-        )
+        let sub = fetch_provider_subscription_quota(&state, &provider).await?;
+        save_status_snapshot(&state, provider.id, Some(None), Some(sub.clone())).await;
+        (None, sub)
     } else {
-        (fetch_provider_balance(&state, &provider).await?, None)
+        let bal = fetch_provider_balance(&state, &provider).await?;
+        save_status_snapshot(&state, provider.id, Some(bal.clone()), Some(None)).await;
+        (bal, None)
     };
     // 刷新可能触发令牌更新并改写 account_meta，因此重读数据库以反映最新账号元数据
     let latest_meta = super::repo::find_live(&state.db, id)

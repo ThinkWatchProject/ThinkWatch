@@ -15,6 +15,13 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Copy, Check, AlertCircle } from 'lucide-react';
 import { api, apiPost, apiPatch, apiDelete, hasPermission } from '@/lib/api';
@@ -649,32 +656,39 @@ function McpAccountOverridesField({
       <Label>{t('apiKeys.mcpOverrides')}</Label>
       <p className="text-xs text-muted-foreground">{t('apiKeys.mcpOverridesHint')}</p>
       <div className="space-y-2 rounded-md border p-3">
-        {choosable.map((c) => (
-          <div key={c.server_id} className="flex items-center justify-between gap-2">
-            <span className="text-sm font-medium">{c.server_name}</span>
-            <select
-              className="h-8 rounded-md border bg-background px-2 text-sm"
-              value={value[c.server_id] ?? ''}
-              onChange={(e) => {
-                const next = { ...value };
-                if (e.target.value) {
-                  next[c.server_id] = e.target.value;
-                } else {
-                  delete next[c.server_id];
-                }
-                onChange(next);
-              }}
-            >
-              <option value="">{t('apiKeys.useDefaultAccount')}</option>
-              {c.accounts.map((a) => (
-                <option key={a.account_label} value={a.account_label}>
-                  {a.account_label}
-                  {a.is_default ? ` (${t('connections.default')})` : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-        ))}
+        {choosable.map((c) => {
+          const DEFAULT_ACCOUNT = '__default__';
+          return (
+            <div key={c.server_id} className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium">{c.server_name}</span>
+              <Select
+                value={value[c.server_id] || DEFAULT_ACCOUNT}
+                onValueChange={(selected) => {
+                  const next = { ...value };
+                  if (selected && selected !== DEFAULT_ACCOUNT) {
+                    next[c.server_id] = selected;
+                  } else {
+                    delete next[c.server_id];
+                  }
+                  onChange(next);
+                }}
+              >
+                <SelectTrigger className="h-8 w-44 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={DEFAULT_ACCOUNT}>{t('apiKeys.useDefaultAccount')}</SelectItem>
+                  {c.accounts.map((a) => (
+                    <SelectItem key={a.account_label} value={a.account_label}>
+                      {a.account_label}
+                      {a.is_default ? ` (${t('connections.default')})` : ''}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

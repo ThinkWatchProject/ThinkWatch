@@ -48,6 +48,7 @@ import { RouteEditorDialog } from './RouteEditorDialog';
 import { RoutingRulesPanel } from './RoutingRulesPanel';
 import { RoutingDryRunDialog } from './RoutingDryRunDialog';
 import { AddToAliasDialog } from './AddToAliasDialog';
+import { getSettingValue, type SettingEntry } from '@/routes/admin/settings/types';
 // Re-export the constants/types that other routes import from
 // `'./models'` (e.g. RoutingModeSection consumes AUTO_TARGETS +
 // RoutingStrategy). They live in `./models/types` now, but the
@@ -86,13 +87,11 @@ function healthByRoute(list: RouteHealthEntry[]): Record<string, RouteHealthEntr
   return m;
 }
 
-/// The global default routing strategy, when the settings hold a valid one.
-function defaultRoutingStrategy(data: {
-  gateway?: { entries?: { key: string; value: unknown }[] };
-}): RoutingStrategy | undefined {
-  const v = data?.gateway?.entries?.find(
-    (e) => e.key === 'gateway.default_routing_strategy',
-  )?.value;
+// 读取全局默认路由策略（GET /api/admin/settings 按分类返回 Record<string, SettingEntry[]>）
+function defaultRoutingStrategy(
+  data: Record<string, SettingEntry[]>,
+): RoutingStrategy | undefined {
+  const v = getSettingValue(data, 'gateway', 'default_routing_strategy');
   if (
     typeof v === 'string' &&
     ['weighted', 'latency', 'health', 'latency_health'].includes(v)
@@ -194,7 +193,7 @@ export function ModelsPage() {
   const settingsQuery = useQuery({
     queryKey: ['admin', 'settings'],
     queryFn: ({ signal }) =>
-      api<{ gateway?: { entries?: { key: string; value: unknown }[] } }>('/api/admin/settings', {
+      api<Record<string, SettingEntry[]>>('/api/admin/settings', {
         signal,
       }),
     select: defaultRoutingStrategy,

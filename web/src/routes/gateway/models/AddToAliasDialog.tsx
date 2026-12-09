@@ -17,10 +17,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { ModelDiscoveryConfig } from '@/routes/admin/settings/ModelDiscoverySettings';
-
-interface SettingsPayload {
-  gateway?: { entries?: { key: string; value: unknown }[] };
-}
+import { getSettingValue, type SettingEntry } from '@/routes/admin/settings/types';
 
 export function AddToAliasDialog({
   open,
@@ -41,14 +38,17 @@ export function AddToAliasDialog({
 
   const settingsQuery = useQuery({
     queryKey: ['admin', 'settings', 'model-discovery-shortcut'],
-    queryFn: ({ signal }) => api<SettingsPayload>('/api/admin/settings', { signal }),
+    queryFn: ({ signal }) => api<Record<string, SettingEntry[]>>('/api/admin/settings', { signal }),
     enabled: open,
   });
 
   const currentConfig: ModelDiscoveryConfig = (() => {
-    const entry = settingsQuery.data?.gateway?.entries?.find((e) => e.key === 'gateway.model_discovery');
-    if (entry && entry.value && typeof entry.value === 'object') {
-      return entry.value as ModelDiscoveryConfig;
+    // GET /api/admin/settings 按分类返回 Record<string, SettingEntry[]>
+    const raw = settingsQuery.data
+      ? getSettingValue(settingsQuery.data, 'gateway', 'model_discovery')
+      : undefined;
+    if (raw && typeof raw === 'object') {
+      return raw as ModelDiscoveryConfig;
     }
     return {};
   })();

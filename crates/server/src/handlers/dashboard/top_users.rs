@@ -17,29 +17,21 @@ use crate::app::AppState;
 use crate::handlers::clickhouse_util::{ch_available, ch_client};
 use crate::middleware::auth_guard::AuthUser;
 
-use super::scope::resolve_dashboard_user_filter;
+use super::scope::{resolve_dashboard_user_filter, resolve_user_display, resolve_user_profiles};
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct TopActiveUserRow {
-    pub user_id: String,
-    /// Best-effort display label — `user_email` snapshotted at write
-    /// time on each `gateway_logs` / `mcp_logs` row, falling back to
-    /// empty when the row predates the email column or the caller was
-    /// unauthenticated.
+    /// 根据 `user_id` 从 `users` 表实时动态查询的当前用户名。
+    pub user_name: String,
+    /// 根据 `user_id` 从 `users` 表实时动态查询的当前邮箱（若用户已物理清理则取日志快照邮箱）。
     pub user_email: String,
-    /// AI gateway requests from this user in the window
-    /// (`gateway_logs.count()`).
+    /// 统计窗口内的 AI 网关请求次数（`gateway_logs.count()`）。
     pub request_count: u64,
-    /// Sum of input+output tokens across this user's AI requests in
-    /// the window. MCP calls don't carry token counts.
+    /// 统计窗口内该用户 AI 请求的输入与输出 Token 总和。
     pub total_tokens: i64,
-    /// MCP tool calls from this user in the window
-    /// (`mcp_logs.count()`). Distinct from `request_count` so
-    /// dashboards can size each lane independently — a user who
-    /// only triggers MCP traffic shouldn't read as "inactive."
+    /// 统计窗口内的 MCP 工具调用次数（`mcp_logs.count()`）。
     pub mcp_call_count: u64,
-    /// ISO-8601 UTC timestamp of the most recent gateway OR mcp
-    /// activity from this user in the window.
+    /// 统计窗口内最近一次网关或 MCP 活跃时间（ISO-8601 UTC）。
     pub last_active: String,
 }
 
@@ -58,7 +50,7 @@ pub struct TopActiveUsersResponse {
 // loses signal.
 const TOP_USERS_LIMIT: u32 = 50;
 
-#[derive(Debug, clickhouse::Row, Deserialize)]
+#[derive(Debug, Clone, clickhouse::Row, Deserialize)]
 struct TopActiveUserChRow {
     user_id: String,
     user_email: String,
@@ -114,8 +106,9 @@ struct TopUsersCacheKey {
     range: crate::handlers::time_range::TimeRange,
 }
 
+type CachedTopUsers = (Vec<TopActiveUserChRow>, u64);
 type TopUsersCache = std::sync::Mutex<
-    std::collections::HashMap<TopUsersCacheKey, (std::time::Instant, TopActiveUsersResponse)>,
+    std::collections::HashMap<TopUsersCacheKey, (std::time::Instant, CachedTopUsers)>,
 >;
 
 fn top_users_cache() -> &'static TopUsersCache {
@@ -151,11 +144,9 @@ fn user_filter_hash(filter: Option<&[String]>) -> u64 {
     h.finish()
 }
 
-/// Shared implementation behind both `/api/dashboard/top-users` (REST)
-/// and the live WebSocket snapshot. Cached for 15 s per (filter, range)
-/// so a busy operator dashboard doesn't pin a CH worker on every WS
-/// tick. Folds the empty-CH / empty-scope short-circuits in one place
-/// so the two call sites can't drift.
+/// `/api/dashboard/top-users` 与 WebSocket 实时快照共用的排行榜查询入口。
+/// ClickHouse 聚合结果按 `(filter, range)` 缓存 15 秒以保护大窗口扫描，
+/// 用户名与邮箱则每次实时从 Postgres `users` 表动态解析，确保用户改名后即刻反映到仪表盘。
 pub(super) async fn fetch_top_active_users(
     state: &AppState,
     user_filter: Option<&[String]>,
@@ -166,67 +157,64 @@ pub(super) async fn fetch_top_active_users(
         range,
     };
 
-    // Fast path: serve from cache if the slot is still fresh. The
-    // lock is released before any await — no holding across yields.
-    // A poisoned mutex falls through to the uncached path *and*
-    // logs once so the silent degradation has a signal.
-    match top_users_cache().lock() {
-        Ok(guard) => {
-            if let Some((stored_at, cached)) = guard.get(&key)
-                && stored_at.elapsed() < TOP_USERS_TTL
-            {
-                return Ok(cached.clone());
+    let cached_ch = match top_users_cache().lock() {
+        Ok(guard) => guard
+            .get(&key)
+            .filter(|(stored_at, _)| stored_at.elapsed() < TOP_USERS_TTL)
+            .map(|(_, data)| data.clone()),
+        Err(e) => {
+            tracing::warn!("top_users_cache mutex poisoned on read; bypassing cache: {e}");
+            None
+        }
+    };
+
+    let (rows, total) = match cached_ch {
+        Some(hit) => hit,
+        None => {
+            let fresh = fetch_top_active_users_uncached(state, user_filter, range).await?;
+            match top_users_cache().lock() {
+                Ok(mut guard) => {
+                    let max_age = TOP_USERS_TTL * 2;
+                    guard.retain(|_, (stored_at, _)| stored_at.elapsed() < max_age);
+                    guard.insert(key, (std::time::Instant::now(), fresh.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!("top_users_cache mutex poisoned on insert; skipping store: {e}")
+                }
             }
+            fresh
         }
-        Err(e) => tracing::warn!("top_users_cache mutex poisoned on read; bypassing cache: {e}"),
-    }
+    };
 
-    let resp = fetch_top_active_users_uncached(state, user_filter, range).await?;
-
-    match top_users_cache().lock() {
-        Ok(mut guard) => {
-            // Opportunistic prune on insert: the cache key is
-            // (filter_hash, range), and filter_hash varies per RBAC
-            // scope. Without eviction the map grows with every
-            // distinct scope ever observed. Sweep entries older than
-            // 2×TTL — anything fresher MIGHT still be a fast-path
-            // hit, anything older is dead weight. Insertion is rare
-            // (once per (scope, range) per 15s), so an O(n) scan over
-            // a tiny map is fine.
-            //
-            // `elapsed()` predicate instead of `now() - max_age`:
-            // `Instant - Duration` panics if the result would predate
-            // the platform zero instant, which can fire on cold-start
-            // hosts where CLOCK_MONOTONIC is small. `elapsed()` is
-            // saturating and safe at all uptimes.
-            let max_age = TOP_USERS_TTL * 2;
-            guard.retain(|_, (stored_at, _)| stored_at.elapsed() < max_age);
-            guard.insert(key, (std::time::Instant::now(), resp.clone()));
-        }
-        Err(e) => tracing::warn!("top_users_cache mutex poisoned on insert; skipping store: {e}"),
-    }
-    Ok(resp)
+    let profiles =
+        resolve_user_profiles(&state.db, rows.iter().map(|r| r.user_id.as_str())).await?;
+    let users = rows
+        .into_iter()
+        .map(|r| {
+            let (user_name, user_email) =
+                resolve_user_display(&profiles, &r.user_id, &r.user_email);
+            TopActiveUserRow {
+                user_name,
+                user_email,
+                request_count: r.request_count,
+                total_tokens: r.total_tokens,
+                mcp_call_count: r.mcp_call_count,
+                last_active: r.last_active,
+            }
+        })
+        .collect();
+    Ok(TopActiveUsersResponse { users, total })
 }
 
 async fn fetch_top_active_users_uncached(
     state: &AppState,
     user_filter: Option<&[String]>,
     range: crate::handlers::time_range::TimeRange,
-) -> Result<TopActiveUsersResponse, AppError> {
+) -> Result<CachedTopUsers, AppError> {
     let window_start = range.window_start(chrono::Utc::now());
 
-    if !ch_available(state) {
-        return Ok(TopActiveUsersResponse {
-            users: vec![],
-            total: 0,
-        });
-    }
-    // Empty team scope short-circuit, same as build_live_snapshot.
-    if matches!(user_filter, Some([])) {
-        return Ok(TopActiveUsersResponse {
-            users: vec![],
-            total: 0,
-        });
+    if !ch_available(state) || matches!(user_filter, Some([])) {
+        return Ok((vec![], 0));
     }
     let ch = ch_client(state)?;
     let from = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -260,7 +248,7 @@ async fn fetch_top_active_users_uncached(
             ch.query(
                 "SELECT \
                     cast(user_id AS String) AS user_id, \
-                    cast(any(user_email) AS String) AS user_email, \
+                    cast(argMax(user_email, last_active) AS String) AS user_email, \
                     toUInt64(sum(api_count)) AS request_count, \
                     toInt64(sum(token_total)) AS total_tokens, \
                     toUInt64(sum(mcp_count)) AS mcp_call_count, \
@@ -299,7 +287,7 @@ async fn fetch_top_active_users_uncached(
             ch.query(
                 "SELECT \
                     cast(user_id AS String) AS user_id, \
-                    cast(any(user_email) AS String) AS user_email, \
+                    cast(argMax(user_email, last_active) AS String) AS user_email, \
                     toUInt64(sum(api_count)) AS request_count, \
                     toInt64(sum(token_total)) AS total_tokens, \
                     toUInt64(sum(mcp_count)) AS mcp_call_count, \
@@ -378,18 +366,7 @@ async fn fetch_top_active_users_uncached(
     let (rows, total) = tokio::try_join!(rows_fut, total_fut)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("top-users CH query: {e}")))?;
 
-    let users = rows
-        .into_iter()
-        .map(|r| TopActiveUserRow {
-            user_id: r.user_id,
-            user_email: r.user_email,
-            request_count: r.request_count,
-            total_tokens: r.total_tokens,
-            mcp_call_count: r.mcp_call_count,
-            last_active: r.last_active,
-        })
-        .collect();
-    Ok(TopActiveUsersResponse { users, total })
+    Ok((rows, total))
 }
 
 #[cfg(test)]

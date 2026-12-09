@@ -1,4 +1,5 @@
 import { useTheme } from '@/hooks/use-theme';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,9 +18,9 @@ export function ThemeToggle() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button className="flex items-center gap-1.5 rounded-md p-1.5 text-sm hover:bg-accent">
-          <Icon className="h-4 w-4" />
-        </button>
+        <Button type="button" variant="ghost" size="icon-sm">
+          <Icon className="size-4" />
+        </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         <DropdownMenuItem onClick={() => setTheme('light')}>

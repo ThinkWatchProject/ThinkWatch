@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,10 +18,10 @@ export function LanguageSwitcher() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button className="flex items-center gap-1.5 rounded-md p-1.5 text-sm hover:bg-accent">
-          <Globe className="h-4 w-4" />
+        <Button type="button" variant="ghost" size="sm" className="gap-1.5 px-2">
+          <Globe className="size-4" />
           <span className="hidden md:inline">{currentLabel}</span>
-        </button>
+        </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         {SUPPORTED_LANGUAGES.map((lang) => (

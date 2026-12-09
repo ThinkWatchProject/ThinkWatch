@@ -93,7 +93,7 @@ export function getSettingValue(
   shortKey: string,
 ): unknown {
   const entries = settings[category];
-  if (!entries) return undefined;
+  if (!Array.isArray(entries)) return undefined;
   const fullKey = `${category}.${shortKey}`;
   const entry = entries.find((e) => e.key === fullKey);
   return entry?.value;

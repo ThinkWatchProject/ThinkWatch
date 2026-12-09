@@ -15,7 +15,7 @@ use crate::handlers::clickhouse_util::{ch_available, ch_client};
 use crate::middleware::auth_guard::AuthUser;
 use crate::services::observability_repository as repo;
 
-use super::scope::resolve_dashboard_user_filter;
+use super::scope::{resolve_dashboard_user_filter, resolve_user_display, resolve_user_profiles};
 use super::top_users::{TopActiveUsersResponse, fetch_top_active_users};
 
 /// Canonical wire shape for `ProviderHealth.kind`. Defined as a real
@@ -72,37 +72,63 @@ pub struct RpmBucket {
     pub count: u64,
 }
 
-/// One row in the unified live feed. Sourced from either `gateway_logs`
-/// (AI API requests) or `mcp_logs` (MCP tool calls), normalised so the
-/// frontend can render them in a single table.
-#[derive(Debug, Serialize, clickhouse::Row, Deserialize, utoipa::ToSchema)]
+/// 实时日志流中的聚合行，来源于 `gateway_logs` 或 `mcp_logs`，已动态映射当前用户名且不暴露 `user_id`。
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct LiveLogRow {
-    /// "api" for gateway requests, "mcp" for MCP tool calls.
+    /// "api" 表示 AI 网关请求，"mcp" 表示 MCP 工具调用。
     pub kind: String,
-    /// `id` of the MOST RECENT row in the aggregated group — used as
-    /// a stable React key, NOT a single-event identifier (the row
-    /// represents N events, see `count`).
+    /// 聚合分组的不可逆稳定标识，供前端作为跨 WS 帧恒定的 React 列表 key，不包含原始 `user_id`。
     pub id: String,
-    pub user_id: String,
-    /// model_id for "api", tool_name for "mcp".
+    /// 根据 `user_id` 从 `users` 表动态查询的当前用户名。
+    pub user_name: String,
+    /// "api" 对应 model_id，"mcp" 对应 tool_name。
     pub subject: String,
-    /// Status of the most recent event in the group. Numeric HTTP
-    /// status for "api" (e.g. "200"), or string status for "mcp"
-    /// (e.g. "ok" / "error"). Mixed-status groups surface only
-    /// the latest; the count column tells the operator that more
-    /// events are folded in.
+    /// 分组内最新事件的状态码或状态字符串。
     pub status: String,
-    /// Average latency across the group's events, rounded to ms.
+    /// 分组内事件的平均延迟（毫秒）。
     pub latency_ms: i64,
-    /// Sum of tokens across the group's events. "mcp" rows are
-    /// summed-zero since the protocol doesn't expose tokens.
+    /// 分组内事件的 Token 总和（"mcp" 为 0）。
     pub tokens: i64,
-    /// Timestamp of the latest event in the group.
+    /// 分组内最新事件的时间戳。
     pub created_at: String,
-    /// How many raw events this row aggregates over the 15-minute
-    /// window. `1` means a singleton (no folding); larger values
-    /// surface as a `×N` chip next to the subject.
+    /// 15 分钟滑窗内折叠进该分组的原始事件数。
     pub count: u64,
+}
+
+/// ClickHouse 实时日志聚合查询的内部原始行，仅在服务端用于关联当前用户名。
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct LiveLogChRow {
+    kind: String,
+    user_id: String,
+    user_email: String,
+    subject: String,
+    status: String,
+    latency_ms: i64,
+    tokens: i64,
+    created_at: String,
+    count: u64,
+}
+
+/// 进程级随机盐值，用于对实时日志分组元组做单向摘要，保证前端 key 跨帧恒定且无法反推 `user_id`。
+fn row_key_salt() -> &'static [u8; 32] {
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    SALT.get_or_init(|| {
+        let mut buf = [0u8; 32];
+        rand::fill(&mut buf);
+        buf
+    })
+}
+
+fn stable_live_row_id(kind: &str, user_id: &str, subject: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(row_key_salt());
+    for part in [kind, user_id, subject] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -443,38 +469,17 @@ pub(super) async fn build_live_snapshot(
         ),
     };
 
-    // The recent-logs query unions over gateway_logs and mcp_logs.
-    // The filtered variant binds the user array TWICE — once per
-    // subquery — because the clickhouse crate's `?` placeholders
-    // are positional and there's no CTE-style "bind once, use
-    // many" facility. The bind takes `impl Serialize` so passing
-    // the same `&[String]` slice twice is fine; each call writes
-    // its own copy into the SQL during query construction.
-    // Aggregate the live feed by (kind, user_id, subject) over the
-    // last 15 minutes. Operators reported the raw stream became
-    // unreadable when a single user retried the same model 10× in
-    // a row — every event got its own line and crowded out activity
-    // from other callers. Collapsing to one row per "who×what" tuple
-    // with a `count` chip surfaces the same information at a glance.
-    //
-    // `argMax(status, created_at)` and `argMax(id, created_at)` pull
-    // the LATEST event's status + id into the group; sum tokens,
-    // avg latency. ORDER BY max(created_at) keeps the most recently
-    // active groups on top — matches the original stream's "newest
-    // first" ordering.
-    // Inner subquery aliases `created_at` → `row_at` so the outer
-    // SELECT's `toString(max(...)) AS created_at` alias can't shadow
-    // the column inside `argMax(id, created_at)` / `argMax(status,
-    // created_at)`. CH resolves alias-vs-column ambiguously when both
-    // share a name (the alias wins, which means argMax received an
-    // aggregate as its second argument and bailed with ILLEGAL_AGGREGATION).
-    let recent_q: ChFut<LiveLogRow> = match user_filter {
+    // 按 (kind, user_id, subject) 聚合最近 15 分钟的网关与 MCP 流量。
+    // 子查询别名 `created_at AS row_at` 避免外层 `toString(max(row_at)) AS created_at`
+    // 遮蔽 `argMax(..., row_at)` 的列引用；同时通过 `argMax(user_email, row_at)`
+    // 保留最新快照邮箱，供用户记录已被物理清理时兜底。
+    let recent_q: ChFut<LiveLogChRow> = match user_filter {
         None => Box::pin(
             ch.query(
                 "SELECT \
                     kind, \
-                    cast(argMax(id, row_at) AS String) AS id, \
                     cast(user_id AS String) AS user_id, \
+                    cast(argMax(user_email, row_at) AS String) AS user_email, \
                     cast(subject AS String) AS subject, \
                     cast(argMax(status, row_at) AS String) AS status, \
                     toInt64(round(avg(latency_ms))) AS latency_ms, \
@@ -484,8 +489,8 @@ pub(super) async fn build_live_snapshot(
                  FROM ( \
                     SELECT \
                         'api' AS kind, \
-                        id, \
                         ifNull(user_id, '') AS user_id, \
+                        ifNull(user_email, '') AS user_email, \
                         ifNull(model_id, '') AS subject, \
                         toString(ifNull(status_code, 0)) AS status, \
                         ifNull(latency_ms, 0) AS latency_ms, \
@@ -496,8 +501,8 @@ pub(super) async fn build_live_snapshot(
                     UNION ALL \
                     SELECT \
                         'mcp' AS kind, \
-                        id, \
                         ifNull(user_id, '') AS user_id, \
+                        ifNull(user_email, '') AS user_email, \
                         ifNull(tool_name, '') AS subject, \
                         ifNull(status, '') AS status, \
                         ifNull(duration_ms, 0) AS latency_ms, \
@@ -510,14 +515,14 @@ pub(super) async fn build_live_snapshot(
                  ORDER BY max(row_at) DESC \
                  LIMIT 16",
             )
-            .fetch_all::<LiveLogRow>(),
+            .fetch_all::<LiveLogChRow>(),
         ),
         Some(ids) => Box::pin(
             ch.query(
                 "SELECT \
                     kind, \
-                    cast(argMax(id, row_at) AS String) AS id, \
                     cast(user_id AS String) AS user_id, \
+                    cast(argMax(user_email, row_at) AS String) AS user_email, \
                     cast(subject AS String) AS subject, \
                     cast(argMax(status, row_at) AS String) AS status, \
                     toInt64(round(avg(latency_ms))) AS latency_ms, \
@@ -527,8 +532,8 @@ pub(super) async fn build_live_snapshot(
                  FROM ( \
                     SELECT \
                         'api' AS kind, \
-                        id, \
                         ifNull(user_id, '') AS user_id, \
+                        ifNull(user_email, '') AS user_email, \
                         ifNull(model_id, '') AS subject, \
                         toString(ifNull(status_code, 0)) AS status, \
                         ifNull(latency_ms, 0) AS latency_ms, \
@@ -540,8 +545,8 @@ pub(super) async fn build_live_snapshot(
                     UNION ALL \
                     SELECT \
                         'mcp' AS kind, \
-                        id, \
                         ifNull(user_id, '') AS user_id, \
+                        ifNull(user_email, '') AS user_email, \
                         ifNull(tool_name, '') AS subject, \
                         ifNull(status, '') AS status, \
                         ifNull(duration_ms, 0) AS latency_ms, \
@@ -557,14 +562,36 @@ pub(super) async fn build_live_snapshot(
             )
             .bind(ids)
             .bind(ids)
-            .fetch_all::<LiveLogRow>(),
+            .fetch_all::<LiveLogChRow>(),
         ),
     };
 
-    let (provider_rows, mcp_rows, buckets_raw, recent_logs) =
+    let (provider_rows, mcp_rows, buckets_raw, recent_raw) =
         tokio::try_join!(providers_q, mcp_q, buckets_q, recent_q).map_err(|e| {
             AppError::Internal(anyhow::anyhow!("Dashboard ClickHouse query failed: {e}"))
         })?;
+
+    // 按 user_id 实时批量查询 Postgres 当前用户名，并将分组标识转换为不可逆稳定摘要。
+    let user_profiles =
+        resolve_user_profiles(&state.db, recent_raw.iter().map(|r| r.user_id.as_str())).await?;
+    let recent_logs: Vec<LiveLogRow> = recent_raw
+        .into_iter()
+        .map(|r| {
+            let (user_name, _) = resolve_user_display(&user_profiles, &r.user_id, &r.user_email);
+            let id = stable_live_row_id(&r.kind, &r.user_id, &r.subject);
+            LiveLogRow {
+                kind: r.kind,
+                id,
+                user_name,
+                subject: r.subject,
+                status: r.status,
+                latency_ms: r.latency_ms,
+                tokens: r.tokens,
+                created_at: r.created_at,
+                count: r.count,
+            }
+        })
+        .collect();
 
     // Merge real CB state into each AI row, then ensure every configured AI
     // provider AND MCP server is represented even with zero traffic.
@@ -676,4 +703,22 @@ pub async fn get_dashboard_live(
     Ok(Json(
         build_live_snapshot(&state, user_filter.as_deref(), range).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_live_row_id_is_deterministic_and_hides_user_id() {
+        let uid = "1d5786fd-06fc-4e11-9c12-abcdef012345";
+        let a = stable_live_row_id("api", uid, "gpt-4o");
+        let b = stable_live_row_id("api", uid, "gpt-4o");
+        let other_user =
+            stable_live_row_id("api", "99999999-06fc-4e11-9c12-abcdef012345", "gpt-4o");
+        assert_eq!(a, b);
+        assert_ne!(a, other_user);
+        assert_eq!(a.len(), 16);
+        assert!(!a.contains("1d5786fd"));
+    }
 }

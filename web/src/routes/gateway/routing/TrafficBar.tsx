@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Slider as SliderPrimitive } from 'radix-ui';
 import { Scale } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 
 interface Segment {
   id: string;
@@ -133,15 +134,17 @@ export function TrafficBar({ segments, disabled, onCommit }: Props) {
       })}
       {!disabled && segments.length > 1 && (
         <div className="flex justify-end">
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="xs"
             onClick={resetToEvenSplit}
-            className="text-muted-foreground hover:text-foreground text-[11px] inline-flex items-center gap-1"
+            className="text-[11px] text-muted-foreground hover:text-foreground"
             title={t('models.routing.evenSplitTooltip')}
           >
-            <Scale className="h-3 w-3" />
+            <Scale className="size-3" />
             {t('models.routing.evenSplitTooltip')}
-          </button>
+          </Button>
         </div>
       )}
     </div>
