@@ -249,22 +249,124 @@ impl MetadataCache {
 
 static CATALOG_FETCHES: Semaphore = Semaphore::const_new(8);
 
-/// 进程级内置 LiteLLM 价目表单例，供模型目录三级兜底与协议转换能力提示共享。
-pub(crate) fn builtin_price_book() -> &'static tw_pricing::PriceBook {
-    static BOOK: std::sync::OnceLock<tw_pricing::PriceBook> = std::sync::OnceLock::new();
+/// LiteLLM 价目表定期刷新间隔：成功后每 6 小时刷新，失败后 30 分钟重试。
+const PRICING_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const PRICING_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const PRICING_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// 进程级可热替换的 LiteLLM 价目表，启动先用内置快照，后台定期联网拉取最新数据覆盖。
+fn price_book_store() -> &'static arc_swap::ArcSwap<tw_pricing::PriceBook> {
+    static BOOK: std::sync::OnceLock<arc_swap::ArcSwap<tw_pricing::PriceBook>> =
+        std::sync::OnceLock::new();
     BOOK.get_or_init(|| {
-        tw_pricing::PriceBook::builtin().unwrap_or_else(|e| {
+        let book = tw_pricing::PriceBook::builtin().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "内置 LiteLLM 价目表加载失败，降级为空价目表");
             tw_pricing::PriceBook::new(
                 Arc::new(tw_pricing::Table::empty()),
                 tw_pricing::PricingConfig::default(),
                 std::iter::empty::<(String, String)>(),
             )
-        })
+        });
+        arc_swap::ArcSwap::from_pointee(book)
     })
 }
 
-/// 复用 Core 唯一的「手动能力覆盖 > 上游目录上报 > 内置 LiteLLM 价目表」三级解析逻辑。
+/// 读取当前生效的 LiteLLM 价目表（内置快照或最新后台拉取结果）。
+pub(crate) fn price_book() -> Arc<tw_pricing::PriceBook> {
+    price_book_store().load_full()
+}
+
+/// 用拉取到的 LiteLLM JSON 字节流解析并热替换全局价目表，返回模型总数。
+pub(crate) fn refresh_price_book_from_bytes(
+    raw: &[u8],
+    date: String,
+) -> Result<usize, tw_pricing::PricingError> {
+    let table = tw_pricing::Table::fetched(raw, date)?;
+    let count = table.len();
+    let book = tw_pricing::PriceBook::new(
+        Arc::new(table),
+        tw_pricing::PricingConfig::default(),
+        std::iter::empty::<(String, String)>(),
+    );
+    price_book_store().store(Arc::new(book));
+    Ok(count)
+}
+
+async fn fetch_latest_price_book(client: &reqwest::Client) -> Result<usize, String> {
+    let mut resp = client
+        .get(tw_pricing::UPDATE_URL)
+        .send()
+        .await
+        .map_err(|e| format!("请求 LiteLLM 价目表失败: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("LiteLLM 价目表返回异常状态码: {e}"))?;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > PRICING_MAX_BYTES as u64)
+    {
+        return Err("LiteLLM 价目表体积超过 16 MiB 上限".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 LiteLLM 价目表响应体失败: {e}"))?
+    {
+        if body.len() + chunk.len() > PRICING_MAX_BYTES {
+            return Err("LiteLLM 价目表体积超过 16 MiB 上限".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    refresh_price_book_from_bytes(&body, today).map_err(|e| format!("解析 LiteLLM 价目表失败: {e}"))
+}
+
+/// 启动后台定期刷新 LiteLLM 价目表的任务：启动时立即拉取一次，之后定期更新直至收到停机信号。
+pub fn spawn_pricing_refresh(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let client = match reqwest::Client::builder()
+        .timeout(PRICING_FETCH_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!(error = %e, "初始化 LiteLLM 价目表刷新客户端失败，继续使用内置快照");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        loop {
+            let wait = match fetch_latest_price_book(&client).await {
+                Ok(count) => {
+                    tracing::info!(
+                        models = count,
+                        url = tw_pricing::UPDATE_URL,
+                        "LiteLLM 价目表后台刷新成功"
+                    );
+                    PRICING_REFRESH_INTERVAL
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        retry_secs = PRICING_RETRY_INTERVAL.as_secs(),
+                        "LiteLLM 价目表后台刷新失败，稍后重试"
+                    );
+                    PRICING_RETRY_INTERVAL
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                res = shutdown.wait_for(|&v| v) => {
+                    let _ = res;
+                    tracing::debug!("收到停机信号，停止 LiteLLM 价目表后台刷新任务");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// 复用 Core 唯一的「手动能力覆盖 > 上游目录上报 > LiteLLM 价目表」三级解析逻辑。
 fn resolve_route_spec(
     manual: Option<&ModelSpec>,
     reported: Option<&ReportedSpec>,
@@ -276,8 +378,8 @@ fn resolve_route_spec(
             .model_specs
             .insert(upstream_model.to_owned(), spec.clone());
     }
-    let resolved =
-        provider.model_spec_with_metadata(builtin_price_book(), upstream_model, reported);
+    let book = price_book();
+    let resolved = provider.model_spec_with_metadata(&book, upstream_model, reported);
     ReportedSpec {
         context_window: resolved.context_window(),
         max_output_tokens: resolved.max_output_tokens(),
@@ -721,5 +823,38 @@ mod tests {
                 default_level: Some(Max),
             })
         );
+    }
+
+    #[test]
+    fn refreshed_price_book_immediately_supplies_effort_for_new_models() {
+        use ReasoningLevel::*;
+
+        let previous = price_book();
+        let sample = br#"{
+            "gpt-6.2-sol-refresh-test": {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 10e-6,
+                "max_input_tokens": 922000,
+                "supports_reasoning": true,
+                "supports_low_reasoning_effort": true,
+                "supports_xhigh_reasoning_effort": true,
+                "supports_max_reasoning_effort": true
+            }
+        }"#;
+        let count = refresh_price_book_from_bytes(sample, "2026-12-09".into()).unwrap();
+        assert_eq!(count, 1);
+
+        let spec = resolve_route_spec(None, None, "gpt-6.2-sol-refresh-test");
+        assert_eq!(spec.context_window, Some(922_000));
+        assert_eq!(
+            spec.reasoning_effort,
+            Some(ReasoningEffort {
+                supported_levels: vec![Low, Medium, High, Xhigh, Max],
+                default_level: Some(Medium),
+            })
+        );
+
+        // 恢复原价目表，避免影响并行测试
+        price_book_store().store(previous);
     }
 }
