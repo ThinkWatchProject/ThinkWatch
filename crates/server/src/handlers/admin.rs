@@ -21,8 +21,10 @@ pub use retention::{
 };
 pub use security::{add_exception, get_security, list_exceptions, remove_exception, test_security};
 pub use settings::{
-    AuditConfigResponse, SystemInfo, UpdateSettingsRequest, get_all_settings, get_audit_settings,
-    get_settings_by_category, get_system_settings, test_web_tool, update_settings,
+    AuditConfigResponse, SystemInfo, UpdateCasSettingRequest, UpdateSettingsRequest,
+    get_all_settings, get_audit_settings, get_model_discovery, get_model_web_tools,
+    get_settings_by_category, get_system_settings, test_model_web_tool, test_web_tool,
+    update_model_discovery, update_model_web_tools, update_settings,
 };
 pub use users::{
     CreateUserByAdminRequest, CreateUserByAdminResponse, ListUsersQuery, SuperAdminIds,
@@ -48,8 +50,9 @@ pub use security::{
 };
 #[allow(unused_imports)]
 pub use settings::{
-    __path_get_all_settings, __path_get_audit_settings, __path_get_settings_by_category,
-    __path_get_system_settings, __path_update_settings,
+    __path_get_all_settings, __path_get_audit_settings, __path_get_model_discovery,
+    __path_get_model_web_tools, __path_get_settings_by_category, __path_get_system_settings,
+    __path_update_model_discovery, __path_update_model_web_tools, __path_update_settings,
 };
 #[allow(unused_imports)]
 pub use users::{

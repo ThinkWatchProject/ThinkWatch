@@ -269,3 +269,139 @@ async fn hosted_fallback_counts_once_and_old_history_survives_disabling_tools() 
     request.as_object_mut().unwrap().remove("tools");
     gw.post("/v1/messages", &request).await.unwrap().assert_ok();
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn models_discovery_and_web_tools_endpoints_use_models_permissions_and_cas() {
+    let app = TestApp::spawn().await;
+    let upstream = MockServer::start().await;
+    let _gw = seed_route(&app, &upstream, "openai").await;
+    let admin = admin_session(&app).await;
+
+    // 创建一个仅拥有模型读写权限（不含 settings:read / settings:write）的自定义角色。
+    let role_resp: Json = admin
+        .post(
+            "/api/admin/roles",
+            json!({
+                "name": "model_operator",
+                "display_name": "Model Operator",
+                "policy_json": {
+                    "Version": "2024-01-01",
+                    "Statement": [{
+                        "Sid": "ModelOnly",
+                        "Effect": "Allow",
+                        "Action": ["models:read", "models:write"],
+                        "Resource": "*"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    let role_name = role_resp["name"].as_str().unwrap();
+    let model_op = fixtures::create_user_with_role(&app.db, role_name, "global", None)
+        .await
+        .unwrap();
+    let op_client = app.console_client();
+    op_client
+        .post(
+            "/api/auth/login",
+            json!({
+                "email": model_op.user.email,
+                "password": model_op.plaintext_password
+            }),
+        )
+        .await
+        .unwrap()
+        .assert_ok();
+
+    // 确认该角色无法访问 /api/admin/settings，但可以读写模型发现与托管网络工具端点。
+    op_client
+        .get("/api/admin/settings")
+        .await
+        .unwrap()
+        .assert_status(403);
+
+    let initial_discovery: Json = op_client
+        .get("/api/admin/models/discovery")
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    assert_eq!(initial_discovery, json!({}));
+
+    let next_discovery = json!({
+        "aliases": {
+            "fast": { "targets": [MODEL], "hide_original": true }
+        }
+    });
+    let saved_discovery: Json = op_client
+        .put(
+            "/api/admin/models/discovery",
+            json!({
+                "value": next_discovery,
+                "expected": initial_discovery
+            }),
+        )
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    assert_eq!(
+        saved_discovery["aliases"]["fast"]["targets"],
+        json!([MODEL])
+    );
+
+    // 携带过期 expected 必须返回 409 Conflict。
+    op_client
+        .put(
+            "/api/admin/models/discovery",
+            json!({
+                "value": json!({}),
+                "expected": json!({})
+            }),
+        )
+        .await
+        .unwrap()
+        .assert_status(409);
+
+    let initial_web: Json = op_client
+        .get("/api/admin/models/web-tools")
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    assert_eq!(initial_web, json!({}));
+
+    let next_web = json!({
+        "enabled_lineages": [],
+        "execution": { "mode": "upstream" }
+    });
+    op_client
+        .put(
+            "/api/admin/models/web-tools",
+            json!({
+                "value": next_web,
+                "expected": initial_web
+            }),
+        )
+        .await
+        .unwrap()
+        .assert_ok();
+
+    // 诊断端点遵循 models:write 授权（未开启时返回非 403 的业务错误）。
+    let diag = op_client
+        .post(
+            "/api/admin/models/web-tools/test",
+            json!({"action": "open_page", "url": "http://127.0.0.1/"}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(diag.status.as_u16(), 403, "models:write 应有权调用诊断端点");
+}

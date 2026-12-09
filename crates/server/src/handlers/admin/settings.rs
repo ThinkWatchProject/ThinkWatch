@@ -240,14 +240,11 @@ pub async fn get_settings_by_category(
     Ok(Json(settings))
 }
 
-pub async fn test_web_tool(
-    auth_user: AuthUser,
-    State(state): State<AppState>,
-    Json(request): Json<tw_api::WebToolRequest>,
+async fn run_web_tool_diagnostic(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    request: tw_api::WebToolRequest,
 ) -> Result<Response, AppError> {
-    auth_user
-        .require_global_permission(&state.db, "settings:write")
-        .await?;
     let value = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
         .bind(think_watch_gateway::proxy::HostedWebSettings::KEY)
         .fetch_optional(&state.db)
@@ -260,13 +257,7 @@ pub async fn test_web_tool(
     let guards = state.guards.load_full();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(25),
-        settings.diagnose(
-            &state.hosted_web,
-            &guards,
-            &state.audit,
-            auth_user.claims.sub,
-            request,
-        ),
+        settings.diagnose(&state.hosted_web, &guards, &state.audit, user_id, request),
     )
     .await;
     let failed = |status, message: String| {
@@ -287,6 +278,211 @@ pub async fn test_web_tool(
             "The diagnostic stopped after 25 seconds".into(),
         ),
     })
+}
+
+async fn validate_model_discovery_setting(
+    state: &AppState,
+    value: &serde_json::Value,
+) -> Result<(), AppError> {
+    use think_watch_gateway::proxy::ModelDiscovery;
+    let cfg = ModelDiscovery::parse(value.clone()).map_err(AppError::BadRequest)?;
+    let existing = crate::services::model_repository::list_ids(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| row.model_id)
+        .collect();
+    cfg.validate_aliases(&state.gateway_router.load(), &existing)
+        .map_err(AppError::BadRequest)?;
+    Ok(())
+}
+
+/// 带乐观锁校验的单项网关模型配置更新请求体（供模型发现与托管网络工具共用）。
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct UpdateCasSettingRequest {
+    pub value: serde_json::Value,
+    pub expected: serde_json::Value,
+}
+
+async fn save_single_gateway_setting(
+    state: &AppState,
+    auth_user: &AuthUser,
+    key: &'static str,
+    value: serde_json::Value,
+    expected: serde_json::Value,
+    audit_action: &'static str,
+) -> Result<serde_json::Value, AppError> {
+    let settings = HashMap::from([(key.to_string(), value.clone())]);
+    let expected_map = HashMap::from([(key.to_string(), expected)]);
+    state
+        .dynamic_config
+        .update_checked(&settings, &expected_map, Some(auth_user.claims.sub))
+        .await
+        .map_err(AppError::Internal)?
+        .map_err(|conflict_key| {
+            AppError::Conflict(format!("{conflict_key} changed since it was loaded"))
+        })?;
+
+    dynamic_config::notify_config_changed(&state.redis).await;
+
+    tracing::info!(setting_key = key, user_id = %auth_user.claims.sub, "网关模型配置已更新");
+    state.audit.log(
+        auth_user
+            .audit(audit_action)
+            .resource("system_settings")
+            .detail(serde_json::json!({ "key": key })),
+    );
+
+    Ok(value)
+}
+
+/// GET /api/admin/models/discovery — 读取模型发现配置（别名与上游路由能力覆盖），按 `models:read` 授权。
+#[utoipa::path(
+    get,
+    path = "/api/admin/models/discovery",
+    tag = "Models",
+    responses(
+        (status = 200, description = "Model discovery configuration (aliases and provider capability overrides)", body = serde_json::Value),
+        (status = 403, description = "Forbidden"),
+    ),
+    security(("BearerAuth" = []))
+)]
+pub async fn get_model_discovery(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "models:read")
+        .await?;
+    let value = state
+        .dynamic_config
+        .get(think_watch_gateway::proxy::ModelDiscovery::KEY)
+        .await
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok(Json(value))
+}
+
+/// PUT /api/admin/models/discovery — 带 CAS 乐观锁更新模型发现配置，按 `models:write` 授权。
+#[utoipa::path(
+    put,
+    path = "/api/admin/models/discovery",
+    tag = "Models",
+    request_body = UpdateCasSettingRequest,
+    responses(
+        (status = 200, description = "Updated model discovery configuration", body = serde_json::Value),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+        (status = 409, description = "Configuration changed since it was loaded"),
+    ),
+    security(("BearerAuth" = []))
+)]
+pub async fn update_model_discovery(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateCasSettingRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "models:write")
+        .await?;
+    validate_model_discovery_setting(&state, &req.value).await?;
+    let saved = save_single_gateway_setting(
+        &state,
+        &auth_user,
+        think_watch_gateway::proxy::ModelDiscovery::KEY,
+        req.value,
+        req.expected,
+        "models.discovery.update",
+    )
+    .await?;
+    Ok(Json(saved))
+}
+
+/// GET /api/admin/models/web-tools — 读取托管网络工具配置，按 `models:read` 授权。
+#[utoipa::path(
+    get,
+    path = "/api/admin/models/web-tools",
+    tag = "Models",
+    responses(
+        (status = 200, description = "Hosted web tools configuration", body = serde_json::Value),
+        (status = 403, description = "Forbidden"),
+    ),
+    security(("BearerAuth" = []))
+)]
+pub async fn get_model_web_tools(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "models:read")
+        .await?;
+    let value = state
+        .dynamic_config
+        .get(think_watch_gateway::proxy::HostedWebSettings::KEY)
+        .await
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok(Json(value))
+}
+
+/// PUT /api/admin/models/web-tools — 带 CAS 乐观锁更新托管网络工具配置，按 `models:write` 授权。
+#[utoipa::path(
+    put,
+    path = "/api/admin/models/web-tools",
+    tag = "Models",
+    request_body = UpdateCasSettingRequest,
+    responses(
+        (status = 200, description = "Updated hosted web tools configuration", body = serde_json::Value),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+        (status = 409, description = "Configuration changed since it was loaded"),
+    ),
+    security(("BearerAuth" = []))
+)]
+pub async fn update_model_web_tools(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateCasSettingRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "models:write")
+        .await?;
+    let core_proxies = state.provider_egress.core_proxies();
+    validate_setting_with_proxies(
+        think_watch_gateway::proxy::HostedWebSettings::KEY,
+        &req.value,
+        &core_proxies,
+    )?;
+    let saved = save_single_gateway_setting(
+        &state,
+        &auth_user,
+        think_watch_gateway::proxy::HostedWebSettings::KEY,
+        req.value,
+        req.expected,
+        "models.web_tools.update",
+    )
+    .await?;
+    Ok(Json(saved))
+}
+
+/// POST /api/admin/models/web-tools/test — 在模型与路由页执行托管网络工具诊断，按 `models:write` 授权。
+pub async fn test_model_web_tool(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Json(request): Json<tw_api::WebToolRequest>,
+) -> Result<Response, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "models:write")
+        .await?;
+    run_web_tool_diagnostic(&state, auth_user.claims.sub, request).await
+}
+
+pub async fn test_web_tool(
+    auth_user: AuthUser,
+    State(state): State<AppState>,
+    Json(request): Json<tw_api::WebToolRequest>,
+) -> Result<Response, AppError> {
+    auth_user
+        .require_global_permission(&state.db, "settings:write")
+        .await?;
+    run_web_tool_diagnostic(&state, auth_user.claims.sub, request).await
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -367,14 +563,7 @@ pub async fn update_settings(
         }
     }
     if let Some(value) = req.settings.get(ModelDiscovery::KEY) {
-        let cfg = ModelDiscovery::parse(value.clone()).map_err(AppError::BadRequest)?;
-        let existing = crate::services::model_repository::list_ids(&state.db)
-            .await?
-            .into_iter()
-            .map(|row| row.model_id)
-            .collect();
-        cfg.validate_aliases(&state.gateway_router.load(), &existing)
-            .map_err(AppError::BadRequest)?;
+        validate_model_discovery_setting(&state, value).await?;
     }
 
     // DB-level validation for settings that reference other entities

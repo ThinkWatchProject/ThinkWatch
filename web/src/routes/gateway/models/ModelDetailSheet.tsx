@@ -10,12 +10,18 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { EyeOff, Pencil, Plus, Tag, Trash2 } from 'lucide-react';
 import { hasPermission } from '@/lib/api';
 import { LatencySparkline } from '../routing/LatencySparkline';
 import { RoutingModeSection } from '../routing/RoutingModeSection';
 import { TrafficBar } from '../routing/TrafficBar';
 import { CostPreview } from './CostPreview';
+import {
+  aliasesReferencingModel,
+  getRouteProfile,
+  summarizeModelSpec,
+  type ModelDiscoveryConfig,
+} from './discovery';
 import {
   CACHE_WEIGHTS,
   derivedCacheWeight,
@@ -46,6 +52,7 @@ export function ModelDetailSheet({
   routeHealth,
   globalStrategy,
   pricing,
+  discovery,
   providerLabel,
   onClose,
   onEditModel,
@@ -56,6 +63,8 @@ export function ModelDetailSheet({
   onSetAllRoutesEnabled,
   onUpdateModelStrategy,
   onBatchUpdateWeights,
+  onEditAlias,
+  onAddToAlias,
 }: {
   /// Currently-open model. `null` ⇒ sheet is closed.
   model: ModelRow | null;
@@ -72,6 +81,7 @@ export function ModelDetailSheet({
   /// policy.
   globalStrategy: RoutingStrategy;
   pricing: PlatformPricing | null;
+  discovery: ModelDiscoveryConfig;
   /// Maps provider_id → display name. Lifted up since the route
   /// table needs it and the parent already has the providers list.
   providerLabel: (id: string) => string;
@@ -87,6 +97,8 @@ export function ModelDetailSheet({
     modelId: string,
     updates: Array<{ id: string; weight: number }>,
   ) => void;
+  onEditAlias: (aliasName: string) => void;
+  onAddToAlias: (modelId: string) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -100,6 +112,7 @@ export function ModelDetailSheet({
         {model &&
           (() => {
             const status = modelStatus(model);
+            const aliasRefs = aliasesReferencingModel(discovery, model.model_id);
             return (
               <>
                 <SheetHeader>
@@ -199,6 +212,58 @@ export function ModelDetailSheet({
                       currency={pricing?.currency}
                       side="output"
                     />
+                  </section>
+
+                  {/* 关联别名 */}
+                  <section className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        {t('models.aliases.linkedTitle')} ({aliasRefs.length})
+                      </Label>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        disabled={!hasPermission('models:write')}
+                        onClick={() => onAddToAlias(model.model_id)}
+                      >
+                        <Tag className="mr-1 h-3 w-3" />
+                        {t('models.aliases.addToAlias')}
+                      </Button>
+                    </div>
+                    {aliasRefs.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        {t('models.aliases.noneLinked')}
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {aliasRefs.map((ref) => (
+                          <button
+                            key={ref.name}
+                            type="button"
+                            onClick={() => onEditAlias(ref.name)}
+                            className="inline-flex items-center gap-1 rounded-md border bg-muted/30 px-2 py-1 text-xs transition-colors hover:bg-muted"
+                            title={t('models.aliases.editAliasTooltip', { name: ref.name })}
+                          >
+                            <Tag className="h-3 w-3 text-primary" />
+                            <span className="font-mono font-medium">{ref.name}</span>
+                            {ref.total > 1 && (
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                #{ref.position}/{ref.total}
+                              </span>
+                            )}
+                            {ref.hideOriginal && (
+                              <span
+                                className="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground"
+                                title={t('models.aliases.hiddenOriginalBadge')}
+                              >
+                                <EyeOff className="h-2.5 w-2.5" />
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </section>
 
                   {/* Routes */}
@@ -323,11 +388,36 @@ export function ModelDetailSheet({
                                     )}
                                   </div>
                                 </td>
-                                <td
-                                  className="px-2 py-1.5 font-mono text-[11px] max-w-[180px] truncate"
-                                  title={r.upstream_model}
-                                >
-                                  {r.upstream_model}
+                                <td className="px-2 py-1.5 max-w-[190px]">
+                                  <div
+                                    className="font-mono text-[11px] truncate"
+                                    title={r.upstream_model}
+                                  >
+                                    {r.upstream_model}
+                                  </div>
+                                  {(() => {
+                                    const profile = getRouteProfile(
+                                      discovery,
+                                      r.provider_id,
+                                      r.upstream_model,
+                                    );
+                                    if (!profile) return null;
+                                    const badges = summarizeModelSpec(profile, t);
+                                    if (badges.length === 0) return null;
+                                    return (
+                                      <div className="mt-1 flex flex-wrap gap-1">
+                                        {badges.map((badge) => (
+                                          <Badge
+                                            key={badge}
+                                            variant="secondary"
+                                            className="px-1 py-0 text-[10px] font-normal"
+                                          >
+                                            {badge}
+                                          </Badge>
+                                        ))}
+                                      </div>
+                                    );
+                                  })()}
                                 </td>
                                 <td className="px-2 py-1.5 text-center">
                                   {r.enabled ? (
