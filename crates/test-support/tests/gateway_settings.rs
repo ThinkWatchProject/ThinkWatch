@@ -284,8 +284,8 @@ async fn models_discovery_and_web_tools_endpoints_use_models_permissions_and_cas
             "/api/admin/roles",
             json!({
                 "name": "model_operator",
-                "display_name": "Model Operator",
-                "policy_json": {
+                "description": "Model Operator",
+                "policy_document": {
                     "Version": "2024-01-01",
                     "Statement": [{
                         "Sid": "ModelOnly",
