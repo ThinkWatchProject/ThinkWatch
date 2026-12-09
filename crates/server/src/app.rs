@@ -1,5 +1,6 @@
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     http::{HeaderValue, Method, header},
     routing::{delete, get, patch, post, put},
 };
@@ -465,7 +466,9 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
         .merge(ai_routes)
         .merge(key_routes)
         .merge(mcp_routes)
-        .layer(RequestBodyLimitLayer::new(10 * 1024 * 1024)) // 10MB for large prompts
+        // 禁用 Axum 内置的 2MB 默认提取器限制，统一由 RequestBodyLimitLayer 控制为 100MB
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(100 * 1024 * 1024)) // 100MB 支持长上下文与多模态请求
         // When the timeout below starts counting: a whole answer's retries
         // stop in time for its error to be written (see `gateway_proxy::retry`).
         .layer(axum::middleware::from_fn(gateway_proxy::stamp_arrival))
@@ -1327,6 +1330,8 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
         // deflate negotiation belongs at the reverse-proxy layer.
         .layer(CompressionLayer::new())
         .layer(axum::middleware::from_fn(think_watch_common::resources::http::admit))
+        // 统一由 RequestBodyLimitLayer 控制上限
+        .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB for console API
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,

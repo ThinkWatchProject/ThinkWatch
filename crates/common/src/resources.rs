@@ -41,7 +41,7 @@ impl Policy {
             argon_jobs: cpus.min((memory / 8 / (32 * MIB)).max(1)),
             body_bytes,
             audit_bytes: (memory / 16).clamp(2 * MIB, 128 * MIB),
-            max_body_bytes: (body_bytes / BODY_HEADROOM).min(64 * MIB),
+            max_body_bytes: (body_bytes / BODY_HEADROOM).min(100 * MIB),
         }
     }
 }
