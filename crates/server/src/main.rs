@@ -167,6 +167,9 @@ async fn serve() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
+    // 启动后台定期刷新 LiteLLM 价目表，确保新发布模型的能力与思考档位自动生效。
+    think_watch_gateway::proxy::spawn_pricing_refresh(shutdown_rx.clone());
+
     // First Ctrl+C / SIGTERM → graceful shutdown.
     // Second Ctrl+C → force exit (covers long-lived SSE / keep-alive connections).
     tokio::spawn(async move {

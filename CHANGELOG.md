@@ -11,6 +11,13 @@ target.
 
 ## [Unreleased]
 
+## [4.6.1] — 2026-12-09
+
+### Added
+
+- **Background LiteLLM pricing-table refresh**: Replaced the static `OnceLock` price book with an `ArcSwap<PriceBook>` backed by a background refresh task (`spawn_pricing_refresh`) that fetches the latest `tw_pricing::UPDATE_URL` on startup and every 6 hours (with 30-minute retry on error and graceful shutdown), ensuring newly released models (`gpt-6.2-*`, `gpt-6.1-*`, `claude-*-5-5`, etc.) automatically inherit up-to-date reasoning effort levels and context windows without waiting for a release.
+- **ThinkWatch Core `v0.103.1`**: Updated Core dependencies to `v0.103.1`, including the refreshed 2026-12-09 built-in LiteLLM snapshot.
+
 ## [4.6.0] — 2026-12-09
 
 This release fuses model aliases and upstream route capability overrides directly into **Models & Routes**, aligns **Hosted Web Tools** with ThinkWatch Lite's streamlined controls, and wires ThinkWatch Core `v0.103.0`'s built-in LiteLLM pricing-table capability fallbacks and dialect hints into the enterprise gateway.

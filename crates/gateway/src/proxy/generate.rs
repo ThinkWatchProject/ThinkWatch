@@ -500,11 +500,11 @@ impl Outbound {
         provider: Option<&tw_config::Provider>,
     ) -> Result<Wire, GatewayError> {
         let client = self.surface.dialect;
-        let book = super::model_discovery::builtin_price_book();
+        let book = super::model_discovery::price_book();
         let priced = book.resolve(None, model);
         // 输出上限兜底顺序与 Core 保持一致：手工模型规格 > LiteLLM 价目表 > 按模型名前缀推算。
         let default_max_tokens = match provider {
-            Some(p) => tw_gateway::translate::default_max_tokens(book, p, model),
+            Some(p) => tw_gateway::translate::default_max_tokens(&book, p, model),
             None => priced
                 .as_ref()
                 .and_then(|r| r.price.max_output_tokens)
