@@ -122,6 +122,7 @@ pub async fn proxy_chat_completion(
     axum::Extension(identity): axum::Extension<GatewayRequestIdentity>,
     cancel: Option<axum::Extension<EarlyCancelSlot>>,
     arrived: Option<axum::Extension<super::Arrived>>,
+    body_lease: Option<axum::Extension<resources::http::RequestBodyLease>>,
     body: Bytes,
 ) -> Result<axum::response::Response, GatewayErrorResponse> {
     generate(
@@ -130,6 +131,7 @@ pub async fn proxy_chat_completion(
         identity,
         cancel.map(|c| c.0),
         arrived.map(|a| a.0.0),
+        body_lease.map(|l| l.0),
         body,
         CHAT,
         "/v1/chat/completions",
@@ -145,6 +147,7 @@ pub async fn proxy_anthropic_messages(
     axum::Extension(identity): axum::Extension<GatewayRequestIdentity>,
     cancel: Option<axum::Extension<EarlyCancelSlot>>,
     arrived: Option<axum::Extension<super::Arrived>>,
+    body_lease: Option<axum::Extension<resources::http::RequestBodyLease>>,
     body: Bytes,
 ) -> Result<axum::response::Response, GatewayErrorResponse> {
     generate(
@@ -153,6 +156,7 @@ pub async fn proxy_anthropic_messages(
         identity,
         cancel.map(|c| c.0),
         arrived.map(|a| a.0.0),
+        body_lease.map(|l| l.0),
         body,
         MESSAGES,
         "/v1/messages",
@@ -168,6 +172,7 @@ pub async fn proxy_responses(
     axum::Extension(identity): axum::Extension<GatewayRequestIdentity>,
     cancel: Option<axum::Extension<EarlyCancelSlot>>,
     arrived: Option<axum::Extension<super::Arrived>>,
+    body_lease: Option<axum::Extension<resources::http::RequestBodyLease>>,
     body: Bytes,
 ) -> Result<axum::response::Response, GatewayErrorResponse> {
     generate(
@@ -176,6 +181,7 @@ pub async fn proxy_responses(
         identity,
         cancel.map(|c| c.0),
         arrived.map(|a| a.0.0),
+        body_lease.map(|l| l.0),
         body,
         RESPONSES,
         "/v1/responses",
@@ -195,6 +201,7 @@ pub async fn proxy_gemini(
     axum::Extension(identity): axum::Extension<GatewayRequestIdentity>,
     cancel: Option<axum::Extension<EarlyCancelSlot>>,
     arrived: Option<axum::Extension<super::Arrived>>,
+    body_lease: Option<axum::Extension<resources::http::RequestBodyLease>>,
     body: Bytes,
 ) -> Result<axum::response::Response, GatewayErrorResponse> {
     generate(
@@ -203,6 +210,7 @@ pub async fn proxy_gemini(
         identity,
         cancel.map(|c| c.0),
         arrived.map(|a| a.0.0),
+        body_lease.map(|l| l.0),
         body,
         GEMINI,
         uri.path(),
@@ -986,7 +994,7 @@ async fn send_alternate_mode(
     let mut sniffer = tw_dialect::usage::Sniffer::new();
     let (body, memory) = if stream {
         let mut raw = resp.bytes_stream();
-        let mut lease = resources::body_budget().reserve();
+        let mut lease = resources::body_budget().reserve_for(resources::BudgetScope::UpstreamRead);
         let mut bytes = Vec::new();
         let mut unframe =
             (wire.dialect == Dialect::Bedrock).then(tw_bedrock::eventstream::Transcoder::new);
@@ -1156,6 +1164,7 @@ pub(crate) async fn generate(
     identity: GatewayRequestIdentity,
     cancel: Option<EarlyCancelSlot>,
     arrived: Option<std::time::Instant>,
+    body_lease: Option<resources::http::RequestBodyLease>,
     body: Bytes,
     surface: ClientSurface,
     path: &str,
@@ -1184,6 +1193,7 @@ pub(crate) async fn generate(
         identity,
         cancel,
         arrived,
+        body_lease,
         body,
         surface,
         path,
@@ -1201,6 +1211,7 @@ pub(super) async fn run(
     identity: GatewayRequestIdentity,
     cancel: Option<EarlyCancelSlot>,
     arrived: Option<std::time::Instant>,
+    body_lease: Option<resources::http::RequestBodyLease>,
     body: Bytes,
     surface: ClientSurface,
     path: &str,
@@ -1795,7 +1806,20 @@ pub(super) async fn run(
             })
         };
 
-        let deps = snapshot(entry, sel_record);
+        let mut deps = snapshot(entry, sel_record);
+        // 两阶段降级：请求解析与脱敏已完成，进入长流转发阶段时收缩入站请求体预算；
+        // 未开启请求体审计时不再保留原始请求字节，预算直接归 0，开启审计时按 1x 原始字节留存。
+        let capture_req = state.dynamic_config.audit_capture_request_bodies().await;
+        if !capture_req {
+            deps.request.request_for_audit = Bytes::new();
+        }
+        if let Some(lease) = &body_lease {
+            lease.shrink_to(if capture_req {
+                deps.request.request_for_audit.len()
+            } else {
+                0
+            });
+        }
         let shaper = StreamShaper::new(mapped_model.clone(), &ledger, surface.dialect)
             .hiding_usage(hide_usage)
             .filtering(guards.content.stream(surface.dialect));

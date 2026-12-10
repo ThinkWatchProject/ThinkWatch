@@ -373,7 +373,7 @@ impl HostedRequest<'_> {
             )
             .into());
         }
-        let mut budget = resources::body_budget().reserve();
+        let mut budget = resources::body_budget().reserve_for(resources::BudgetScope::WebTools);
         if !budget.grow(bytes.len().saturating_mul(resources::BODY_HEADROOM)) {
             return Err(GatewayError::rate_limited("gateway_memory", 1).into());
         }
@@ -383,6 +383,7 @@ impl HostedRequest<'_> {
             self.identity.clone(),
             cancel,
             self.arrived,
+            None,
             budget.wrap(bytes.into()),
             self.surface,
             self.path,
@@ -746,7 +747,7 @@ fn render(
     } else {
         ("application/json", answer.to_string().into_bytes())
     };
-    let mut budget = resources::body_budget().reserve();
+    let mut budget = resources::body_budget().reserve_for(resources::BudgetScope::WebTools);
     if body.len() > MAX_BODY || !budget.grow(body.len().saturating_mul(resources::BODY_HEADROOM)) {
         return Err(GatewayError::rate_limited("gateway_memory", 1).into());
     }

@@ -883,7 +883,7 @@ impl McpProxy {
         // to `run_post_invoke` per branch.
         let logged_arguments = params.get("arguments").cloned();
         let mut deps = crate::lifecycle::McpPostInvokeDeps {
-            stream_memory: think_watch_common::resources::stream_budget(),
+            stream_memory: think_watch_common::resources::mcp_stream_budget(),
             proxy: self.clone(),
             server_id,
             server_name: server_name.clone(),
