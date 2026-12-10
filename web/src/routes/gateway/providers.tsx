@@ -81,6 +81,7 @@ export function ProvidersPage() {
           Boolean(res.balance?.wallet)
           || Boolean(res.balance?.quota)
           || Boolean(res.balance?.windows?.length)
+          || Boolean(res.balance?.spent)
           || Boolean(res.subscription?.windows?.length)
           || Boolean(res.account_meta?.plan)
           || Boolean(res.account_meta?.email)
@@ -268,6 +269,19 @@ export function ProvidersPage() {
                             {summary!.balance!.windows!.map((w) => `${w.window} · ${numFmt.format(w.used)} / ${numFmt.format(w.limit)} ${w.unit}`).join(' · ')}
                           </span>
                         )}
+                        {!summary?.balance?.wallet
+                          && !summary?.balance?.quota
+                          && !(summary?.balance?.windows?.length)
+                          && summary?.balance?.spent && (
+                          <span className="text-muted-foreground">
+                            {t('providers.balanceSpent', {
+                              amount: numFmt.format(summary.balance.spent.amount),
+                              unit: summary.balance.spent.currency,
+                            })}
+                            {' · '}
+                            {t(`providers.balancePeriod.${summary.balance.spent.period}`)}
+                          </span>
+                        )}
                         {summary?.balance?.error && (
                           <Badge
                             variant="destructive"
@@ -284,6 +298,7 @@ export function ProvidersPage() {
                           && !summary?.balance?.wallet
                           && !summary?.balance?.quota
                           && !(summary?.balance?.windows?.length)
+                          && !summary?.balance?.spent
                           && !summary?.balance?.error && (
                           <span className="text-muted-foreground">—</span>
                         )}
