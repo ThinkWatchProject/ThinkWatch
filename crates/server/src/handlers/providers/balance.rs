@@ -117,7 +117,7 @@ async fn fetch_provider_balance(
         return Ok(None);
     }
     let options = super::ProviderOptions::from_config(&provider.config_json);
-    let Some(plan) = balances::plan(options.balance, &provider.base_url) else {
+    let Some(plan) = balances::plan(&options.balance, &provider.base_url) else {
         return Ok(None);
     };
     super::validate_base_url(
@@ -147,6 +147,7 @@ async fn fetch_provider_balance(
     };
     let step = match plan {
         Plan::Known(source) => Step::Read(source),
+        Plan::Custom(custom) => Step::Custom(custom),
         Plan::Detect => Step::Detect,
     };
     let client = super::outbound_client(state, options.proxy.as_deref())?;
