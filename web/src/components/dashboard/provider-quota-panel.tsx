@@ -30,7 +30,9 @@ export function ProviderQuotaStrip() {
       && (item.account_meta?.needs_login
         || Boolean(item.subscription?.windows.length)
         || Boolean(item.balance?.wallet)
-        || Boolean(item.balance?.quota)),
+        || Boolean(item.balance?.quota)
+        || Boolean(item.balance?.windows?.length)
+        || Boolean(item.balance?.spent)),
   );
   if (items.length === 0) return null;
 
@@ -93,6 +95,24 @@ export function ProviderQuotaStrip() {
               {!item.balance?.wallet && item.balance?.quota && (
                 <span className="text-muted-foreground">
                   {numFmt.format(item.balance.quota.used)} / {numFmt.format(item.balance.quota.limit)} {item.balance.quota.unit}
+                </span>
+              )}
+              {!item.balance?.wallet && !item.balance?.quota && (item.balance?.windows?.length ?? 0) > 0 && (
+                <span className="text-muted-foreground">
+                  {item.balance!.windows!.map((w) => `${w.window} ${numFmt.format(w.used)} / ${numFmt.format(w.limit)} ${w.unit}`).join(' · ')}
+                </span>
+              )}
+              {!item.balance?.wallet
+                && !item.balance?.quota
+                && !(item.balance?.windows?.length)
+                && item.balance?.spent && (
+                <span className="text-muted-foreground">
+                  {t('providers.balanceSpent', {
+                    amount: numFmt.format(item.balance.spent.amount),
+                    unit: item.balance.spent.currency,
+                  })}
+                  {' · '}
+                  {t(`providers.balancePeriod.${item.balance.spent.period}`)}
                 </span>
               )}
             </div>
