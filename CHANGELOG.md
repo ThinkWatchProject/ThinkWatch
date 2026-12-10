@@ -11,6 +11,16 @@ target.
 
 ## [Unreleased]
 
+## [4.6.3] — 2026-12-10
+
+### Changed
+
+- **ThinkWatch Core `v0.104.0`**: Updated Core dependencies to `v0.104.0`, including route-scoped Codex model catalog filtering (`Engine::reachable_providers`) to preserve native upstream definitions, config declaration ordering for Codex discovery, declarative custom balance endpoints, and Responses stream overload failover improvements.
+
+### Fixed
+
+- **Provider balance display**: Display balance spent and quota windows in the provider list and dashboard strip.
+
 ## [4.6.2] — 2026-12-10
 
 ### Fixed
