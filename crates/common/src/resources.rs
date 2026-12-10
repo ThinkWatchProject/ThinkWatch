@@ -2,20 +2,25 @@
 //! Limits describe this process (including cgroups), never the host alone.
 //! Byte reservations survive cancellation, shared buffers and audit retries.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 #[cfg(any(target_os = "linux", test))]
 mod cgroup;
 pub mod http;
 
 const MIB: usize = 1024 * 1024;
-// Compact JSON arrays can use many times their wire size as Value nodes. This
-// also covers conversion/capture copies rather than budgeting raw bytes alone.
-pub const BODY_HEADROOM: usize = 32;
+/// 请求体解析、脱敏与协议转换阶段的峰值内存系数。
+/// 仅在短生命周期的解析阶段按此倍率记账；进入长流转发后会通过两阶段降级收缩至实际留存字节。
+pub const BODY_HEADROOM: usize = 6;
+/// 流式旁路采集（响应缓存/审计拼接）的缓冲系数。
+pub const STREAM_CAPTURE_HEADROOM: usize = 2;
+/// 允许同时读入未知长度（chunked）请求体的最大并发数，避免单个大请求阻塞全局。
+const CHUNKED_INTAKE_CONCURRENCY: usize = 4;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -115,11 +120,64 @@ pub async fn password_slot() -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
     (memory, cpu)
 }
 
+/// 内存预算的占用来源标签，用于按维度观测和定位泄漏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetScope {
+    InboundHttp = 0,
+    AiStream = 1,
+    McpStream = 2,
+    UpstreamRead = 3,
+    Cache = 4,
+    WebTools = 5,
+    Other = 6,
+}
+
+impl BudgetScope {
+    const COUNT: usize = 7;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InboundHttp => "inbound_http",
+            Self::AiStream => "ai_stream",
+            Self::McpStream => "mcp_stream",
+            Self::UpstreamRead => "upstream_read",
+            Self::Cache => "cache",
+            Self::WebTools => "web_tools",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// 预算占用快照，用于告警日志和诊断定位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetSnapshot {
+    pub used_bytes: usize,
+    pub limit_bytes: usize,
+    pub inbound_bytes: usize,
+    pub ai_stream_bytes: usize,
+    pub mcp_stream_bytes: usize,
+    pub upstream_read_bytes: usize,
+    pub cache_bytes: usize,
+    pub web_tools_bytes: usize,
+    pub other_bytes: usize,
+    pub active_leases: usize,
+    pub oldest_lease_secs: u64,
+}
+
+#[derive(Debug, Default)]
+struct BudgetState {
+    used: usize,
+    by_scope: [usize; BudgetScope::COUNT],
+    next_id: u64,
+    /// 活跃且占用大于 0 的租约：id -> (来源, 首次占用时间, 当前占用字节)
+    active: BTreeMap<u64, (BudgetScope, Instant, usize)>,
+}
+
 #[derive(Debug)]
 pub struct ByteBudget {
     limit: usize,
-    used: Mutex<usize>,
-    intake: AsyncMutex<()>,
+    state: Mutex<BudgetState>,
+    chunked_intake: Semaphore,
     released: Notify,
 }
 
@@ -127,56 +185,130 @@ impl ByteBudget {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            used: Mutex::new(0),
-            intake: AsyncMutex::new(()),
+            state: Mutex::new(BudgetState::default()),
+            chunked_intake: Semaphore::new(CHUNKED_INTAKE_CONCURRENCY),
             released: Notify::new(),
         })
     }
 
     pub fn reserve(self: &Arc<Self>) -> Reservation {
+        self.reserve_for(BudgetScope::Other)
+    }
+
+    pub fn reserve_for(self: &Arc<Self>, scope: BudgetScope) -> Reservation {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
         Reservation {
             budget: self.clone(),
-            charged: 0,
+            id,
+            scope,
         }
     }
 
     pub fn used(&self) -> usize {
-        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).used
+    }
+
+    pub fn snapshot(&self) -> BudgetSnapshot {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let oldest_lease_secs = st
+            .active
+            .values()
+            .map(|(_, created, _)| now.saturating_duration_since(*created).as_secs())
+            .max()
+            .unwrap_or(0);
+        BudgetSnapshot {
+            used_bytes: st.used,
+            limit_bytes: self.limit,
+            inbound_bytes: st.by_scope[BudgetScope::InboundHttp as usize],
+            ai_stream_bytes: st.by_scope[BudgetScope::AiStream as usize],
+            mcp_stream_bytes: st.by_scope[BudgetScope::McpStream as usize],
+            upstream_read_bytes: st.by_scope[BudgetScope::UpstreamRead as usize],
+            cache_bytes: st.by_scope[BudgetScope::Cache as usize],
+            web_tools_bytes: st.by_scope[BudgetScope::WebTools as usize],
+            other_bytes: st.by_scope[BudgetScope::Other as usize],
+            active_leases: st.active.len(),
+            oldest_lease_secs,
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct Reservation {
     budget: Arc<ByteBudget>,
-    charged: usize,
+    id: u64,
+    scope: BudgetScope,
 }
 
 impl Reservation {
     pub fn grow(&mut self, bytes: usize) -> bool {
-        let extra = bytes.saturating_sub(self.charged);
-        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
-        if extra > self.budget.limit.saturating_sub(*used) {
-            return false;
-        }
-        *used += extra;
-        self.charged += extra;
+        self.grow_shared(bytes)
+    }
+
+    /// 供共享租约句柄调用：在不超过全局上限的前提下扩容至 `bytes`。
+    pub fn grow_shared(&self, bytes: usize) -> bool {
+        let scope_used = {
+            let mut st = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+            let charged = st.active.get(&self.id).map_or(0, |(_, _, n)| *n);
+            let extra = bytes.saturating_sub(charged);
+            if extra == 0 {
+                return true;
+            }
+            if extra > self.budget.limit.saturating_sub(st.used) {
+                return false;
+            }
+            st.used += extra;
+            st.by_scope[self.scope as usize] += extra;
+            let now = Instant::now();
+            st.active
+                .entry(self.id)
+                .and_modify(|(_, _, n)| *n += extra)
+                .or_insert((self.scope, now, extra));
+            st.by_scope[self.scope as usize]
+        };
+        metrics::gauge!("gateway_memory_used_bytes", "scope" => self.scope.as_str())
+            .set(scope_used as f64);
         true
     }
 
     pub fn wrap(self, data: Bytes) -> Bytes {
-        Bytes::from_owner(Buffered {
-            data,
-            reservation: Arc::new(self),
-        })
+        self.wrap_shared(data).0
     }
 
-    fn shrink(&mut self, bytes: usize) {
-        let released = self.charged.saturating_sub(bytes);
-        if released != 0 {
-            self.charged -= released;
-            *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= released;
-            self.budget.released.notify_waiters();
-        }
+    /// 将字节缓冲与共享租约绑定，同时返回租约句柄以支持两阶段收缩。
+    pub fn wrap_shared(self, data: Bytes) -> (Bytes, Arc<Self>) {
+        let reservation = Arc::new(self);
+        let bytes = Bytes::from_owner(Buffered {
+            data,
+            reservation: reservation.clone(),
+        });
+        (bytes, reservation)
+    }
+
+    /// 将当前租约占用收缩至不超过 `bytes`（若当前已小于等于 `bytes` 则无操作）。
+    pub fn shrink(&self, bytes: usize) {
+        let updated = {
+            let mut st = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, _, charged)) = st.active.get_mut(&self.id) else {
+                return;
+            };
+            let released = (*charged).saturating_sub(bytes);
+            if released == 0 {
+                return;
+            }
+            *charged -= released;
+            if *charged == 0 {
+                st.active.remove(&self.id);
+            }
+            st.used -= released;
+            st.by_scope[self.scope as usize] -= released;
+            st.by_scope[self.scope as usize]
+        };
+        metrics::gauge!("gateway_memory_used_bytes", "scope" => self.scope.as_str())
+            .set(updated as f64);
+        self.budget.released.notify_waiters();
     }
 }
 
@@ -208,7 +340,7 @@ pub fn audit_budget() -> &'static Arc<ByteBudget> {
     BUDGET.get_or_init(|| ByteBudget::new(policy().audit_bytes))
 }
 
-/// A stream's retained timeline, shared with its detached post-invoke tail.
+/// 流式响应的旁路采集缓冲预算（仅覆盖内存中实际拼接的 collector/审计数据）。
 pub struct StreamBudget {
     reservation: Reservation,
     received: usize,
@@ -217,8 +349,12 @@ pub struct StreamBudget {
 
 impl StreamBudget {
     pub fn new(budget: &Arc<ByteBudget>, max: usize) -> Self {
+        Self::new_for(budget, max, BudgetScope::AiStream)
+    }
+
+    pub fn new_for(budget: &Arc<ByteBudget>, max: usize, scope: BudgetScope) -> Self {
         Self {
-            reservation: budget.reserve(),
+            reservation: budget.reserve_for(scope),
             received: 0,
             max,
         }
@@ -229,21 +365,36 @@ impl StreamBudget {
         if received > self.max
             || !self
                 .reservation
-                .grow(received.saturating_mul(BODY_HEADROOM))
+                .grow(received.saturating_mul(STREAM_CAPTURE_HEADROOM))
         {
             return false;
         }
         self.received = received;
         true
     }
+
+    /// 流式上游重试时清零前一次失败尝试占用的缓冲预算。
+    pub fn reset(&mut self) {
+        self.received = 0;
+        self.reservation.shrink(0);
+    }
 }
 
 pub type SharedStreamBudget = Arc<Mutex<StreamBudget>>;
 
 pub fn stream_budget() -> SharedStreamBudget {
-    Arc::new(Mutex::new(StreamBudget::new(
+    Arc::new(Mutex::new(StreamBudget::new_for(
         body_budget(),
         policy().max_body_bytes,
+        BudgetScope::AiStream,
+    )))
+}
+
+pub fn mcp_stream_budget() -> SharedStreamBudget {
+    Arc::new(Mutex::new(StreamBudget::new_for(
+        body_budget(),
+        policy().max_body_bytes,
+        BudgetScope::McpStream,
     )))
 }
 
@@ -283,7 +434,7 @@ async fn read_response_with_budget(
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(ReadError::TooLarge);
     }
-    let mut reservation = budget.reserve();
+    let mut reservation = budget.reserve_for(BudgetScope::UpstreamRead);
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         let size = data
@@ -327,7 +478,7 @@ pub async fn cached_body(redis: &fred::clients::Client, key: &str) -> Option<Byt
     if length == 0 || length > policy().max_body_bytes {
         return None;
     }
-    let mut lease = body_budget().reserve();
+    let mut lease = body_budget().reserve_for(BudgetScope::Cache);
     if !lease.grow(length.saturating_mul(BODY_HEADROOM)) {
         return None;
     }
@@ -414,11 +565,15 @@ mod tests {
 
     #[test]
     fn stream_timeline_reservations_cover_retained_history_and_reject_growth() {
-        let budget = ByteBudget::new(25 * BODY_HEADROOM);
+        let budget = ByteBudget::new(25 * STREAM_CAPTURE_HEADROOM);
         let mut stream = StreamBudget::new(&budget, 64);
         assert!(stream.append(20));
         assert!(!stream.append(10));
-        assert_eq!(budget.used(), 20 * BODY_HEADROOM);
+        assert_eq!(budget.used(), 20 * STREAM_CAPTURE_HEADROOM);
+        stream.reset();
+        assert_eq!(budget.used(), 0);
+        assert!(stream.append(15));
+        assert_eq!(budget.used(), 15 * STREAM_CAPTURE_HEADROOM);
         drop(stream);
         assert_eq!(budget.used(), 0);
     }

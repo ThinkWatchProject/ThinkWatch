@@ -11,6 +11,19 @@ target.
 
 ## [Unreleased]
 
+## [4.6.4] — 2026-12-10
+
+### Changed
+
+- **Two-phase body memory admission & lower peak headroom**: Reduced `BODY_HEADROOM` from `32` to `6` and separated streaming sidecar capture headroom (`STREAM_CAPTURE_HEADROOM = 2`), raising effective single-request body caps in small containers (e.g., 6 MiB → 32 MiB on 768 MiB). Streaming AI requests now shrink their inbound `RequestBodyLease` immediately after parsing/redaction (to `0` when request-body audit capture is disabled, or `1×` raw size when enabled).
+- **Non-blocking admission for known-length requests**: Known `Content-Length` uploads no longer hold a global mutex while waiting for memory budget, eliminating head-of-line blocking on small requests; unknown-length chunked uploads use a bounded concurrency semaphore (`4`).
+- **Best-effort streaming capture degradation**: Both AI streaming (`lifecycle`) and MCP SSE (`mcp-gateway`) now gracefully stop sidecar buffering (`collector` / audit timeline) and continue zero-buffer passthrough when capture budget is exhausted instead of aborting active streams with `429 gateway_memory`.
+- **Per-scope memory budget observability**: Tagged `ByteBudget` reservations with `BudgetScope` (`inbound_http`, `ai_stream`, `mcp_stream`, `upstream_read`, `cache`, `web_tools`, `other`), emitting `gateway_memory_used_bytes{scope=...}` gauges and detailed per-scope + oldest-lease diagnostics on 429 exhaustion logs.
+
+### Fixed
+
+- **Zombie stream budget retention**: Added a 300-second inter-frame idle timeout on upstream AI streams so stalled half-open connections terminate cleanly and release held memory reservations, and reset `StreamBudget` on upstream stream retries.
+
 ## [4.6.3] — 2026-12-10
 
 ### Changed
