@@ -385,10 +385,12 @@ pub(crate) fn build_chat_pump(
             if let Ok(mut s) = sent.lock() {
                 *s = Sent { retries: resend.budget.retries(), last_sent: sent_at, provider_started_ms: Some(provider_started_ms), waiting: false, effort: None, too_slow: None };
             }
-            // What an attempt that failed had read is not this one's: its
-            // usage is not billed, its error not the request's.
+            // 每次尝试重置流式读取器与旁路采集预算，避免失败重试遗留的字节累积占用内存配额。
             if let Ok(mut r) = readers.lock() {
                 *r = Readers::default();
+            }
+            if let Ok(mut m) = memory.lock() {
+                m.reset();
             }
             // A retry's upstream says nothing until it answers: the client
             // hears keep-alives meanwhile.
@@ -483,11 +485,17 @@ pub(crate) fn build_chat_pump(
             let mut speed = min_speed.map(|m| SpeedWatch::new(m, wire.dialect));
             let mut judge = tokio::time::interval(CHECK_EVERY);
             judge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // 流式帧间空闲超时（300 秒）：防止上游半开/僵死连接永久挂起导致预算和连接无法释放。
+            const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+            let mut last_upstream_at = tokio::time::Instant::now();
+            // 旁路采集（collector）是否因内存预算紧张已降级停止：降级后继续纯透传给客户端，不中断流。
+            let mut capture_truncated = false;
             loop {
                 let next = tokio::select! {
                     biased;
                     _ = abort_switch.wait() => Pulled::Aborted,
                     item = source.next() => Pulled::Item(item),
+                    _ = tokio::time::sleep_until(last_upstream_at + STREAM_IDLE_TIMEOUT) => Pulled::IdleTimeout,
                     _ = tokio::time::sleep_until(quiet_since + KEEP_ALIVE), if hold.is_some() && keep_alive => Pulled::KeepAlive,
                     _ = judge.tick(), if speed.as_ref().is_some_and(SpeedWatch::started) => Pulled::Judge,
                 };
@@ -502,7 +510,32 @@ pub(crate) fn build_chat_pump(
                         yield Ok(Bytes::from(out));
                         return;
                     }
-                    Pulled::Item(item) => item,
+                    Pulled::IdleTimeout => {
+                        drop(source);
+                        tracing::warn!(
+                            provider = %provider,
+                            idle_secs = STREAM_IDLE_TIMEOUT.as_secs(),
+                            "Upstream stream idle timeout, terminating stream to release resources"
+                        );
+                        let err = GatewayError::ProviderTimeout(format!(
+                            "Upstream stream produced no data for {}s",
+                            STREAM_IDLE_TIMEOUT.as_secs()
+                        ));
+                        let out = cut(&shaper, convert.as_mut(), client, &[], &err);
+                        tell(&mut done_tx, StreamOutcome::UpstreamError {
+                            error_type: err.error_tag().into(),
+                            message: err.to_string(),
+                            status_code: err.status_code(),
+                        });
+                        yield Ok(Bytes::from(out));
+                        return;
+                    }
+                    Pulled::Item(item) => {
+                        if item.is_some() {
+                            last_upstream_at = tokio::time::Instant::now();
+                        }
+                        item
+                    }
                     Pulled::KeepAlive => {
                         quiet_since = tokio::time::Instant::now();
                         yield Ok(Bytes::from_static(KEEP_ALIVE_FRAME));
@@ -581,16 +614,23 @@ pub(crate) fn build_chat_pump(
                 };
                 match item {
                     Ok(chunk) => {
-                        if !memory.lock().unwrap_or_else(|e| e.into_inner()).append(chunk.len()) {
-                            metrics::counter!("gateway_memory_busy_total").increment(1);
-                            let err = GatewayError::rate_limited("gateway_memory", 1);
-                            let out = cut(&shaper, convert.as_mut(), client, &[], &err);
-                            tell(&mut done_tx, StreamOutcome::UpstreamError {
-                                error_type: err.error_tag().into(),
-                                message: err.to_string(), status_code: err.status_code(),
-                            });
-                            yield Ok(Bytes::from(out));
-                            return;
+                        // 旁路采集按需占用内存预算；超限时优雅降级为纯透传（停用 collector 释放缓存），
+                        // 绝不因旁路缓存/审计预算不足而 429 中断用户的正常推理流。
+                        if !capture_truncated
+                            && !memory.lock().unwrap_or_else(|e| e.into_inner()).append(chunk.len())
+                        {
+                            capture_truncated = true;
+                            if let Ok(mut r) = readers.lock() {
+                                r.collector = None;
+                            }
+                            if let Ok(mut m) = memory.lock() {
+                                m.reset();
+                            }
+                            metrics::counter!("gateway_stream_capture_truncated_total").increment(1);
+                            tracing::warn!(
+                                provider = %provider,
+                                "Stream capture budget exhausted; degrading to passthrough without buffering"
+                            );
                         }
                         if let Some(s) = speed.as_mut() {
                             s.feed(&chunk, std::time::Instant::now());
@@ -1392,6 +1432,7 @@ enum Pulled<T> {
     Item(T),
     KeepAlive,
     Judge,
+    IdleTimeout,
     Aborted,
 }
 

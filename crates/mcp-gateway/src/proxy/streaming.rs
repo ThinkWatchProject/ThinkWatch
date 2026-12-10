@@ -214,7 +214,7 @@ pub(crate) fn build_passthrough_body<S>(
     events_buf: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     done_tx: tokio::sync::oneshot::Sender<StreamOutcome>,
     memory: think_watch_common::resources::SharedStreamBudget,
-    request_id: Option<serde_json::Value>,
+    _request_id: Option<serde_json::Value>,
 ) -> std::pin::Pin<
     Box<
         dyn futures::stream::Stream<
@@ -239,25 +239,19 @@ where
         futures::pin_mut!(source);
         let mut text_buf = String::new();
         let mut done_tx = Some(done_tx);
+        // 旁路审计时间线是否因预算上限已停止追加；停止后继续正常透传 SSE 事件，不中断长连接。
+        let mut capture_truncated = false;
         while let Some(chunk) = source.next().await {
             match chunk {
                 Ok(bytes) => {
-                    let admitted = memory.lock().unwrap_or_else(|e| e.into_inner()).append(bytes.len());
-                    if !admitted {
-                        metrics::counter!("gateway_memory_busy_total").increment(1);
-                        metrics::counter!("mcp_memory_busy_total").increment(1);
-                        if let Some(tx) = done_tx.take() {
-                            let _ = tx.send(StreamOutcome::UpstreamError {
-                                error_type: "gateway_memory".into(),
-                                message: "Gateway buffering capacity is occupied; retry shortly".into(),
-                                status_code: 429,
-                            });
-                        }
-                        let error = crate::proxy::err_response(request_id.clone(), crate::proxy::RESOURCE_BUSY,
-                            "Gateway buffering capacity is occupied; retry shortly");
-                        yield Ok::<Event, Infallible>(Event::default().data(serde_json::to_string(&error).unwrap()));
-                        text_buf.clear();
-                        break;
+                    if !capture_truncated
+                        && !memory.lock().unwrap_or_else(|e| e.into_inner()).append(bytes.len())
+                    {
+                        capture_truncated = true;
+                        metrics::counter!("mcp_stream_capture_truncated_total").increment(1);
+                        tracing::warn!(
+                            "MCP SSE capture budget exhausted; continuing stream passthrough without recording further events"
+                        );
                     }
                     // Reject the chunk BEFORE the allocation when its
                     // post-append size would push us past the cap.
@@ -288,15 +282,14 @@ where
                         if let Some(payload) = extract_sse_data_payload(&event_block)
                             && !payload.is_empty()
                         {
-                            // Best-effort JSON parse so non-JSON
-                            // `data:` payloads (rare) still land in
-                            // the timeline verbatim.
-                            let parsed = think_watch_common::resources::cpu(payload.len(), || serde_json::from_str::<serde_json::Value>(&payload)).await
-                                .unwrap_or_else(|_| {
-                                    serde_json::Value::String(payload.clone())
-                                });
-                            if let Ok(mut g) = events_buf.lock() {
-                                g.push(parsed);
+                            if !capture_truncated {
+                                let parsed = think_watch_common::resources::cpu(payload.len(), || serde_json::from_str::<serde_json::Value>(&payload)).await
+                                    .unwrap_or_else(|_| {
+                                        serde_json::Value::String(payload.clone())
+                                    });
+                                if let Ok(mut g) = events_buf.lock() {
+                                    g.push(parsed);
+                                }
                             }
                             yield Ok::<Event, Infallible>(Event::default().data(payload));
                         }
@@ -582,11 +575,17 @@ mod passthrough_tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn small_events_share_admission_and_a_detached_tail_keeps_it_after_cancel() {
-        use think_watch_common::resources::{BODY_HEADROOM, ByteBudget, StreamBudget};
+    async fn small_events_degrade_capture_gracefully_and_release_budget_on_drop() {
+        use think_watch_common::resources::{
+            BudgetScope, ByteBudget, STREAM_CAPTURE_HEADROOM, StreamBudget,
+        };
         let chunk = Bytes::from_static(b"data: {\"result\":1}\n\n");
-        let budget = ByteBudget::new(chunk.len() * BODY_HEADROOM);
-        let memory = Arc::new(Mutex::new(StreamBudget::new(&budget, 1024)));
+        let budget = ByteBudget::new(chunk.len() * STREAM_CAPTURE_HEADROOM);
+        let memory = Arc::new(Mutex::new(StreamBudget::new_for(
+            &budget,
+            1024,
+            BudgetScope::McpStream,
+        )));
         let tail_memory = memory.clone();
         let events = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -597,20 +596,19 @@ mod passthrough_tests {
             memory,
             Some(serde_json::json!(42)),
         );
-        let _ = body.next().await.unwrap().unwrap();
-        let busy = body.next().await.unwrap().unwrap();
-        let busy = format!("{busy:?}");
-        assert!(busy.contains("-32005"), "{busy}");
-        assert!(
-            busy.contains("42"),
-            "the busy response must identify the request: {busy}"
-        );
-        assert!(
-            matches!(rx.await.unwrap(), StreamOutcome::UpstreamError { error_type, status_code: 429, .. } if error_type == "gateway_memory")
-        );
+        // 两条 SSE 事件都应正常透传给客户端，不因采集预算耗尽而中断流
+        assert!(body.next().await.unwrap().is_ok());
+        assert!(body.next().await.unwrap().is_ok());
+        assert!(body.next().await.is_none());
+        assert!(matches!(rx.await.unwrap(), StreamOutcome::Natural));
+        // 仅第一条事件记录进审计时间线，第二条超限时优雅降级跳过记录
         assert_eq!(events.lock().unwrap().len(), 1);
         drop(body);
-        assert_eq!(budget.used(), chunk.len() * BODY_HEADROOM);
+        assert_eq!(budget.used(), chunk.len() * STREAM_CAPTURE_HEADROOM);
+        assert_eq!(
+            budget.snapshot().mcp_stream_bytes,
+            chunk.len() * STREAM_CAPTURE_HEADROOM
+        );
         drop(events);
         drop(tail_memory);
         assert_eq!(budget.used(), 0);
