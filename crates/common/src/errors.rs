@@ -28,6 +28,12 @@ pub enum AppError {
     #[error("Authentication required")]
     Unauthorized,
 
+    #[error("Sign in again to continue")]
+    SessionEnded,
+
+    #[error("Session renewal is already in progress")]
+    SessionRefreshConflict,
+
     #[error("{0}")]
     Forbidden(String),
 
@@ -86,6 +92,12 @@ impl IntoResponse for AppError {
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "Authentication required".to_string(),
+            ),
+            AppError::SessionEnded => (StatusCode::UNAUTHORIZED, "session_ended", self.to_string()),
+            AppError::SessionRefreshConflict => (
+                StatusCode::CONFLICT,
+                "session_refresh_conflict",
+                self.to_string(),
             ),
             AppError::Forbidden(reason) => (StatusCode::FORBIDDEN, "forbidden", reason.clone()),
             AppError::TotpEnrollmentRequired => (

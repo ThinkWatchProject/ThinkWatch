@@ -1,4 +1,5 @@
 import type { ZodType } from 'zod';
+import type { BrowserSessionInfo } from './crypto-store';
 
 export const API_BASE = import.meta.env.VITE_API_BASE ?? '';
 
@@ -10,10 +11,7 @@ interface ApiOptions<T = unknown> {
   /// runtime — a schema mismatch is logged via console.error AND throws,
   /// so callers find out immediately if the backend changes shape.
   schema?: ZodType<T>;
-  /// When true, a 401 that survives refresh does NOT trigger the
-  /// global window.location.href redirect. Use this for "am I logged in?"
-  /// probes (e.g. /api/auth/me on mount) where 401 just means "not logged
-  /// in yet" rather than "session expired mid-use".
+  /// Quietly reject an anonymous 401 on background authentication probes.
   no401Redirect?: boolean;
   /// Optional AbortSignal for cancelling in-flight requests (e.g. from
   /// useEffect cleanup). Passed through to the underlying fetch call.
@@ -66,11 +64,8 @@ async function signRequest(
   method: string,
   path: string,
   bodyStr: string | undefined,
+  privateKey?: CryptoKey,
 ): Promise<Record<string, string>> {
-  // Private key is stored as a non-extractable CryptoKey in IndexedDB.
-  // XSS cannot export the raw key material.
-  const { getSigningKey } = await import('./crypto-store');
-  const privateKey = await getSigningKey();
   if (!privateKey) return {};
 
   const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -167,80 +162,103 @@ export async function registerKeyPair(): Promise<void> {
   await doRegisterKeyPair();
 }
 
-// --- Token Refresh ---
-//
-// With cookie-based auth, refresh is just a POST without body —
-// the browser sends the refresh_token cookie automatically. We
-// still dedupe in-flight refreshes per tab so two simultaneous
-// 401s don't both trigger a refresh (the second one would hit
-// the rotation blacklist and force-logout the user).
-//
-// Cross-tab coordination is implicit: when one tab refreshes, the
-// new cookie is set on the entire origin, so every other tab's
-// next request automatically uses it. The BroadcastChannel below
-// just propagates "logged out" so all tabs redirect to login at
-// once, instead of each finding out separately when they 401.
+interface BrowserSignInResponse {
+  session?: BrowserSessionInfo;
+}
 
-let refreshPromise: Promise<boolean> | null = null;
+function withSessionLock<T>(operation: () => Promise<T>): Promise<T> {
+  return navigator.locks
+    ? navigator.locks.request('thinkwatch-browser-session', operation)
+    : operation();
+}
 
-const authChannel: BroadcastChannel | null =
-  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('thinkwatch-auth') : null;
+export async function startBrowserSession<T extends BrowserSignInResponse>(
+  path: string,
+  body: unknown,
+): Promise<T> {
+  return withSessionLock(async () => {
+    const { generateKeyPair, saveSigningKey } = await import('./crypto-store');
+    const pair = await generateKeyPair();
+    const result = await api<T>(path, {
+      method: 'POST',
+      body,
+      headers: { 'X-ThinkWatch-Browser-Key': JSON.stringify(pair.publicJwk) },
+      no401Redirect: true,
+    });
+    if (result.session) await saveSigningKey(pair, result.session);
+    return result;
+  });
+}
+
+const REFRESH_PATH = '/api/auth/refresh';
+let refreshPromise: Promise<void> | null = null;
+const authChannel = typeof BroadcastChannel === 'undefined'
+  ? null : new BroadcastChannel('thinkwatch-auth');
+
+function notifyLogout() {
+  clearCachedPermissions();
+  window.dispatchEvent(new CustomEvent('thinkwatch:logged-out'));
+}
 
 if (authChannel) {
-  authChannel.onmessage = (ev: MessageEvent<{ type: string }>) => {
-    if (ev.data?.type === 'logged-out') {
-      import('./crypto-store').then(m => m.clearSigningKey());
-      clearCachedPermissions();
-      // Notify the auth hook so the React `user` state resets and
-      // sensitive UI (analytics, member lists, etc.) unmounts
-      // immediately. Without this the previous tab would keep
-      // rendering admin data until its next request 401s, which on
-      // an idle tab could be indefinitely.
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('thinkwatch:logged-out'));
-      }
-    }
+  authChannel.onmessage = async (event: MessageEvent<{ type: string; sessionId?: string }>) => {
+    if (event.data?.type !== 'logged-out') return;
+    const { getSigningEntry, clearSigningKey } = await import('./crypto-store');
+    const activeId = (await getSigningEntry())?.session?.id;
+    if (activeId && activeId !== event.data.sessionId) return;
+    await clearSigningKey(event.data.sessionId);
+    notifyLogout();
   };
 }
 
-async function tryRefreshToken(): Promise<boolean> {
-  // Deduplicate concurrent refresh attempts within this tab
+async function tryRefreshToken(before?: BrowserSessionInfo): Promise<void> {
   if (refreshPromise) return refreshPromise;
 
-  refreshPromise = (async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/auth/refresh`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      if (!res.ok) return false;
-      const data = await res.json();
-      // The new tokens are in cookies the browser already set. The
-      // signing key pair is deliberately NOT regenerated here: the
-      // server only clears the signing-key slot on a fresh login, and
-      // `register-key` refuses to overwrite an existing one (so a
-      // stolen access cookie can't rebind it). Rotating on refresh
-      // therefore left the browser holding a private key the server had
-      // never accepted — every signed request then failed verification,
-      // and the console recovered from the resulting 401s by logging
-      // the user out. The existing key stays valid across refreshes;
-      // its TTL is extended server-side.
-      if (Array.isArray(data.permissions)) {
-        setCachedPermissions(data.permissions, data.denied_permissions);
-      }
-      return true;
-    } catch {
-      return false;
+  const refresh = async () => {
+    const { getSigningEntry, updateBrowserSession } = await import('./crypto-store');
+    const entry = await getSigningEntry();
+    const current = entry?.session;
+    // Another tab has already updated the shared cookies.
+    if (current?.id !== before?.id) throw new ApiError('The signed-in session changed', 409);
+    if (current?.revision !== before?.revision) return;
+    const headers = current ? await signRequest('POST', REFRESH_PATH, '{}', entry?.privateKey) : {};
+    const res = await fetch(`${API_BASE}${REFRESH_PATH}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(current ? { 'X-ThinkWatch-Browser-Session': '1' } : {}),
+        ...headers,
+      },
+      body: '{}',
+    });
+    if (!res.ok) throw await responseError(res);
+    const data = await res.json();
+    if (current && data.session?.id === current.id) {
+      await updateBrowserSession(current, data.session);
     }
-  })();
+    if (Array.isArray(data.permissions)) {
+      setCachedPermissions(data.permissions, data.denied_permissions);
+    }
+  };
 
+  refreshPromise = withSessionLock(refresh);
   try {
-    return await refreshPromise;
+    await refreshPromise;
   } finally {
     refreshPromise = null;
   }
+}
+
+async function expireBrowserSession(expected?: BrowserSessionInfo) {
+  const { clearSigningKey, getSigningEntry } = await import('./crypto-store');
+  await withSessionLock(async () => {
+    const current = (await getSigningEntry())?.session;
+    if (current?.id !== expected?.id || current?.revision !== expected?.revision) return;
+    await clearSigningKey(expected?.id);
+    authChannel?.postMessage({ type: 'logged-out', sessionId: expected?.id });
+    notifyLogout();
+  });
 }
 
 // --- Write notifications ---
@@ -280,91 +298,76 @@ function validate<T>(path: string, json: unknown, schema?: ZodType<T>): T {
   return parsed.data;
 }
 
+async function responseError(res: Response): Promise<ApiError> {
+  const body = await res.json().catch(() => ({}));
+  const error = body?.error;
+  const message = typeof error === 'string' ? error : error?.message ?? body?.message;
+  return apiFailure(message || res.statusText || 'Request failed', res.status, error?.type);
+}
+
 export async function api<T>(path: string, options: ApiOptions<T> = {}): Promise<T> {
   const method = options.method ?? 'GET';
-  const bodyStr = options.body ? JSON.stringify(options.body) : undefined;
-
-  // Compute ECDSA signature headers for write operations (private key
-  // in IndexedDB, generated at login time).
-  const sigHeaders = await signRequest(method, path, bodyStr);
-
-  const res = await fetch(`${API_BASE}${path}`, {
+  const body = options.body ? JSON.stringify(options.body) : undefined;
+  const { getSigningEntry } = await import('./crypto-store');
+  const entry = await getSigningEntry();
+  const session = entry?.session;
+  const send = async (privateKey?: CryptoKey) => fetch(`${API_BASE}${path}`, {
     method,
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
-      ...sigHeaders,
+      ...await signRequest(method, path, body, privateKey),
       ...options.headers,
     },
-    body: bodyStr,
+    body,
     signal: options.signal,
   });
 
-  if (res.status === 401) {
-    // Attempt token refresh before logging out
-    const refreshed = await tryRefreshToken();
-    if (refreshed) {
-      // Retry the original request — cookies are now refreshed
-      // by the browser, no need to re-fetch tokens manually.
-      const retrySigHeaders = await signRequest(method, path, bodyStr);
-      const retryRes = await fetch(`${API_BASE}${path}`, {
-        method,
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          ...retrySigHeaders,
-          ...options.headers,
-        },
-        body: bodyStr,
-        signal: options.signal,
-      });
-      if (retryRes.ok) {
-        notifyWrite(method);
-        return validate(path, await retryRes.json(), options.schema);
-      }
-      // After a successful refresh, the retry can still legitimately
-      // return non-401 statuses — a 403 means "session is fine, but
-      // this user can't do that"; a 500 means upstream broke. Don't
-      // evict the session on those — only an actual 401 here implies
-      // the refresh path itself is unusable. Fall through to the
-      // standard error-body handler below for any other status.
-      if (retryRes.status !== 401) {
-        const body = await retryRes.json().catch(() => ({}));
-        const errorBody = body?.error;
-        const serverMessage =
-          typeof errorBody === 'string'
-            ? errorBody
-            : errorBody?.message ?? body?.message ?? retryRes.statusText;
-        const errorType: string | undefined =
-          typeof errorBody === 'object' ? errorBody?.type : undefined;
-        throw apiFailure(serverMessage || 'Request failed', retryRes.status, errorType);
-      }
+  const retry = async () => {
+    const current = await getSigningEntry();
+    if (current?.session?.id !== session?.id) {
+      throw new ApiError('The signed-in session changed', 409);
     }
-    // Skip eviction for probe calls like /api/auth/me on mount —
-    // a 401 there means "not logged in yet", not "session expired".
-    if (!options.no401Redirect) {
-      import('./crypto-store').then(m => m.clearSigningKey());
-      clearCachedPermissions();
-      authChannel?.postMessage({ type: 'logged-out' });
-      void fetch(`${API_BASE}/api/auth/logout`, {
-        method: 'POST',
-        credentials: 'include',
-      }).catch(() => {});
-      window.location.href = '/';
+    return send(current?.privateKey);
+  };
+
+  let res = await send(entry?.privateKey);
+  if (res.status === 401 && !options.headers?.['X-ThinkWatch-Browser-Key']) {
+    const error = await responseError(res);
+    if (path === '/api/auth/login' || (path === '/api/auth/password' && error.type === 'unauthorized')) {
+      throw error;
     }
-    throw new ApiError('Unauthorized', 401, 'unauthorized');
+    try {
+      if (error.type === 'session_ended') throw error;
+      await tryRefreshToken(session);
+    } catch (refreshError) {
+      if (refreshError instanceof ApiError && (
+        refreshError.type === 'session_ended' || (!session && refreshError.status === 401)
+      )) {
+        if (session || entry || !options.no401Redirect) {
+          await expireBrowserSession(session);
+        }
+      } else if (refreshError instanceof ApiError && refreshError.type === 'session_refresh_conflict') {
+        // A concurrent renewal may have updated the cookies even if
+        // this request reached the server with the preceding token.
+        res = await retry();
+        if (res.ok) {
+          notifyWrite(method);
+          return validate(path, await res.json(), options.schema);
+        }
+      }
+      throw refreshError;
+    }
+    res = await retry();
   }
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    const errorBody = body?.error;
-    const serverMessage =
-      typeof errorBody === 'string'
-        ? errorBody
-        : errorBody?.message ?? body?.message ?? res.statusText;
-    const errorType: string | undefined =
-      typeof errorBody === 'object' ? errorBody?.type : undefined;
-    throw apiFailure(serverMessage || 'Request failed', res.status, errorType);
+    const error = await responseError(res);
+    if (error.type === 'session_ended') await expireBrowserSession(session);
+    if (res.status === 401 && !session && !options.no401Redirect) {
+      await expireBrowserSession();
+    }
+    throw error;
   }
 
   notifyWrite(method);
@@ -460,6 +463,6 @@ export function hasPermission(perm: string): boolean {
 /// Broadcast "logged out" to other tabs so they all clear their
 /// in-memory state and redirect together. Used by use-auth's
 /// logout flow.
-export function broadcastLogout(): void {
-  authChannel?.postMessage({ type: 'logged-out' });
+export function broadcastLogout(sessionId?: string): void {
+  authChannel?.postMessage({ type: 'logged-out', sessionId });
 }

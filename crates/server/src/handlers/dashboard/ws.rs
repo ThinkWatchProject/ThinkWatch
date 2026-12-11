@@ -59,11 +59,11 @@ pub async fn create_dashboard_ws_ticket(
     rand::fill(&mut bytes);
     let ticket = data_encoding::BASE64URL_NOPAD.encode(&bytes);
     let key = format!("dashboard_ws_ticket:{ticket}");
-    // Store user_id so the WS handler knows who it's talking to without
-    // re-trusting any client-supplied data. We don't bind to the JWT
-    // hash here because the WS endpoint doesn't see the JWT — the
-    // ticket itself is the bearer credential, with a 30s lifetime.
-    let value = auth_user.claims.sub.to_string();
+    let user_id = auth_user.claims.sub;
+    let value = match auth_user.claims.session_id {
+        Some(session_id) => format!("{user_id}:{session_id}"),
+        None => user_id.to_string(),
+    };
     let _: () = fred::interfaces::KeysInterface::set(
         &state.redis,
         &key,
@@ -100,13 +100,25 @@ pub async fn dashboard_ws(
         return Err(axum::http::StatusCode::UNAUTHORIZED);
     }
     let key = format!("dashboard_ws_ticket:{ticket}");
-    let user_id_str: Option<String> = fred::interfaces::KeysInterface::getdel(&state.redis, &key)
+    use axum::http::StatusCode;
+    let ticket_owner: Option<String> = fred::interfaces::KeysInterface::getdel(&state.redis, &key)
         .await
-        .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
-    let user_id_str = user_id_str.ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
-    let user_id: uuid::Uuid = user_id_str
-        .parse()
-        .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let ticket_owner = ticket_owner.ok_or(StatusCode::UNAUTHORIZED)?;
+    let (user_id, session_id) = match ticket_owner.split_once(':') {
+        Some((user, session)) => (
+            user,
+            Some(session.parse().map_err(|_| StatusCode::UNAUTHORIZED)?),
+        ),
+        None => (ticket_owner.as_str(), None),
+    };
+    let user_id = user_id.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if let Some(id) = session_id {
+        crate::services::browser_sessions::load(&state, id, user_id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+    }
 
     // Per-user connection cap. A pathological client opening hundreds
     // of dashboard WS sockets would otherwise consume one tokio task +
@@ -125,7 +137,7 @@ pub async fn dashboard_ws(
     // though we never parse the payload. 64 KiB is far more than any
     // legitimate Ping/Close needs.
     let ws = ws.max_message_size(64 * 1024).max_frame_size(64 * 1024);
-    Ok(ws.on_upgrade(move |socket| dashboard_ws_loop(socket, state, user_id, range)))
+    Ok(ws.on_upgrade(move |socket| dashboard_ws_loop(socket, state, user_id, session_id, range)))
 }
 
 /// Redis key set by `auth.revoke_sessions` to forcibly close all live
@@ -188,6 +200,7 @@ async fn dashboard_ws_loop(
     mut socket: WebSocket,
     state: AppState,
     user_id: uuid::Uuid,
+    session_id: Option<uuid::Uuid>,
     top_users_range: crate::handlers::time_range::TimeRange,
 ) {
     let _slot = WsSlotGuard(user_id);
@@ -248,11 +261,22 @@ async fn dashboard_ws_loop(
     loop {
         tokio::select! {
                 _ = revoke_ticker.tick() => {
-                    let revoked: u8 = fred::interfaces::KeysInterface::exists(&state.redis, &revoke_key)
-                        .await
-                        .unwrap_or(0);
-                    if revoked > 0 {
-                        tracing::info!(%user_id, "dashboard ws closing: user revoked");
+                    let ended = if let Some(id) = session_id {
+                        match crate::services::browser_sessions::load(&state, id, user_id).await {
+                            Ok(session) => session.is_none(),
+                            Err(error) => {
+                                tracing::warn!(%error, %user_id, "Dashboard session check failed");
+                                true
+                            }
+                        }
+                    } else {
+                        let revoked: u8 = fred::interfaces::KeysInterface::exists(&state.redis, &revoke_key)
+                            .await
+                            .unwrap_or(0);
+                        revoked > 0
+                    };
+                    if ended {
+                        tracing::info!(%user_id, "Dashboard session ended");
                         let _ = tokio::time::timeout(
                             io_timeout,
                             socket.send(Message::Close(None)),
@@ -263,10 +287,6 @@ async fn dashboard_ws_loop(
                     // Refresh the team/user filter. A role un-assignment or
                     // team membership change between two revoke ticks
                     // tightens the visible-user set on the next snapshot.
-                    // A Redis hiccup on the revoke check above is fail-soft
-                    // (continue serving); a Postgres hiccup here is the
-                    // same — keep the previous filter rather than break
-                    // the connection over a transient error.
                     match resolve_dashboard_user_filter(&state.db, user_id).await {
                         Ok(f) => user_filter = f,
                         Err(e) => tracing::warn!(%user_id, "dashboard scope re-resolve failed (keeping stale filter): {e}"),

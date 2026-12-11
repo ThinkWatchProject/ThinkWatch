@@ -1,32 +1,31 @@
-/**
- * Stores an ECDSA P-256 key pair in IndexedDB with an expiry timestamp.
- *
- * The private key is non-extractable — XSS cannot call
- * crypto.subtle.exportKey() on it. The public key JWK is exportable
- * so it can be sent to the server via POST /api/auth/register-key.
- *
- * Asymmetric: no secret needs to travel from server to client.
- */
-
+/** Keep the browser's non-extractable request-signing key in IndexedDB. */
 const DB_NAME = 'thinkwatch-keys';
 const STORE_NAME = 'signing';
-const KEY_ID = 'current';
-/** Key lifetime matches the server-side Redis TTL (24 hours). */
-const KEY_TTL_MS = 24 * 60 * 60 * 1000;
+const CURRENT_KEY = 'current';
+const PENDING_SSO_KEY = 'pending-sso';
+const SSO_ATTEMPT = 'thinkwatch_sso_attempt';
 
-interface StoredEntry {
+export interface BrowserSessionInfo {
+  id: string;
+  expires_at: number;
+  revision: string;
+}
+
+interface SigningKeyPair {
   privateKey: CryptoKey;
   publicJwk: JsonWebKey;
-  expiresAt: number; // Unix ms
+}
+
+interface StoredEntry extends SigningKeyPair {
+  session?: BrowserSessionInfo;
 }
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 3); // version 3: ECDSA key pair
+    const req = indexedDB.open(DB_NAME, 3);
     req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
+      if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+        req.result.createObjectStore(STORE_NAME);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -34,73 +33,110 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-/**
- * Generate an ECDSA P-256 key pair, store it in IndexedDB (private key
- * non-extractable), and return the public key JWK to send to the server.
- */
-export async function generateAndStoreKeyPair(): Promise<JsonWebKey> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false, // private key non-extractable
-    ['sign', 'verify'],
-  );
-  const publicJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
-  const entry: StoredEntry = {
-    privateKey: keyPair.privateKey,
-    publicJwk,
-    expiresAt: Date.now() + KEY_TTL_MS,
-  };
+async function readKey(id: string): Promise<StoredEntry | undefined> {
   const db = await openDb();
+  const tx = db.transaction(STORE_NAME, 'readonly');
+  db.close();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(entry, KEY_ID);
-    tx.oncomplete = () => resolve(publicJwk);
-    tx.onerror = () => reject(tx.error);
+    const req = tx.objectStore(STORE_NAME).get(id);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
   });
 }
 
-/** Retrieve the private CryptoKey from IndexedDB. Returns null if expired or not found. */
-export async function getSigningKey(): Promise<CryptoKey | null> {
-  try {
-    const db = await openDb();
-    const entry: StoredEntry | undefined = await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(KEY_ID);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    if (!entry?.privateKey) return null;
-    // Check expiry
-    if (Date.now() > entry.expiresAt) {
-      await clearSigningKey();
-      return null;
-    }
-    return entry.privateKey;
-  } catch {
-    return null;
+async function writeKeys(update: (store: IDBObjectStore) => void): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  db.close();
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+    update(tx.objectStore(STORE_NAME));
+  });
+}
+
+export async function generateKeyPair(): Promise<SigningKeyPair> {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign', 'verify'],
+  );
+  return {
+    privateKey: pair.privateKey,
+    publicJwk: await crypto.subtle.exportKey('jwk', pair.publicKey),
+  };
+}
+
+export async function saveSigningKey(pair: SigningKeyPair, session?: BrowserSessionInfo): Promise<void> {
+  await writeKeys(store => store.put({ ...pair, session }, CURRENT_KEY));
+}
+
+export async function generateAndStoreKeyPair(): Promise<JsonWebKey> {
+  const pair = await generateKeyPair();
+  await saveSigningKey(pair);
+  return pair.publicJwk;
+}
+
+export async function getSigningEntry(): Promise<StoredEntry | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined;
+  return readKey(CURRENT_KEY);
+}
+
+export async function updateBrowserSession(previous: BrowserSessionInfo, session: BrowserSessionInfo): Promise<void> {
+  await writeKeys(store => {
+    const entry = store.get(CURRENT_KEY);
+    entry.onsuccess = () => {
+      const current: StoredEntry | undefined = entry.result;
+      if (current?.session?.id === previous.id && current.session.revision === previous.revision) {
+        store.put({ ...current, session }, CURRENT_KEY);
+      }
+    };
+  });
+}
+
+export async function prepareSsoKey(): Promise<JsonWebKey> {
+  const pair = await generateKeyPair();
+  const attempt = crypto.randomUUID();
+  await writeKeys(store => store.put({ ...pair, attempt }, PENDING_SSO_KEY));
+  sessionStorage.setItem(SSO_ATTEMPT, attempt);
+  return pair.publicJwk;
+}
+
+export async function activateSsoKey(session: BrowserSessionInfo): Promise<void> {
+  const attempt = sessionStorage.getItem(SSO_ATTEMPT);
+  await writeKeys(store => {
+    const pending = store.get(PENDING_SSO_KEY);
+    pending.onsuccess = () => {
+      const entry: (StoredEntry & { attempt: string }) | undefined = pending.result;
+      if (attempt && entry?.attempt === attempt) {
+        const { privateKey, publicJwk } = entry;
+        store.put({ privateKey, publicJwk, session }, CURRENT_KEY);
+        store.delete(PENDING_SSO_KEY);
+      }
+    };
+  });
+  sessionStorage.removeItem(SSO_ATTEMPT);
+  if ((await getSigningEntry())?.session?.id !== session.id) {
+    throw new Error('The browser signing key is missing. Start sign-in again.');
   }
 }
 
-/** Delete the key pair from IndexedDB (logout / expiry). */
-export async function clearSigningKey(): Promise<void> {
-  // Also wipe the cross-tab register-keypair throttle so the next
-  // login generates a fresh pair instead of inheriting a stale one
-  // from a recent registration. localStorage write can throw in
-  // private mode — non-fatal.
+export async function clearSigningKey(sessionId?: string): Promise<void> {
   try {
+    await writeKeys(store => {
+      if (sessionId === undefined) {
+        store.delete(CURRENT_KEY);
+        return;
+      }
+      const entry = store.get(CURRENT_KEY);
+      entry.onsuccess = () => {
+        if ((entry.result as StoredEntry | undefined)?.session?.id === sessionId) {
+          store.delete(CURRENT_KEY);
+        }
+      };
+    });
     localStorage.removeItem('thinkwatch_keypair_last_registered_ms');
   } catch {
-    // ignore
-  }
-  try {
-    const db = await openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(KEY_ID);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore — DB may not exist yet
+    // Storage may be unavailable when the browser is clearing site data.
   }
 }
