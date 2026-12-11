@@ -194,6 +194,7 @@ pub async fn proxy_responses(
 /// for a stream. `/v1/models/…` too: some Gemini clients use that version.
 ///
 /// The model and whether to stream are in the path, not the body.
+#[allow(clippy::too_many_arguments)] // Each argument is an Axum request extractor.
 pub async fn proxy_gemini(
     State(state): State<GatewayState>,
     OriginalUri(uri): OriginalUri,
@@ -2699,7 +2700,11 @@ data: [DONE]
                 None,
             );
             let wire = chat
-                .address(UpstreamProtocol::AnthropicMessages, "test-no-sampling", true)
+                .address(
+                    UpstreamProtocol::AnthropicMessages,
+                    "test-no-sampling",
+                    true,
+                )
                 .unwrap_or_else(|e| panic!("{e:?}"));
             let sent: Value = serde_json::from_slice(&wire.body).unwrap();
             assert!(sent.get("temperature").is_none(), "{sent}");
