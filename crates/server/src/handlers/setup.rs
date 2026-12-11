@@ -52,6 +52,8 @@ pub struct AdminSetup {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SetupInitResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<think_watch_common::dto::ConsoleSessionInfo>,
     pub admin_id: uuid::Uuid,
     pub admin_email: String,
     pub api_key: Option<String>,
@@ -94,6 +96,7 @@ pub async fn setup_initialize(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let browser_key = crate::services::browser_sessions::requested_key(request.headers())?;
     let req: SetupInitRequest = super::auth::parse_json_body(request, 1024 * 1024).await?;
     // Check if already initialized (fast path from cache). Done BEFORE
     // incrementing the rate counter so a low-volume attacker can't pin
@@ -184,18 +187,19 @@ pub async fn setup_initialize(
             })),
     );
 
-    // Auto-login: issue JWT cookies so the admin is authenticated
-    // immediately after setup, without a manual login step.
-    // Clear the signing-key slot first — no-op for a brand-new
-    // user but keeps the clear-before-issue invariant uniform
-    // across all new-session paths.
-    super::auth::clear_signing_key_slot(&state.redis, admin_user.0).await;
-    let session =
-        super::auth::issue_auth_session(&state, admin_user.0, &admin_user.1, Some(&client_ip))
-            .await?;
+    let session = crate::services::browser_sessions::start(
+        &state,
+        admin_user.0,
+        &admin_user.1,
+        browser_key.as_deref(),
+        Some(&client_ip),
+        None,
+    )
+    .await?;
 
     use axum::response::IntoResponse;
     let mut response = Json(SetupInitResponse {
+        session: session.browser_session_info().cloned(),
         admin_id: admin_user.0,
         admin_email: admin_user.1,
         api_key: Some(generated.plaintext),

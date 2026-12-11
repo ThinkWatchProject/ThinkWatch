@@ -4,15 +4,14 @@ import userEvent from '@testing-library/user-event'
 import { renderWithQueryClient } from '@/test/render'
 import { SetupPage } from './setup'
 
-// SetupPage dynamically imports @/lib/api once init succeeds to register
-// the freshly-generated ECDSA key pair. Both crypto.subtle.generateKey
-// and indexedDB are unavailable / unstable in jsdom, so the original
-// registerKeyPair() rejects and the page never advances to the complete
-// step. Stubbing it (and invalidateSetupStatusCache, which the same
-// import block touches) keeps the happy-path tests focused on the UI
-// flow, not the auth-handshake plumbing.
 vi.mock('@/lib/api', () => ({
   registerKeyPair: vi.fn().mockResolvedValue(undefined),
+  startBrowserSession: vi.fn(async (path: string, body: unknown) => {
+    const response = await fetch(path, { method: 'POST', body: JSON.stringify(body) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.message ?? data.message);
+    return data;
+  }),
   invalidateSetupStatusCache: vi.fn(),
   API_BASE: '',
   // The complete step reads the gateway's address for "Add to

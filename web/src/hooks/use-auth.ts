@@ -3,12 +3,15 @@ import { hashKey, useQuery, useQueryClient, type QueryClient } from '@tanstack/r
 import {
   api,
   apiPost,
+  ApiError,
   broadcastLogout,
   TOTP_ENROLLMENT_REQUIRED_EVENT,
   clearCachedPermissions,
   registerKeyPair,
+  startBrowserSession,
   setCachedPermissions,
 } from '@/lib/api';
+import type { BrowserSessionInfo } from '@/lib/crypto-store';
 import { UserResponseSchema, type UserResponse } from '@/lib/schemas';
 
 type User = UserResponse;
@@ -16,6 +19,7 @@ type User = UserResponse;
 interface LoginResponse {
   token_type: string;
   expires_in: number;
+  session?: BrowserSessionInfo;
   permissions?: string[];
   denied_permissions?: string[];
   roles?: string[];
@@ -46,10 +50,28 @@ function endSession(queryClient: QueryClient) {
   queryClient.removeQueries({ predicate: (query) => query.queryHash !== me });
 }
 
+async function completeSsoSignIn() {
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  if (hash.get('sso') !== 'ok') return;
+  const id = hash.get('session_id');
+  const revision = hash.get('session_revision');
+  const expiresAt = Number(hash.get('session_expires_at'));
+  try {
+    if (id && revision && expiresAt) {
+      const { activateSsoKey } = await import('@/lib/crypto-store');
+      await activateSsoKey({ id, revision, expires_at: expiresAt });
+    } else {
+      await registerKeyPair();
+    }
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+}
+
 export function useAuth() {
   const queryClient = useQueryClient();
 
-  const { data: user = null, isPending: loading } = useQuery({
+  const { data: user = null, isPending: loading, error } = useQuery({
     queryKey: ME_KEY,
     // No localStorage check anymore — the access cookie is opaque
     // from JS, so the only way to know if we're logged in is to
@@ -60,11 +82,15 @@ export function useAuth() {
     // No abort signal: every failure below reads as "signed out", and a
     // request cancelled because a component unmounted is not one.
     queryFn: async () => {
+      await completeSsoSignIn();
       try {
         const u = await api<User>('/api/auth/me', { no401Redirect: true, schema: UserResponseSchema });
         setCachedPermissions(u.permissions, u.denied_permissions);
         return u;
-      } catch {
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 401) throw error;
+        const { getSigningEntry } = await import('@/lib/crypto-store');
+        if ((await getSigningEntry())?.session) throw error;
         clearCachedPermissions();
         return null;
       }
@@ -115,47 +141,30 @@ export function useAuth() {
     const body: Record<string, unknown> = { email, password };
     if (totpCode) body.totp_code = totpCode;
     if (pow) body.pow = pow;
-    // `no401Redirect: true` — login is the *exact* endpoint where 401
-    // means "wrong password", not "session expired." Without this flag
-    // the api client would redirect to `/` on bad creds, which reloads
-    // the LoginPage and drops the in-memory error state — the user
-    // would see "Login failed" flash for ~100ms before the page
-    // reload wiped it.
-    const res = await api<LoginResponse>('/api/auth/login', {
-      method: 'POST',
-      body,
-      no401Redirect: true,
-    });
+    const res = await startBrowserSession<LoginResponse>('/api/auth/login', body);
     if (res.totp_required) {
       return res; // Caller must handle TOTP step
     }
-    // Server set the access/refresh cookies on the response — the
-    // browser already has them. Generate an ECDSA key pair and
-    // register the public key with the server.
-    await registerKeyPair();
+    // A server from before durable sessions still needs key registration.
+    if (!res.session) await registerKeyPair();
     setCachedPermissions(res.permissions, res.denied_permissions);
     await queryClient.refetchQueries({ queryKey: ME_KEY });
     return res;
   };
 
   const logout = useCallback(async () => {
+    const { getSigningEntry, clearSigningKey } = await import('@/lib/crypto-store');
+    const sessionId = (await getSigningEntry())?.session?.id;
     try {
       await apiPost('/api/auth/logout', {});
-    } catch {
-      // ignore
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 401) throw error;
     }
-    const { clearSigningKey } = await import('@/lib/crypto-store');
-    await clearSigningKey();
-    broadcastLogout();
+    await clearSigningKey(sessionId);
+    broadcastLogout(sessionId);
     endSession(queryClient);
   }, [queryClient]);
 
-  const handleSsoCallback = useCallback(async () => {
-    // SSO redirect set the auth cookies. Generate an ECDSA key pair
-    // and register the public key with the server.
-    await registerKeyPair();
-    await queryClient.refetchQueries({ queryKey: ME_KEY });
-  }, [queryClient]);
-
-  return { user, loading, login, logout, handleSsoCallback, handleTotpEnrolled };
+  const retry = () => queryClient.refetchQueries({ queryKey: ME_KEY });
+  return { user, loading, error, retry, login, logout, handleTotpEnrolled };
 }

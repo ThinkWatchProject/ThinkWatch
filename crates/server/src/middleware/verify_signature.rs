@@ -164,7 +164,7 @@ pub fn extract_cookie(
 
 /// Middleware that verifies ECDSA P-256 request signatures.
 ///
-/// Skipped for GET/HEAD/OPTIONS. Required for POST/PUT/PATCH/DELETE.
+/// Skipped for OPTIONS and API-key authentication.
 /// Also skipped for the `POST /api/auth/register-key` endpoint (chicken-and-egg:
 /// the client cannot sign before registering its public key).
 ///
@@ -202,6 +202,25 @@ pub async fn verify_signature(
     }
 
     // Extract auth user from extensions (set by require_auth middleware)
+    if let Some(session) = request
+        .extensions()
+        .get::<crate::services::browser_sessions::BrowserSession>()
+    {
+        let ip = request
+            .extensions()
+            .get::<super::auth_guard::AuthUser>()
+            .and_then(|u| u.ip.as_deref());
+        check_browser_binding(session, ip)?;
+        let key = session.public_key.clone();
+        let session_id = session.id;
+        let request = verify_signed_request(&state, request, session_id, &key).await?;
+        return Ok(next.run(request).await);
+    }
+
+    if request.uri().path() == "/api/auth/logout" {
+        return Ok(next.run(request).await);
+    }
+
     let (user_id, token_iat) = request
         .extensions()
         .get::<super::auth_guard::AuthUser>()
@@ -249,80 +268,6 @@ pub async fn verify_signature(
         return Ok(next.run(request).await);
     }
 
-    // Extract signature headers (clone to release borrow on request)
-    let timestamp_str = request
-        .headers()
-        .get(HEADER_TIMESTAMP)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned())
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let nonce = request
-        .headers()
-        .get(HEADER_NONCE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned())
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let signature_header = request
-        .headers()
-        .get(HEADER_SIGNATURE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned())
-        .ok_or(StatusCode::BAD_REQUEST)?;
-
-    // Parse timestamp and check drift
-    let max_drift = state.dynamic_config.signature_drift_secs().await;
-    let nonce_ttl = state.dynamic_config.signature_nonce_ttl_secs().await;
-
-    let timestamp: i64 = timestamp_str.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let now = chrono::Utc::now().timestamp();
-    if (now - timestamp).abs() > max_drift {
-        tracing::warn!("Signature timestamp drift too large: {timestamp} vs {now}");
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-
-    // Nonce uniqueness: every request (including GET) must carry a
-    // unique nonce. Since timestamp differs per request, the frontend
-    // generates a fresh nonce each time, so legitimate requests never
-    // collide. Replaying an intercepted request is rejected here.
-    let nonce_key = format!("nonce:{user_id}:{nonce}");
-    let set_result: Result<bool, _> = fred::interfaces::KeysInterface::set(
-        &state.redis,
-        &nonce_key,
-        "1",
-        Some(fred::types::Expiration::EX(nonce_ttl)),
-        Some(fred::types::SetOptions::NX),
-        false,
-    )
-    .await;
-
-    match set_result {
-        Ok(true) => {
-            // Nonce was new — fall through and verify the signature.
-        }
-        Ok(false) => {
-            // NX returned false → key already existed. This IS a real
-            // replay attempt (or a buggy client reusing nonces).
-            tracing::warn!("Duplicate nonce detected: {nonce}");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Err(e) => {
-            // Redis itself failed. Previously we collapsed this into
-            // `unwrap_or(false)` which logged the misleading "Duplicate
-            // nonce detected" message and sent operators chasing a
-            // non-existent replay attack instead of the actual outage.
-            // Fail-closed (still 401) is correct for replay safety —
-            // an attacker who can DOS Redis must NOT bypass the replay
-            // check — but the LOG and METRIC need to identify the real
-            // cause so the alerting story works.
-            metrics::counter!("signature_replay_check_redis_err_total").increment(1);
-            tracing::warn!(
-                error = %e,
-                "Replay-check Redis SET NX failed; refusing request to fail-closed"
-            );
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    }
-
     // Get public key JWK from Redis (the single source of truth)
     let pubkey_json: Option<String> =
         fred::interfaces::KeysInterface::get(&state.redis, &format!("signing_pubkey:{user_id}"))
@@ -367,6 +312,105 @@ pub async fn verify_signature(
         }
     }
 
+    let request = verify_signed_request(&state, request, user_id, &pubkey_json).await?;
+    let ttl = state.dynamic_config.jwt_refresh_ttl_days().await * 86_400;
+    for key in [format!("signing_pubkey:{user_id}"), ip_key] {
+        if let Err(error) =
+            fred::interfaces::KeysInterface::expire::<bool, _>(&state.redis, &key, ttl, None).await
+        {
+            tracing::debug!(%error, "Failed to extend legacy signing binding");
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+pub(crate) fn check_browser_binding(
+    session: &crate::services::browser_sessions::BrowserSession,
+    request_ip: Option<&str>,
+) -> Result<(), StatusCode> {
+    if Some(session.bound_ip.as_str()) == request_ip {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+pub(crate) async fn verify_signed_request(
+    state: &AppState,
+    request: Request<axum::body::Body>,
+    scope_id: uuid::Uuid,
+    pubkey_json: &str,
+) -> Result<Request<axum::body::Body>, StatusCode> {
+    let (request, nonce) = verify_request_proof(state, request, scope_id, pubkey_json)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::REQUEST_TIMEOUT {
+                StatusCode::UNAUTHORIZED
+            } else {
+                status
+            }
+        })?;
+    let nonce_key = format!("nonce:{scope_id}:{nonce}");
+    let nonce_ttl = state.dynamic_config.signature_nonce_ttl_secs().await;
+    let result: Result<Option<String>, _> = fred::interfaces::KeysInterface::set(
+        &state.redis,
+        &nonce_key,
+        "1",
+        Some(fred::types::Expiration::EX(nonce_ttl)),
+        Some(fred::types::SetOptions::NX),
+        false,
+    )
+    .await;
+    match result {
+        Ok(Some(_)) => Ok(request),
+        Ok(None) => Err(StatusCode::UNAUTHORIZED),
+        Err(error) => {
+            metrics::counter!("signature_replay_check_redis_err_total").increment(1);
+            tracing::warn!(%error, "Signature replay check unavailable");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+}
+
+pub(crate) async fn verify_request_proof(
+    state: &AppState,
+    request: Request<axum::body::Body>,
+    scope_id: uuid::Uuid,
+    pubkey_json: &str,
+) -> Result<(Request<axum::body::Body>, String), StatusCode> {
+    if !request.headers().contains_key(HEADER_SIGNATURE) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    // Extract signature headers (clone to release borrow on request)
+    let timestamp_str = request
+        .headers()
+        .get(HEADER_TIMESTAMP)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let nonce = request
+        .headers()
+        .get(HEADER_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let signature_header = request
+        .headers()
+        .get(HEADER_SIGNATURE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
+    // Parse timestamp and check drift
+    let max_drift = state.dynamic_config.signature_drift_secs().await;
+
+    let timestamp: i64 = timestamp_str.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let now = chrono::Utc::now().timestamp();
+    if now.abs_diff(timestamp) > max_drift.max(0) as u64 {
+        tracing::warn!("Signature timestamp drift too large: {timestamp} vs {now}");
+        return Err(StatusCode::REQUEST_TIMEOUT);
+    }
+
     // Parse expected signature: ecdsa-p256:<base64url>
     let sig_b64url = signature_header
         .strip_prefix("ecdsa-p256:")
@@ -394,45 +438,26 @@ pub async fn verify_signature(
     // Compute string-to-sign (same format as before)
     let string_to_sign = format!("{method}\n{path}\n{timestamp_str}\n{nonce}\n{body_hash}");
 
-    match verify_p256_jwk(&pubkey_json, string_to_sign.as_bytes(), &sig_bytes) {
+    match verify_p256_jwk(pubkey_json, string_to_sign.as_bytes(), &sig_bytes) {
         Ok(()) => {}
         Err(SignatureCheck::BadKey(e)) => {
-            tracing::error!("Failed to parse public key JWK for user {user_id}: {e}");
+            tracing::error!("Failed to parse public key JWK for session {scope_id}: {e}");
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         Err(SignatureCheck::BadSignature(e)) => {
-            tracing::warn!("Invalid ECDSA signature format for user {user_id}: {e}");
+            tracing::warn!("Invalid ECDSA signature format for session {scope_id}: {e}");
             return Err(StatusCode::BAD_REQUEST);
         }
         Err(SignatureCheck::Mismatch) => {
-            tracing::warn!("ECDSA signature verification failed for user {user_id}");
+            tracing::warn!("ECDSA signature verification failed for session {scope_id}");
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
 
-    // Refresh the pubkey TTL on every successful verify — active
-    // sessions extend the key alongside their refresh-token usage.
-    // Without this, the initial TTL set at register-key time would
-    // still cap key lifetime at the refresh-TTL window even for
-    // continuously-active sessions; nothing extends it. Fire-and-
-    // forget: a Redis hiccup here doesn't fail an otherwise-valid
-    // request. `EXPIRE` is a single round-trip O(1) op.
-    let pubkey_key = format!("signing_pubkey:{user_id}");
-    let refresh_ttl_secs = state.dynamic_config.jwt_refresh_ttl_days().await * 86_400;
-    if let Err(e) = fred::interfaces::KeysInterface::expire::<bool, _>(
-        &state.redis,
-        &pubkey_key,
-        refresh_ttl_secs,
-        None,
-    )
-    .await
-    {
-        tracing::debug!("Failed to refresh signing_pubkey TTL for user {user_id} (non-fatal): {e}");
-    }
-
-    // Reconstruct request with buffered body
-    let request = Request::from_parts(parts, axum::body::Body::from(body_bytes));
-    Ok(next.run(request).await)
+    Ok((
+        Request::from_parts(parts, axum::body::Body::from(body_bytes)),
+        nonce,
+    ))
 }
 
 /// Why an ECDSA P-256 signature check failed.

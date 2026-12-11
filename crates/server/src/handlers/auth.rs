@@ -18,7 +18,7 @@ use crate::middleware::verify_signature;
 
 use crate::app::AppState;
 use crate::middleware::auth_guard::AuthUser;
-use crate::services::auth_repository as repo;
+use crate::services::{auth_repository as repo, browser_sessions};
 
 /// Parse a JSON request body from a raw `axum::extract::Request`,
 /// enforcing a maximum byte limit. Shared by login, register, and
@@ -387,6 +387,7 @@ pub async fn login(
     // into a single shared subnet/rate-limit bucket.
     let client_ip = require_client_ip(&state, request.headers(), request.extensions()).await?;
 
+    let browser_key = browser_sessions::requested_key(request.headers())?;
     let user_agent = request
         .headers()
         .get(axum::http::header::USER_AGENT)
@@ -888,13 +889,15 @@ pub async fn login(
     };
     state.audit.log(actor.audit("auth.login").resource("auth"));
 
-    // Fresh login starts a new logical session — clear any
-    // stale signing-key slot from a prior session so the client's
-    // follow-up register-key NX SET lands on a clean slot.
-    // Pointedly NOT inside `issue_auth_session` because refresh
-    // also calls that and MUST preserve the existing key.
-    clear_signing_key_slot(&state.redis, user.id).await;
-    let session = issue_auth_session(&state, user.id, &user.email, Some(&client_ip)).await?;
+    let session = browser_sessions::start(
+        &state,
+        user.id,
+        &user.email,
+        browser_key.as_deref(),
+        Some(&client_ip),
+        user.password_hash.as_deref(),
+    )
+    .await?;
     Ok(session.into_login_response(user.password_change_required))
 }
 
@@ -975,6 +978,12 @@ pub async fn register_key(
         )
     })?;
 
+    if auth_user.claims.session_id.is_some() {
+        return Err(AppError::Conflict(
+            "This session already has a signing key".into(),
+        ));
+    }
+
     // Match the refresh-token lifetime so the pubkey stays usable for
     // the entire session, not just the first 24 hours.
     let ttl_secs = state.dynamic_config.jwt_refresh_ttl_days().await * 86_400;
@@ -1030,6 +1039,7 @@ pub async fn register(
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, AppError> {
     let client_ip = require_client_ip(&state, request.headers(), request.extensions()).await?;
+    let browser_key = browser_sessions::requested_key(request.headers())?;
     let user_agent = request
         .headers()
         .get(axum::http::header::USER_AGENT)
@@ -1103,8 +1113,15 @@ pub async fn register(
     // signing-key slot first (no-op for a brand-new user, but
     // covers the edge case of a soft-deleted account being
     // re-registered with the same id).
-    clear_signing_key_slot(&state.redis, user.id).await;
-    let session = issue_auth_session(&state, user.id, &user.email, Some(&client_ip)).await?;
+    let session = browser_sessions::start(
+        &state,
+        user.id,
+        &user.email,
+        browser_key.as_deref(),
+        Some(&client_ip),
+        None,
+    )
+    .await?;
     Ok(session.into_login_response(false))
 }
 
@@ -1144,6 +1161,49 @@ pub async fn refresh(
         &request,
         crate::middleware::verify_signature::REFRESH_COOKIE_NAME,
     );
+    if let Some(token) = cookie_token.as_deref()
+        && let Ok(claims) = state.jwt.verify_token(token)
+        && let Some(id) = claims.session_id
+    {
+        if claims.token_type != "refresh" {
+            return Err(AppError::SessionEnded);
+        }
+        let refresh_id = claims.jti.ok_or(AppError::SessionEnded)?;
+        let session = browser_sessions::load(&state, id, claims.sub)
+            .await?
+            .ok_or(AppError::SessionEnded)?;
+        verify_signature::check_browser_binding(&session, client_ip.as_deref())
+            .map_err(|_| AppError::SessionEnded)?;
+        let (_, nonce) =
+            verify_signature::verify_request_proof(&state, request, id, &session.public_key)
+                .await
+                .map_err(|status| {
+                    if status.is_server_error() {
+                        AppError::ServiceUnavailable("Browser session signature check".into())
+                    } else {
+                        AppError::SessionEnded
+                    }
+                })?;
+        let nonce = uuid::Uuid::parse_str(&nonce)
+            .map_err(|_| AppError::BadRequest("Invalid session renewal nonce".into()))?;
+        let session = browser_sessions::rotate(&state, id, refresh_id, nonce).await?;
+        return Ok(session
+            .cookies(&state, &claims.email)
+            .await?
+            .into_login_response(false));
+    }
+
+    let browser_requested = request
+        .headers()
+        .get("x-thinkwatch-browser-session")
+        .is_some_and(|value| value == "1");
+    if browser_requested
+        && cookie_token
+            .as_deref()
+            .is_none_or(|token| state.jwt.verify_token(token).is_err())
+    {
+        return Err(AppError::SessionEnded);
+    }
     let presented_token = if let Some(t) = cookie_token {
         t
     } else {
@@ -1165,7 +1225,7 @@ pub async fn refresh(
         .verify_token(&presented_token)
         .map_err(|_| AppError::Unauthorized)?;
 
-    if claims.token_type != "refresh" {
+    if claims.token_type != "refresh" || claims.session_id.is_some() {
         // 401 not 400 — passing an access (or any non-refresh) token
         // to /api/auth/refresh is a credential-validity issue per
         // RFC 7235, not a request-format error. The handler's own
@@ -1192,7 +1252,7 @@ pub async fn refresh(
     let pw_epoch: Option<String> = state.redis.get(&epoch_key).await.map_err(|e| {
         tracing::error!(error = %e, "Redis unavailable during refresh-token pw_epoch check");
         metrics::counter!("auth_refresh_redis_error_total", "op" => "pw_epoch_get").increment(1);
-        AppError::Unauthorized
+        AppError::ServiceUnavailable("Reading refresh token revocation state".into())
     })?;
     if pw_epoch
         .and_then(|s| s.parse::<i64>().ok())
@@ -1214,9 +1274,7 @@ pub async fn refresh(
     // check covers the cold-start / flushed-Redis case. Without it, a
     // disabled-then-cache-cleared user can mint fresh access tokens
     // for up to refresh_ttl_days (default 7).
-    let user_active = repo::is_active(&state.db, claims.sub)
-        .await
-        .map_err(|_| AppError::Unauthorized)?;
+    let user_active = repo::is_active(&state.db, claims.sub).await?;
     if !matches!(user_active, Some(true)) {
         return Err(AppError::Unauthorized);
     }
@@ -1233,7 +1291,7 @@ pub async fn refresh(
             tracing::error!(error = %e, "Redis unavailable while claiming refresh-token blacklist");
             metrics::counter!("auth_refresh_redis_error_total", "op" => "blacklist_set")
                 .increment(1);
-            AppError::Unauthorized
+            AppError::ServiceUnavailable("Recording refresh token rotation".into())
         })?;
     if outcome == ClaimOutcome::AlreadyClaimed {
         tracing::warn!(
@@ -1282,9 +1340,13 @@ pub async fn logout(
     State(state): State<AppState>,
     request_headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    use axum::http::header::SET_COOKIE;
-
     // Revoke public key so stolen sessions can't pass ECDSA verification.
+    if let Some(id) = auth_user.claims.session_id {
+        if let Err(error) = browser_sessions::revoke(&state.db, id).await {
+            return error.into_response();
+        }
+        return logout_response();
+    }
     let pubkey_key = format!("signing_pubkey:{}", auth_user.claims.sub);
     let _: Result<(), _> =
         fred::interfaces::KeysInterface::del::<(), _>(&state.redis, &pubkey_key).await;
@@ -1311,6 +1373,11 @@ pub async fn logout(
             crate::services::refresh_blacklist::claim(&state.redis, &presented, claims.exp).await;
     }
 
+    logout_response()
+}
+
+fn logout_response() -> axum::response::Response {
+    use axum::http::header::SET_COOKIE;
     let mut response = Json(serde_json::json!({"status": "ok"})).into_response();
     let headers = response.headers_mut();
     for cookie_str in verify_signature::clear_auth_cookies() {
@@ -1485,7 +1552,10 @@ pub async fn change_password(
         .await;
 
     let new_hash = password::hash_password_off_runtime(req.new_password.clone()).await?;
-    repo::set_own_password(&state.db, user.id, &new_hash).await?;
+    let mut tx = state.db.begin().await?;
+    repo::set_own_password(&mut tx, user.id, &new_hash).await?;
+    browser_sessions::revoke_user(&mut *tx, user.id, auth_user.claims.session_id).await?;
+    tx.commit().await?;
 
     // Revoke all signing public keys for this user (invalidates sessions)
     let pubkey_key = format!("signing_pubkey:{}", user.id);
@@ -1508,6 +1578,10 @@ pub async fn change_password(
     state
         .audit
         .log(auth_user.audit("auth.password_changed").resource("auth"));
+
+    if auth_user.claims.session_id.is_some() {
+        return Ok(Json(serde_json::json!({"status": "password_changed"})).into_response());
+    }
 
     // Issue a fresh session for the just-authenticated user. Without
     // this, the caller's CURRENT access cookie is immediately
@@ -1601,6 +1675,8 @@ pub async fn revoke_sessions(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user_id = auth_user.claims.sub;
+
+    browser_sessions::revoke_user(&state.db, user_id, None).await?;
 
     // Delete signing public key (invalidates all signed requests)
     let _: () =

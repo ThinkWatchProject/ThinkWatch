@@ -23,13 +23,14 @@ import { Check, Copy, Globe, ArrowRight, ArrowLeft, AlertTriangle, AlertCircle, 
 import { ThinkWatchMark } from '@/components/brand/think-watch-mark';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AddToLite } from '@/components/add-to-lite';
-import { API_BASE, registerKeyPair } from '@/lib/api';
+import { registerKeyPair, startBrowserSession } from '@/lib/api';
 import { SUPPORTED_LANGUAGES } from '@/i18n';
 
 const STEPS = ['welcome', 'admin', 'settings', 'complete'] as const;
 type Step = (typeof STEPS)[number];
 
 interface SetupResult {
+  session?: import('@/lib/crypto-store').BrowserSessionInfo;
   admin_id: string;
   admin_email: string;
   api_key?: string;
@@ -209,20 +210,11 @@ export function SetupPage() {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/api/setup/initialize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: { message: res.statusText } }));
-        throw new Error(err.error?.message ?? err.message ?? t('setup.error.generic'));
-      }
-      const data: SetupResult = await res.json();
+      const data = await startBrowserSession<SetupResult>('/api/setup/initialize', body);
       setResult(data);
       // Generate ECDSA key pair and register public key so the admin
       // is authenticated immediately after setup completes.
-      await registerKeyPair();
+      if (!data.session) await registerKeyPair();
       // Drop the cached setup status so the next router check re-fetches.
       // Without this the user has to hard-refresh after clicking
       // "go to login" because the cache still says needs_setup=true.

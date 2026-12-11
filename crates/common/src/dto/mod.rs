@@ -77,6 +77,13 @@ pub struct PowChallengeResponse {
     pub ttl_secs: i64,
 }
 
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+pub struct ConsoleSessionInfo {
+    pub id: uuid::Uuid,
+    pub expires_at: i64,
+    pub revision: uuid::Uuid,
+}
+
 /// Login / refresh / SSO callback response.
 ///
 /// **Tokens are NOT in the body anymore.** access_token and
@@ -102,6 +109,8 @@ pub struct PowChallengeResponse {
 pub struct LoginResponse {
     pub token_type: String,
     pub expires_in: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<ConsoleSessionInfo>,
     /// Flat union of every role's `permissions` field — the
     /// authoritative set the UI uses for hasPermission() checks.
     #[serde(default)]

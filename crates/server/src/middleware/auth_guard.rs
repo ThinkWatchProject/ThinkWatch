@@ -885,46 +885,56 @@ pub async fn require_auth(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    // Check JWT blacklist (revoked tokens). Fail-closed on Redis
-    // errors: if we can't verify the blacklist, deny the request
-    // rather than silently accepting potentially-revoked tokens.
-    let token_hash = think_watch_auth::jwt::sha2_hash(&bearer);
-    match think_watch_auth::jwt::is_revoked(&state.redis, &token_hash).await {
-        Ok(true) => return Err(StatusCode::UNAUTHORIZED),
-        Ok(false) => {}
-        Err(e) => {
-            tracing::error!(error = %e, "Redis unavailable during JWT blacklist check");
-            metrics::counter!("auth_jwt_blacklist_redis_error_total").increment(1);
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    }
-
-    // Reject access tokens issued before a password change / force-logout
-    // / user deletion. `pw_epoch:{user_id}` is set by those flows; any
-    // access token whose `iat` predates the epoch must be refused.
-    // Previously the refresh handler was the only gate, so a deleted or
-    // password-rotated user kept working access tokens until the access
-    // TTL elapsed (default 15 min). Fail-closed on Redis errors for the
-    // same reason as the blacklist check.
-    let epoch_key = format!("pw_epoch:{}", claims.sub);
-    use fred::interfaces::KeysInterface;
-    match state.redis.get::<Option<String>, _>(&epoch_key).await {
-        Ok(Some(epoch_str)) => {
-            // `<=` not `<` — JWT `iat` is whole-seconds. An access token
-            // minted in the same second a password change / force-logout
-            // / account-delete fired must also be refused; the refresh
-            // handler uses the same comparison for the same reason.
-            if let Ok(epoch) = epoch_str.parse::<i64>()
-                && claims.iat <= epoch
-            {
+    if let Some(id) = claims.session_id {
+        use crate::services::browser_sessions;
+        let session = match browser_sessions::load(&state, id, claims.sub).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return Ok(AppError::SessionEnded.into_response()),
+            Err(error) => return Ok(db_failure_response("Loading browser session failed", error)),
+        };
+        request.extensions_mut().insert(session);
+    } else {
+        // Check JWT blacklist (revoked tokens). Fail-closed on Redis
+        // errors: if we can't verify the blacklist, deny the request
+        // rather than silently accepting potentially-revoked tokens.
+        let token_hash = think_watch_auth::jwt::sha2_hash(&bearer);
+        match think_watch_auth::jwt::is_revoked(&state.redis, &token_hash).await {
+            Ok(true) => return Err(StatusCode::UNAUTHORIZED),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "Redis unavailable during JWT blacklist check");
+                metrics::counter!("auth_jwt_blacklist_redis_error_total").increment(1);
                 return Err(StatusCode::UNAUTHORIZED);
             }
         }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::error!(error = %e, "Redis unavailable during pw_epoch check");
-            metrics::counter!("auth_pw_epoch_redis_error_total").increment(1);
-            return Err(StatusCode::UNAUTHORIZED);
+
+        // Reject access tokens issued before a password change / force-logout
+        // / user deletion. `pw_epoch:{user_id}` is set by those flows; any
+        // access token whose `iat` predates the epoch must be refused.
+        // Previously the refresh handler was the only gate, so a deleted or
+        // password-rotated user kept working access tokens until the access
+        // TTL elapsed (default 15 min). Fail-closed on Redis errors for the
+        // same reason as the blacklist check.
+        let epoch_key = format!("pw_epoch:{}", claims.sub);
+        use fred::interfaces::KeysInterface;
+        match state.redis.get::<Option<String>, _>(&epoch_key).await {
+            Ok(Some(epoch_str)) => {
+                // `<=` not `<` — JWT `iat` is whole-seconds. An access token
+                // minted in the same second a password change / force-logout
+                // / account-delete fired must also be refused; the refresh
+                // handler uses the same comparison for the same reason.
+                if let Ok(epoch) = epoch_str.parse::<i64>()
+                    && claims.iat <= epoch
+                {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "Redis unavailable during pw_epoch check");
+                metrics::counter!("auth_pw_epoch_redis_error_total").increment(1);
+                return Err(StatusCode::UNAUTHORIZED);
+            }
         }
     }
 
@@ -1166,6 +1176,8 @@ async fn auth_via_api_key(
         exp: now + 86400,
         iat: now,
         token_type: "access".into(),
+        session_id: None,
+        jti: None,
         aud: String::new(),
         iss: String::new(),
     };

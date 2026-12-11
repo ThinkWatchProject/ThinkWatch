@@ -37,9 +37,14 @@ pub(crate) struct AuthSession {
     pub access_ttl: i64,
     /// Pre-formatted Set-Cookie header values (access, refresh).
     cookie_headers: [String; 2],
+    browser_session: Option<think_watch_common::dto::ConsoleSessionInfo>,
 }
 
 impl AuthSession {
+    pub fn browser_session_info(&self) -> Option<&think_watch_common::dto::ConsoleSessionInfo> {
+        self.browser_session.as_ref()
+    }
+
     /// Append the auth cookies to an existing response.
     pub fn set_cookies(&self, response: &mut axum::response::Response) {
         let headers = response.headers_mut();
@@ -55,6 +60,7 @@ impl AuthSession {
         let mut response = Json(LoginResponse {
             token_type: "Bearer".into(),
             expires_in: self.access_ttl,
+            session: self.browser_session,
             permissions: self.permissions,
             denied_permissions: self.denied_permissions,
             roles: self.roles,
@@ -118,17 +124,6 @@ pub(crate) async fn issue_auth_session(
     email: &str,
     _client_ip: Option<&str>,
 ) -> Result<AuthSession, AppError> {
-    // Load roles/permissions for the login response body (frontend needs them),
-    // but they are NOT embedded in the JWT anymore.
-    let roles = think_watch_auth::rbac::load_user_role_names(&state.db, user_id).await?;
-    let all_perm_keys = crate::handlers::roles::all_permission_keys();
-    let permissions =
-        think_watch_auth::rbac::compute_user_permissions(&state.db, user_id, &all_perm_keys)
-            .await?;
-    let denied_permissions =
-        think_watch_auth::rbac::compute_denied_permissions(&state.db, user_id, &permissions)
-            .await?;
-
     let access_ttl = state.dynamic_config.jwt_access_ttl_secs().await;
     let refresh_ttl_days = state.dynamic_config.jwt_refresh_ttl_days().await;
 
@@ -142,16 +137,44 @@ pub(crate) async fn issue_auth_session(
             .jwt
             .create_refresh_token_with_ttl(user_id, email, refresh_ttl_days)?;
 
-    let access_cookie = verify_signature::access_token_cookie(&access_token, access_ttl);
-    let refresh_cookie =
-        verify_signature::refresh_token_cookie(&refresh_token, refresh_ttl_days * 86400);
+    session_response(
+        state,
+        user_id,
+        (&access_token, access_ttl),
+        (&refresh_token, refresh_ttl_days * 86400),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn session_response(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    (access_token, access_ttl): (&str, i64),
+    (refresh_token, refresh_ttl_secs): (&str, i64),
+    browser_session: Option<think_watch_common::dto::ConsoleSessionInfo>,
+) -> Result<AuthSession, AppError> {
+    // Load roles/permissions for the login response body (frontend needs them),
+    // but they are NOT embedded in the JWT anymore.
+    let roles = think_watch_auth::rbac::load_user_role_names(&state.db, user_id).await?;
+    let all_perm_keys = crate::handlers::roles::all_permission_keys();
+    let permissions =
+        think_watch_auth::rbac::compute_user_permissions(&state.db, user_id, &all_perm_keys)
+            .await?;
+    let denied_permissions =
+        think_watch_auth::rbac::compute_denied_permissions(&state.db, user_id, &permissions)
+            .await?;
 
     Ok(AuthSession {
         permissions,
         denied_permissions,
         roles,
         access_ttl,
-        cookie_headers: [access_cookie, refresh_cookie],
+        cookie_headers: [
+            verify_signature::access_token_cookie(access_token, access_ttl),
+            verify_signature::refresh_token_cookie(refresh_token, refresh_ttl_secs),
+        ],
+        browser_session,
     })
 }
 
