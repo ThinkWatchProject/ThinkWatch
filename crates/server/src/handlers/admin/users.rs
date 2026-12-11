@@ -561,6 +561,7 @@ pub async fn force_logout_user(
     auth_user
         .assert_scope_for_user(&state.db, "sessions:revoke", user_id)
         .await?;
+    crate::services::browser_sessions::revoke_user(&state.db, user_id, None).await?;
     // Delete signing public key (invalidates ECDSA-signed requests)
     let _: () =
         fred::interfaces::KeysInterface::del(&state.redis, &format!("signing_pubkey:{user_id}"))
@@ -720,6 +721,9 @@ pub async fn update_user(
 
     if let Some(active) = req.is_active {
         user_repository::set_active(&mut tx, user_id, active).await?;
+        if !active {
+            crate::services::browser_sessions::revoke_user(&mut *tx, user_id, None).await?;
+        }
     }
 
     if let Some(assignments) = authorized_role_assignments {
@@ -846,6 +850,7 @@ pub async fn delete_user(
     // Validate the post-mutation invariant. If this delete took out the
     // last active super admin, we haven't committed yet — the Err short-
     // circuits and the tx rolls back on drop.
+    crate::services::browser_sessions::revoke_user(&mut *tx, user_id, None).await?;
     assert_super_admin_quorum(&mut tx).await?;
     tx.commit().await?;
 
@@ -922,7 +927,12 @@ pub async fn reset_user_password(
     let new_password = password::generate_random_password();
     let hash = password::hash_password_off_runtime(new_password.clone()).await?;
 
-    user_repository::update_password_hash(&state.db, user_id, &hash, true).await?;
+    let mut tx = state.db.begin().await?;
+    user_repository::update_password_hash(&mut tx, user_id, &hash, true).await?;
+    crate::services::browser_sessions::revoke_user(&mut *tx, user_id, None).await?;
+    tx.commit().await?;
+    let refresh_ttl_days = state.dynamic_config.jwt_refresh_ttl_days().await;
+    crate::handlers::auth::invalidate_refresh_tokens(&state.redis, user_id, refresh_ttl_days).await;
 
     // Invalidate signing public key to force re-login
     let _: () =

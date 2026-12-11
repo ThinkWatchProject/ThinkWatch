@@ -89,6 +89,30 @@ CREATE INDEX IF NOT EXISTS idx_users_not_deleted ON users(created_at) WHERE dele
 -- lockout / audit identity across two rows.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
 
+CREATE TABLE IF NOT EXISTS console_sessions (
+    id              UUID PRIMARY KEY,
+    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    refresh_id      UUID NOT NULL,
+    previous_refresh_id UUID,
+    refreshed_at    TIMESTAMPTZ NOT NULL,
+    public_key      TEXT NOT NULL,
+    bound_ip        TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    revoked_at      TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_console_sessions_user ON console_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_console_sessions_expiry ON console_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS console_session_refresh_nonces (
+    session_id  UUID NOT NULL REFERENCES console_sessions(id) ON DELETE CASCADE,
+    nonce       UUID NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (session_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS idx_console_session_refresh_nonces_expiry
+    ON console_session_refresh_nonces(expires_at);
+
 CREATE TABLE IF NOT EXISTS teams (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name            VARCHAR(255) NOT NULL UNIQUE,

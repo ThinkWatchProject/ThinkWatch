@@ -33,6 +33,10 @@ pub struct Claims {
     pub exp: i64,
     pub iat: i64,
     pub token_type: String, // "access" or "refresh"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<Uuid>,
     #[serde(default)]
     pub aud: String,
     /// Issuer — must equal `JWT_ISSUER` on verify.
@@ -125,14 +129,12 @@ impl JwtManager {
             exp: (now + Duration::seconds(ttl_secs)).timestamp(),
             iat: now.timestamp(),
             token_type: "access".to_string(),
+            session_id: None,
+            jti: None,
             aud: JWT_AUDIENCE.to_string(),
             iss: JWT_ISSUER.to_string(),
         };
-        Ok(encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &self.encoding_key,
-        )?)
+        self.sign_claims(&claims)
     }
 
     pub fn create_refresh_token(&self, user_id: Uuid, email: &str) -> anyhow::Result<String> {
@@ -152,12 +154,18 @@ impl JwtManager {
             exp: (now + Duration::days(ttl_days)).timestamp(),
             iat: now.timestamp(),
             token_type: "refresh".to_string(),
+            session_id: None,
+            jti: None,
             aud: JWT_AUDIENCE.to_string(),
             iss: JWT_ISSUER.to_string(),
         };
+        self.sign_claims(&claims)
+    }
+
+    pub fn sign_claims(&self, claims: &Claims) -> anyhow::Result<String> {
         Ok(encode(
             &Header::new(Algorithm::HS256),
-            &claims,
+            claims,
             &self.encoding_key,
         )?)
     }
@@ -295,6 +303,8 @@ mod tests {
             exp: (now - Duration::hours(1)).timestamp(),
             iat: (now - Duration::hours(2)).timestamp(),
             token_type: "access".into(),
+            session_id: None,
+            jti: None,
             aud: JWT_AUDIENCE.into(),
             iss: JWT_ISSUER.into(),
         };
@@ -320,6 +330,8 @@ mod tests {
             exp: (now + Duration::hours(1)).timestamp(),
             iat: now.timestamp(),
             token_type: "access".into(),
+            session_id: None,
+            jti: None,
             aud: "some-other-app".into(),
             iss: JWT_ISSUER.into(),
         };
@@ -346,6 +358,8 @@ mod tests {
             exp: (now + Duration::hours(1)).timestamp(),
             iat: now.timestamp(),
             token_type: "access".into(),
+            session_id: None,
+            jti: None,
             aud: JWT_AUDIENCE.into(),
             iss: "some-other-issuer".into(),
         };

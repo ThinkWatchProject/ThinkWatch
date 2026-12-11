@@ -208,7 +208,7 @@ pub async fn set_active(conn: &mut PgConnection, id: Uuid, active: bool) -> Resu
 /// Also bumps `updated_at`, which the temp-password TTL grandfather
 /// check reads (see SEC-07 in the login path).
 pub async fn update_password_hash(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     id: Uuid,
     password_hash: &str,
     force_change: bool,
@@ -220,7 +220,7 @@ pub async fn update_password_hash(
     .bind(password_hash)
     .bind(force_change)
     .bind(id)
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(())
 }

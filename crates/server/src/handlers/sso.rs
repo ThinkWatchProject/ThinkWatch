@@ -85,6 +85,8 @@ pub(crate) struct OidcSessionData {
     /// still work after deploy).
     #[serde(default = "default_session_mode")]
     pub(crate) mode: SessionMode,
+    #[serde(default)]
+    pub(crate) browser_key: Option<String>,
     /// Populated only for `Test` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) test_snapshot: Option<TestConfigSnapshot>,
@@ -94,36 +96,22 @@ fn default_session_mode() -> SessionMode {
     SessionMode::Live
 }
 
-fn state_nonce_binding(enc_key: &[u8; 32], state: &str, nonce: &str) -> String {
+fn state_nonce_binding(
+    enc_key: &[u8; 32],
+    state: &str,
+    nonce: &str,
+    browser_key: Option<&str>,
+) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(enc_key).expect("HMAC-SHA256 accepts any key length");
     mac.update(state.as_bytes());
     mac.update(b":");
     mac.update(nonce.as_bytes());
+    if let Some(browser_key) = browser_key {
+        mac.update(b":");
+        mac.update(browser_key.as_bytes());
+    }
     hex::encode(mac.finalize().into_bytes())
-}
-
-/// Persist a freshly-minted OIDC authorization session for the
-/// callback to retrieve. Used by both the live `sso_authorize`
-/// handler and the wizard's test-login flow.
-pub(crate) async fn store_oidc_session(
-    redis: &fred::clients::Client,
-    config: &AppConfig,
-    state_token: &str,
-    nonce: &str,
-    mode: SessionMode,
-    browser_binding: Option<String>,
-) -> Result<(), AppError> {
-    store_oidc_session_with_snapshot(
-        redis,
-        config,
-        state_token,
-        nonce,
-        mode,
-        None,
-        browser_binding,
-    )
-    .await
 }
 
 pub(crate) async fn store_oidc_session_with_snapshot(
@@ -133,15 +121,18 @@ pub(crate) async fn store_oidc_session_with_snapshot(
     nonce: &str,
     mode: SessionMode,
     snapshot: Option<TestConfigSnapshot>,
-    browser_binding: Option<String>,
+    browser: Option<(String, Option<String>)>,
 ) -> Result<(), AppError> {
+    let (browser_binding, browser_key) =
+        browser.map_or((None, None), |(binding, key)| (Some(binding), key));
     let enc_key = parse_encryption_key(&config.encryption_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("encryption key error: {e}")))?;
-    let binding = state_nonce_binding(&enc_key, state_token, nonce);
+    let binding = state_nonce_binding(&enc_key, state_token, nonce, browser_key.as_deref());
     let session = OidcSessionData {
         nonce: nonce.to_string(),
         binding,
         browser_binding,
+        browser_key,
         mode,
         test_snapshot: snapshot,
     };
@@ -160,10 +151,17 @@ pub(crate) async fn store_oidc_session_with_snapshot(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct SsoAuthorizeParams {
+    #[serde(default)]
+    browser_key: Option<String>,
+}
+
 /// GET /api/auth/sso/authorize — redirect to OIDC provider.
 #[tracing::instrument(skip_all, fields(handler = "sso.authorize"))]
 pub async fn sso_authorize(
     State(state): State<AppState>,
+    Query(params): Query<SsoAuthorizeParams>,
 ) -> Result<axum::response::Response, AppError> {
     use axum::response::IntoResponse;
     let oidc_guard = state.oidc.read().await;
@@ -187,13 +185,17 @@ pub async fn sso_authorize(
         hex::encode(hasher.finalize())
     };
 
-    store_oidc_session(
+    store_oidc_session_with_snapshot(
         &state.redis,
         &state.config,
         csrf_token.secret(),
         nonce.secret(),
         SessionMode::Live,
-        Some(browser_binding_hash),
+        None,
+        Some((
+            browser_binding_hash,
+            crate::services::browser_sessions::public_key(params.browser_key.as_deref())?,
+        )),
     )
     .await?;
 
@@ -224,9 +226,10 @@ pub struct SsoCallbackParams {
 #[tracing::instrument(skip_all, fields(handler = "sso.callback"))]
 pub async fn sso_callback(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
     Query(params): Query<SsoCallbackParams>,
+    request: axum::extract::Request,
 ) -> Result<Response, AppError> {
+    let headers = request.headers();
     // Atomic retrieve + delete — enforces one-time use of the state and
     // closes the TOCTOU window where a replayed callback could re-fetch the nonce.
     let redis_key = format!("{OIDC_STATE_KEY_PREFIX}{}", params.state);
@@ -255,7 +258,7 @@ pub async fn sso_callback(
             AppError::BadRequest("SSO session missing browser binding — start a fresh login".into())
         })?;
         let cookie_token = crate::middleware::verify_signature::extract_cookie_from_headers(
-            &headers,
+            headers,
             SSO_BROWSER_COOKIE,
         )
         .ok_or_else(|| AppError::BadRequest("SSO browser binding cookie missing".into()))?;
@@ -276,7 +279,12 @@ pub async fn sso_callback(
     // compare with the binding we stored at authorize time.
     let enc_key = parse_encryption_key(&state.config.encryption_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("encryption key error: {e}")))?;
-    let expected = state_nonce_binding(&enc_key, &params.state, &session.nonce);
+    let expected = state_nonce_binding(
+        &enc_key,
+        &params.state,
+        &session.nonce,
+        session.browser_key.as_deref(),
+    );
     if !bool::from(expected.as_bytes().ct_eq(session.binding.as_bytes())) {
         // `params.state` has been GETDEL-consumed above, so logging it
         // here doesn't enable replay. Keep it in the message — when
@@ -295,7 +303,22 @@ pub async fn sso_callback(
     let nonce = openidconnect::Nonce::new(session.nonce);
 
     match session.mode {
-        SessionMode::Live => handle_live_callback(state, params.code, nonce).await,
+        SessionMode::Live => {
+            let ip = crate::middleware::auth_guard::extract_client_ip(
+                &state,
+                headers,
+                request.extensions(),
+            )
+            .await;
+            handle_live_callback(
+                state,
+                params.code,
+                nonce,
+                session.browser_key.as_deref(),
+                ip.as_deref(),
+            )
+            .await
+        }
         SessionMode::Test => {
             let snapshot = session.test_snapshot.ok_or(AppError::BadRequest(
                 "Test session is missing config snapshot".into(),
@@ -311,6 +334,8 @@ async fn handle_live_callback(
     state: AppState,
     code: String,
     nonce: openidconnect::Nonce,
+    browser_key: Option<&str>,
+    ip: Option<&str>,
 ) -> Result<Response, AppError> {
     let oidc_guard = state.oidc.read().await;
     let oidc = oidc_guard
@@ -412,19 +437,15 @@ async fn handle_live_callback(
         return Err(AppError::Forbidden("Account is deactivated".into()));
     }
 
-    // Route through the shared session-issue path so SSO inherits
-    // every invariant the password-login flow already enforces
-    // (RBAC preload, cookie attribute discipline). Previously the
-    // SSO branch inlined its own create_access_token /
-    // create_refresh_token + cookie builders, which would silently
-    // miss any future tightening of `issue_auth_session`.
-    //
-    // Clear the signing-key slot explicitly first — SSO is a fresh
-    // login, same as the password-login path; previous session's
-    // signing key is logically dead. Refresh does NOT call this
-    // helper; see `clear_signing_key_slot` doc.
-    super::auth::clear_signing_key_slot(&state.redis, user.id).await;
-    let session = super::auth::issue_auth_session(&state, user.id, &user.email, None).await?;
+    let session = crate::services::browser_sessions::start(
+        &state,
+        user.id,
+        &user.email,
+        browser_key,
+        ip,
+        None,
+    )
+    .await?;
     let access_ttl = session.access_ttl;
 
     // OIDC callback: user_id resolved from the verified token, but the
@@ -458,7 +479,13 @@ async fn handle_live_callback(
             "/"
         });
 
-    let redirect_url = format!("{}/#sso=ok&expires_in={}", frontend_url, access_ttl);
+    let mut redirect_url = format!("{}/#sso=ok&expires_in={}", frontend_url, access_ttl);
+    if let Some(browser_session) = session.browser_session_info() {
+        redirect_url.push_str(&format!(
+            "&session_id={}&session_expires_at={}&session_revision={}",
+            browser_session.id, browser_session.expires_at, browser_session.revision,
+        ));
+    }
 
     use axum::http::header::LOCATION;
     let mut response = axum::response::Response::builder()
@@ -703,8 +730,8 @@ mod tests {
     #[test]
     fn state_nonce_binding_is_deterministic() {
         let key = [42u8; 32];
-        let a = state_nonce_binding(&key, "state1", "nonce1");
-        let b = state_nonce_binding(&key, "state1", "nonce1");
+        let a = state_nonce_binding(&key, "state1", "nonce1", None);
+        let b = state_nonce_binding(&key, "state1", "nonce1", None);
         assert_eq!(a, b);
         // SHA-256 hex = 64 chars.
         assert_eq!(a.len(), 64);
@@ -713,23 +740,23 @@ mod tests {
     #[test]
     fn state_nonce_binding_changes_with_state() {
         let key = [42u8; 32];
-        let a = state_nonce_binding(&key, "state1", "nonce1");
-        let b = state_nonce_binding(&key, "state2", "nonce1");
+        let a = state_nonce_binding(&key, "state1", "nonce1", None);
+        let b = state_nonce_binding(&key, "state2", "nonce1", None);
         assert_ne!(a, b);
     }
 
     #[test]
     fn state_nonce_binding_changes_with_nonce() {
         let key = [42u8; 32];
-        let a = state_nonce_binding(&key, "state1", "nonce1");
-        let b = state_nonce_binding(&key, "state1", "nonce2");
+        let a = state_nonce_binding(&key, "state1", "nonce1", None);
+        let b = state_nonce_binding(&key, "state1", "nonce2", None);
         assert_ne!(a, b);
     }
 
     #[test]
     fn state_nonce_binding_changes_with_key() {
-        let a = state_nonce_binding(&[1u8; 32], "state1", "nonce1");
-        let b = state_nonce_binding(&[2u8; 32], "state1", "nonce1");
+        let a = state_nonce_binding(&[1u8; 32], "state1", "nonce1", None);
+        let b = state_nonce_binding(&[2u8; 32], "state1", "nonce1", None);
         assert_ne!(a, b);
     }
 
@@ -740,8 +767,8 @@ mod tests {
         // same HMAC. The `:` in the source guards against that — verify
         // by feeding shifted boundaries.
         let key = [7u8; 32];
-        let a = state_nonce_binding(&key, "ab", "cd");
-        let b = state_nonce_binding(&key, "a", "bcd");
+        let a = state_nonce_binding(&key, "ab", "cd", None);
+        let b = state_nonce_binding(&key, "a", "bcd", None);
         assert_ne!(a, b, "delimiter must prevent boundary-shift collision");
     }
 }
