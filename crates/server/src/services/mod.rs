@@ -29,6 +29,7 @@ pub mod analytics_repository;
 pub mod api_key_repository;
 pub mod auth_lockout;
 pub mod auth_repository;
+pub(crate) mod browser_sessions;
 pub mod limits_repository;
 pub mod log_forwarder_repository;
 pub mod mcp_credential_repository;

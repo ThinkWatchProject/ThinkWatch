@@ -6,13 +6,14 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Shield, AlertCircle } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { apiPost, registerKeyPair, setCachedPermissions } from '@/lib/api';
+import { startBrowserSession, registerKeyPair, setCachedPermissions } from '@/lib/api';
 
 interface RegisterPageProps {
   onRegistered: () => void;
 }
 
 interface RegisterResponse {
+  session?: import('@/lib/crypto-store').BrowserSessionInfo;
   expires_in: number;
   permissions?: string[];
   denied_permissions?: string[];
@@ -44,7 +45,7 @@ export function RegisterPage({ onRegistered }: RegisterPageProps) {
     }
     setLoading(true);
     try {
-      const res = await apiPost<RegisterResponse>('/api/auth/register', {
+      const res = await startBrowserSession<RegisterResponse>('/api/auth/register', {
         email,
         display_name: displayName,
         password,
@@ -57,7 +58,7 @@ export function RegisterPage({ onRegistered }: RegisterPageProps) {
         return;
       }
       // Generate ECDSA key pair and register public key with server
-      await registerKeyPair();
+      if (!res.session) await registerKeyPair();
       setCachedPermissions(res.permissions, res.denied_permissions);
       onRegistered();
     } catch (err) {

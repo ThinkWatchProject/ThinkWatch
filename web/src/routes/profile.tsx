@@ -7,7 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Lock, LogOut, Trash2, ShieldCheck, AlertCircle } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { api, apiPost, apiDelete } from '@/lib/api';
+import { api, apiPost, apiDelete, registerKeyPair } from '@/lib/api';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { useNavigate } from '@tanstack/react-router';
 import { TotpEnrollment } from '@/components/auth/totp-enrollment';
@@ -101,11 +101,11 @@ export function ProfilePage() {
         old_password: oldPassword,
         new_password: newPassword,
       });
-      // Server invalidates the OLD session (pw_epoch bump) AND
-      // immediately re-issues fresh cookies for THIS caller so we
-      // stay logged in. No forced logout — the user can continue
-      // using the app. Other tabs / devices still get evicted via
-      // the pw_epoch check on their next request.
+      const { getSigningEntry, clearSigningKey } = await import('@/lib/crypto-store');
+      if (!(await getSigningEntry())?.session) {
+        await clearSigningKey();
+        await registerKeyPair();
+      }
       setPwSuccess(t('auth.passwordChanged'));
       setOldPassword('');
       setNewPassword('');
@@ -124,7 +124,7 @@ export function ProfilePage() {
     try {
       await apiPost('/api/auth/revoke-sessions', {});
       setRevokeDialogOpen(false);
-      logoutAndRedirect();
+      await logoutAndRedirect();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : t('common.error'));
     } finally {
@@ -139,7 +139,7 @@ export function ProfilePage() {
     try {
       await apiDelete('/api/auth/account');
       setDeleteDialogOpen(false);
-      logoutAndRedirect();
+      await logoutAndRedirect();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : t('common.error'));
     } finally {

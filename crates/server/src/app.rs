@@ -513,7 +513,18 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
                 Method::PATCH,
                 Method::OPTIONS,
             ])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::ACCEPT,
+                header::HeaderName::from_static("x-thinkwatch-browser-session"),
+                header::HeaderName::from_static(
+                    crate::services::browser_sessions::PUBLIC_KEY_HEADER,
+                ),
+                header::HeaderName::from_static("x-signature"),
+                header::HeaderName::from_static("x-signature-timestamp"),
+                header::HeaderName::from_static("x-signature-nonce"),
+            ])
             .allow_credentials(true)
     };
 
@@ -557,14 +568,13 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
         // ticket lives for 30s and is bound to the user_id.
         .route("/api/dashboard/ws", get(handlers::dashboard::dashboard_ws));
 
-    // User-level routes (any authenticated user)
-    // Signature verification runs on POST/DELETE/PATCH (skipped for GET)
-    // Logout needs auth (to read the user_id) but NOT signature
-    // verification — the signing key may already be gone if another
-    // tab/device logged out first, and POST logout shouldn't fail
-    // with 403 in that race.
+    // Browser sessions sign logout to prove possession of the bound key.
     let logout_route = Router::new()
         .route("/api/auth/logout", post(handlers::auth::logout))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::verify_signature::verify_signature,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::auth_guard::require_auth,

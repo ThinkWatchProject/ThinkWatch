@@ -6,7 +6,9 @@ import { CommandPalette } from '@/components/command-palette';
 import { AppShell } from '@/components/layout/app-shell';
 import { useAuth } from '@/hooks/use-auth';
 import { useSsoStatus } from '@/hooks/use-sso-status';
-import { API_BASE } from '@/lib/api';
+import { API_BASE, describeApiError } from '@/lib/api';
+import { Button } from '@/components/ui/button';
+import { toast } from 'sonner';
 import { SetupStatusSchema } from '@/lib/schemas';
 import { readSetupStatus, rememberSetupStatus } from '@/lib/setup-status';
 import { LoginPage } from '@/routes/login';
@@ -18,7 +20,8 @@ import { TotpEnrollmentPage } from '@/routes/totp-enrollment';
 
 export function RootComponent() {
   const { t } = useTranslation();
-  const { user, loading, login, logout, handleSsoCallback, handleTotpEnrolled } = useAuth();
+  const { user, loading, error, retry, login, logout, handleTotpEnrolled } = useAuth();
+  const signOut = () => logout().catch(error => { toast.error(describeApiError(error, t)); });
   const [setupChecked, setSetupChecked] = useState(readSetupStatus() !== null);
   const [needsSetup, setNeedsSetup] = useState(readSetupStatus()?.needs_setup ?? false);
   const { allowRegistration: registrationOpen } = useSsoStatus();
@@ -62,18 +65,6 @@ export function RootComponent() {
     };
   }, []);
 
-  // Handle SSO callback. Auth cookies were set on the redirect
-  // response; the fragment just signals that SSO completed. The
-  // client generates an ECDSA key pair and registers the public
-  // key with the server.
-  useEffect(() => {
-    const hash = window.location.hash;
-    if (hash.includes('sso=ok')) {
-      handleSsoCallback();
-      window.history.replaceState(null, '', '/');
-    }
-  }, [handleSsoCallback]);
-
   const isSetupPath = pathname === '/setup';
 
   // Soft-navigate once both async checks have settled — avoids hard reloads
@@ -98,6 +89,15 @@ export function RootComponent() {
   // Show setup page directly (no AppShell)
   if (isSetupPath && needsSetup) {
     return <SetupPage />;
+  }
+
+  if (error && !user) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3">
+        <p role="alert">{describeApiError(error, t)}</p>
+        <Button onClick={() => void retry()}>{t('common.retry')}</Button>
+      </div>
+    );
   }
 
   // Allow the register route to render via <Outlet /> when not logged in
@@ -132,13 +132,13 @@ export function RootComponent() {
   if (user.totp_enrollment_required) {
     return (
       <ErrorBoundary>
-        <TotpEnrollmentPage email={user.email} onEnrolled={handleTotpEnrolled} onLogout={logout} />
+        <TotpEnrollmentPage email={user.email} onEnrolled={handleTotpEnrolled} onLogout={signOut} />
       </ErrorBoundary>
     );
   }
 
   return (
-    <AppShell userEmail={user.email} onLogout={logout}>
+    <AppShell userEmail={user.email} onLogout={signOut}>
       <ErrorBoundary>
         <Outlet />
       </ErrorBoundary>

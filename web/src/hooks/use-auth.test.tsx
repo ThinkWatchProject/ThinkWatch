@@ -16,7 +16,7 @@ vi.mock('@/lib/api', () => ({
 }))
 
 // logout() loads the key store lazily, and jsdom has no IndexedDB behind it.
-vi.mock('@/lib/crypto-store', () => ({ clearSigningKey: vi.fn() }))
+vi.mock('@/lib/crypto-store', () => ({ clearSigningKey: vi.fn(), getSigningEntry: vi.fn() }))
 
 import { api, apiPost } from '@/lib/api'
 

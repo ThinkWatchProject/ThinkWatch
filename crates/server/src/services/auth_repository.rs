@@ -183,14 +183,14 @@ pub async fn role_assignments_of(
 /// Set a password the user chose themselves (no forced change next
 /// login).
 pub async fn set_own_password(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     id: Uuid,
     password_hash: &str,
 ) -> Result<(), AppError> {
     sqlx::query("UPDATE users SET password_hash = $1, password_change_required = false, updated_at = now() WHERE id = $2")
         .bind(password_hash)
         .bind(id)
-        .execute(pool)
+        .execute(connection)
         .await?;
     Ok(())
 }
@@ -206,6 +206,7 @@ pub async fn soft_delete_account(pool: &PgPool, user_id: Uuid) -> Result<(), App
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    super::browser_sessions::revoke_user(&mut *tx, user_id, None).await?;
     tx.commit().await?;
     Ok(())
 }

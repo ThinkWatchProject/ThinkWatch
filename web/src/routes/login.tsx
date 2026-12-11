@@ -91,8 +91,15 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     }
   };
 
-  const handleSsoLogin = () => {
-    window.location.href = `${API_BASE}/api/auth/sso/authorize`;
+  const handleSsoLogin = async () => {
+    try {
+      const { prepareSsoKey } = await import('@/lib/crypto-store');
+      const key = await prepareSsoKey();
+      const query = new URLSearchParams({ browser_key: JSON.stringify(key) });
+      window.location.href = `${API_BASE}/api/auth/sso/authorize?${query}`;
+    } catch (error) {
+      setError(describeApiError(error, t));
+    }
   };
 
   // Disable submit while the worker hasn't produced a solution.

@@ -662,3 +662,109 @@ async fn sso_status_reports_disabled_by_default() {
         || resp.get("configured").and_then(|v| v.as_bool()) == Some(false);
     assert!(off, "sso should be off by default: {resp}");
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn browser_session_renews_across_tabs_and_redis_reset() {
+    let app = TestApp::spawn().await;
+    let admin = fixtures::create_admin_user(&app.db).await.unwrap();
+    let key = think_watch_test_support::client::SignedKey::generate();
+    let browser = app.console_client();
+    browser.set_header("x-thinkwatch-browser-key", key.public_jwk().to_string());
+    browser.set_signing_key(key.clone());
+
+    let login = browser
+        .post(
+            "/api/auth/login",
+            json!({"email": admin.user.email, "password": admin.plaintext_password}),
+        )
+        .await
+        .unwrap();
+    login.assert_status(200);
+    let id: uuid::Uuid = login.json::<Value>().unwrap()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let refresh_cookie = "__Secure-refresh_token";
+    let original_refresh = browser.cookie(refresh_cookie).unwrap();
+
+    let second_tab = app.console_client();
+    second_tab.set_signing_key(key);
+    second_tab.set_cookie(refresh_cookie, &original_refresh);
+    let signed_out_browser = app.console_client();
+    signed_out_browser.set_cookie(refresh_cookie, &original_refresh);
+    signed_out_browser
+        .post_empty("/api/auth/refresh")
+        .await
+        .unwrap()
+        .assert_status(401);
+
+    use fred::{
+        interfaces::ClientLike,
+        types::{ClusterHash, CustomCommand},
+    };
+    let command = CustomCommand::new("FLUSHDB", ClusterHash::FirstKey, false);
+    let _: () = app
+        .state
+        .redis
+        .custom(command, Vec::<String>::new())
+        .await
+        .unwrap();
+    browser.set_cookie("__Host-access_token", "");
+    sqlx::query("UPDATE system_settings SET value = '3' WHERE key = $1")
+        .bind("auth.jwt_refresh_ttl_days")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.dynamic_config.reload().await.unwrap();
+    let (a, b) = tokio::join!(
+        browser.post_empty("/api/auth/refresh"),
+        second_tab.post_empty("/api/auth/refresh"),
+    );
+    for renewal in [a, b] {
+        let body: Value = renewal.unwrap().assert_status(200).json().unwrap();
+        assert_eq!(body["session"]["id"], id.to_string());
+        let remaining =
+            body["session"]["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((259_190..=259_200).contains(&remaining), "{remaining}");
+    }
+    assert_ne!(browser.cookie(refresh_cookie).unwrap(), original_refresh);
+    assert_eq!(
+        browser.cookie(refresh_cookie),
+        second_tab.cookie(refresh_cookie)
+    );
+
+    let ws_ticket: Value = browser
+        .post_empty("/api/dashboard/ws-ticket")
+        .await
+        .unwrap()
+        .assert_status(200)
+        .json()
+        .unwrap();
+    browser
+        .post_empty("/api/auth/logout")
+        .await
+        .unwrap()
+        .assert_status(200);
+    let ended: Value = second_tab
+        .post_empty("/api/auth/refresh")
+        .await
+        .unwrap()
+        .assert_status(401)
+        .json()
+        .unwrap();
+    assert_eq!(ended["error"]["type"], "session_ended");
+
+    let ws_url = format!(
+        "{}/api/dashboard/ws?ticket={}",
+        app.console_url.replacen("http", "ws", 1),
+        ws_ticket["ticket"].as_str().unwrap()
+    );
+    match tokio_tungstenite::connect_async(ws_url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        other => panic!("Expected a revoked session to reject the ticket: {other:?}"),
+    }
+}

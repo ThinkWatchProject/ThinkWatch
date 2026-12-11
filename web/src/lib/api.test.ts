@@ -1,15 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
-// crypto-store reaches for indexedDB + crypto.subtle.generateKey, both
-// shaky in jsdom. registerKeyPair() (called inside tryRefreshToken)
-// would silently fail, the catch swallowed it, and the refresh path
-// returned false — leaving the 401 retry test thinking refresh just
-// didn't happen. A no-op stub keeps the test focused on api.ts's own
-// retry-on-401 behaviour.
 vi.mock('./crypto-store', () => ({
-  generateAndStoreKeyPair: vi.fn().mockResolvedValue({ kty: 'EC' }),
-  getSigningKey: vi.fn().mockResolvedValue(null),
+  getSigningEntry: vi.fn().mockResolvedValue(undefined),
   clearSigningKey: vi.fn().mockResolvedValue(undefined),
+  updateBrowserSession: vi.fn().mockResolvedValue(undefined),
 }))
 
 // We need to reset modules between tests because api.ts has module-level state
@@ -146,6 +140,26 @@ describe('api client', () => {
     expect(calledUrls).not.toContain('/api/auth/register-key')
     expect(result).toEqual({ data: 'refreshed' })
   })
+
+  it('keeps the signing key and login state when renewal is temporarily unavailable', async () => {
+    const { clearSigningKey } = await import('./crypto-store')
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: { type: 'service_unavailable', message: 'Try again' },
+      }), { status: 503 }))
+    vi.stubGlobal('fetch', mockFetch)
+    const logout = vi.fn()
+    window.addEventListener('thinkwatch:logged-out', logout)
+    try {
+      await expect(apiModule.api('/api/protected')).rejects.toMatchObject({ status: 503 })
+      expect(clearSigningKey).not.toHaveBeenCalled()
+      expect(logout).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('thinkwatch:logged-out', logout)
+    }
+  })
+
 })
 
 // main.tsx drops cached queries no screen is using on every successful

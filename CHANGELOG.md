@@ -11,6 +11,21 @@ target.
 
 ## [Unreleased]
 
+## [4.7.0] — 2026-12-12
+
+### Added
+
+- **Durable console sessions.** PostgreSQL stores the session, signing public key, and expiration together. The existing refresh-token lifetime setting controls the renewal window, which defaults to seven days.
+
+### Fixed
+
+- **Console sign-in no longer expires after 24 hours of use.** The browser keeps its signing key with the session, open tabs coordinate renewal, and temporary connectivity failures leave the session available for retry.
+- **Console session revocation also covers dashboard connections.** Signing out or revoking a session invalidates its outstanding credentials and closes its dashboard connection.
+
+### Upgrade
+
+Upgrade the console and server replicas together. The server creates the new session tables on startup. Existing browser sessions move to the new session lifecycle at their next sign-in.
+
 ## [4.6.4] — 2026-12-10
 
 ### Changed
@@ -3062,7 +3077,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.2...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.7.0...HEAD
+[4.7.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.6.4...v4.7.0
 [4.1.2]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...v4.1.2
 [4.1.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.0.0...v4.1.0
