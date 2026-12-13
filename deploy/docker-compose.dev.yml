@@ -6,7 +6,7 @@ name: thinkwatch-dev
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     # Docker's default /dev/shm of 64MB is too small for parallel
     # workers + auto-ANALYZE under the integration suite (one
     # ephemeral DB per test, dozens of concurrent stat targets).
@@ -143,7 +143,7 @@ services:
         condition: service_healthy
 
   zitadel_db:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     command:
       - postgres
       - -c
