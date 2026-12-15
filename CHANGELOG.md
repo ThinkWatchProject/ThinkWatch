@@ -11,6 +11,12 @@ target.
 
 ## [Unreleased]
 
+### Added
+
+- **GPT-6.3 Astra.** Codex clients can discover the native ChatGPT model definition for their client version. The Responses gateway preserves native audio, client and hosted video reads, and persistent reasoning with the clock tool. These requests require a Responses route. On a compatible WebSocket upstream, persistent turns accept text updates through `response.steer`.
+- **Hosted media.** Upload one file with `purpose=user_data` to `POST /v1/files` and remove it with `DELETE /v1/files/{id}`. The upload uses the `gpt-6.3-astra` route by default. Set `X-ThinkWatch-Model` for an alias. Uploads follow the existing request size limit. The same API key lineage can use the file on its original provider.
+- **Background Responses.** Use `GET /v1/responses/{id}` and `POST /v1/responses/{id}/cancel` with the creating key. The gateway tracks active work in the originating process and keeps the filtered result encrypted in Redis for ten minutes. A gateway restart interrupts tracking. Hosted media and background jobs require a standard Responses API provider.
+
 ## [4.7.0] — 2026-12-12
 
 ### Added

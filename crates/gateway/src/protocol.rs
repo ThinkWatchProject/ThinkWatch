@@ -228,6 +228,8 @@ mod tests {
         for model in [
             "gpt-5.6-sol",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
             "gpt-7",
             "gpt-10-turbo",
             "openai.gpt-5-codex",

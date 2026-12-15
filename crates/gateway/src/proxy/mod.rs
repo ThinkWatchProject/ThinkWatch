@@ -19,6 +19,7 @@ use think_watch_common::limits::SurfaceConstraints;
 use think_watch_common::limits::weight;
 
 mod accounting;
+mod background;
 mod body_capture;
 pub(crate) mod cache_marks;
 mod early_cancel;
@@ -30,8 +31,10 @@ mod log_ctx;
 pub mod min_speed;
 mod model_discovery;
 mod models;
+mod native_responses;
 mod pipeline;
 mod protocol_relearn;
+mod response_resources;
 mod responses_ws;
 pub(crate) mod retry;
 mod routing;
@@ -49,6 +52,7 @@ pub(crate) use routing::{
 };
 
 // pub re-exports — `server::app` mounts these as route handlers.
+pub use background::{cancel_response, retrieve_response};
 pub use early_cancel::{EarlyCancel, EarlyCancelSlot};
 pub use generate::{
     proxy_anthropic_messages, proxy_chat_completion, proxy_gemini, proxy_responses,
@@ -56,6 +60,7 @@ pub use generate::{
 pub use identity::limits_for_ai_gateway;
 pub use model_discovery::{ModelDiscovery, spawn_pricing_refresh};
 pub use models::{list_codex_models_handler, list_gemini_models_handler, list_models_handler};
+pub use response_resources::{delete_file, upload_file};
 pub use responses_ws::proxy_responses_ws;
 pub use routing::{apply_priority_tier, apply_provider_preferences};
 pub use web_tools::{HostedWebRuntime, HostedWebSettings};
@@ -87,6 +92,7 @@ pub async fn stamp_arrival(
 /// Shared application state for the gateway proxy handlers.
 #[derive(Clone)]
 pub struct GatewayState {
+    pub response_key: Arc<[u8; 32]>,
     pub hosted_web: Arc<HostedWebRuntime>,
     pub router: Arc<ArcSwap<ModelRouter>>,
     /// The request guards — outbound redaction, the content filter and
