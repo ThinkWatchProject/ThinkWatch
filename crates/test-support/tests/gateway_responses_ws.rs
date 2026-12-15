@@ -91,6 +91,74 @@ fn text_of(events: &[Value]) -> String {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
+async fn astra_63_keeps_codex_tools_and_reasoning_over_http_and_websocket() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let model = "gpt-6.3-astra";
+    let app = TestApp::spawn().await;
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(responses_answer(model, false), "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let (_, key) = seed(&app, &upstream.uri(), model).await;
+    sqlx::query(
+        "UPDATE model_routes SET upstream_protocol = 'openai_responses' WHERE model_id = $1",
+    )
+    .bind(model)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    app.rebuild_gateway_router().await;
+
+    let request = json!({
+        "model":model, "reasoning":{"effort":"max"}, "stream":true, "store":false,
+        "input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"namespace","name":"functions","tools":[
+                    {"type":"function","name":"lookup","parameters":{"type":"object"}}
+                ]}
+            ]},
+            {"role":"user","content":"Check the result"},
+            {"type":"function_call","namespace":"functions","name":"lookup","call_id":"call_1","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"ok"}
+        ]
+    });
+    let client = app.gateway_client();
+    client.set_bearer(&key);
+    let answer = client.post("/v1/responses", &request).await.unwrap();
+    let stream = answer.assert_ok().text();
+    assert!(stream.contains("response.output_text.delta") && stream.contains("response.completed"));
+
+    let mut socket = connect(&app, &key).await;
+    let mut frame = request.clone();
+    frame["type"] = json!("response.create");
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let events = turn(&mut socket).await;
+    assert_eq!(text_of(&events), "ok");
+    assert_eq!(events.last().unwrap()["response"]["model"], model);
+    socket.close(None).await.unwrap();
+
+    for sent in upstream.received_requests().await.unwrap() {
+        let body: Value = sent.body_json().unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["input"], request["input"]);
+        assert_eq!(body["reasoning"], request["reasoning"]);
+    }
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
 async fn turns_on_one_connection_are_answered_billed_and_logged() {
     let app = TestApp::spawn_with_clickhouse().await;
     let upstream = MockProvider::openai_chat_stream_ok("ws-model").await;
@@ -399,4 +467,86 @@ async fn a_turn_remembers_which_provider_answered_its_conversation() {
     }
     let held = held.expect("the answering provider is remembered");
     assert!(held.starts_with(&provider_id.to_string()), "{held}");
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn persistent_steering_is_filtered_and_delivered_before_completion() {
+    use axum::{
+        Router,
+        extract::ws::{Message as Frame, WebSocketUpgrade},
+        routing::get,
+    };
+    let app = TestApp::spawn().await;
+    app.set_setting("security.content",json!({"mode":"enforce","custom":[
+        {"name":"Travel","pattern":"plane","scope":["request"],"action":"replace","replacement":"train"}
+    ]})).await;
+    let origin = Router::new().route("/v1/responses",get(|upgrade:WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|mut ws| async move {
+            let Frame::Text(create) = ws.recv().await.unwrap().unwrap() else {panic!("create")};
+            let body:Value=serde_json::from_str(&create).unwrap();
+            assert_eq!(body["model"],"gpt-6.3-astra");
+            assert_eq!(body["type"],"response.create");
+            assert_eq!(body["reasoning"]["experimental"]["persistent"]["deadline"],"24h");
+            assert!(body.get("stream").is_none());
+            let created=json!({"type":"response.created","response":{"id":"resp_active","status":"in_progress","model":"gpt-6.3-astra"}});
+            ws.send(Frame::Text(created.to_string().into())).await.unwrap();
+            let Frame::Text(frame) = ws.recv().await.unwrap().unwrap() else {panic!("steer")};
+            let steer:Value=serde_json::from_str(&frame).unwrap();
+            assert_eq!(steer["type"],"response.steer");
+            assert_eq!(steer["previous_response_id"],"resp_active");
+            let done=json!({"type":"response.completed","response":{"id":"resp_active","status":"completed","output":[],
+                "metadata":{"instruction":steer["input"]},"usage":{"input_tokens":4,"output_tokens":2}}});
+            ws.send(Frame::Text(done.to_string().into())).await.unwrap();
+        })
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+    let model = "gpt-6.3-astra";
+    let (_, key) = seed(&app, &base, model).await;
+    sqlx::query(
+        "UPDATE model_routes SET upstream_protocol = 'openai_responses' WHERE model_id = $1",
+    )
+    .bind(model)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    app.rebuild_gateway_router().await;
+    let mut socket = connect(&app, &key).await;
+    let create = json!({"type":"response.create","model":model,"store":false,"tools":[{"type":"clock"}],
+        "input":"Plan a trip","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}});
+    socket
+        .send(Message::Text(create.to_string().into()))
+        .await
+        .unwrap();
+    async fn receive(socket: &mut Socket) -> Value {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    let first = receive(&mut socket).await;
+    assert_eq!(first["type"], "response.created", "{first}");
+    for id in ["resp_wrong", "resp_active"] {
+        let steer =
+            json!({"type":"response.steer","previous_response_id":id,"input":"Take a plane."});
+        socket
+            .send(Message::Text(steer.to_string().into()))
+            .await
+            .unwrap();
+        let reply = receive(&mut socket).await;
+        if id == "resp_wrong" {
+            assert_eq!(reply["type"], "error", "{reply}");
+        } else {
+            assert_eq!(reply["type"], "response.completed", "{reply}");
+            assert_eq!(
+                reply["response"]["metadata"]["instruction"],
+                "Take a train."
+            );
+        }
+    }
+    server.abort();
 }

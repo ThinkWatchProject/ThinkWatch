@@ -123,6 +123,10 @@ pub struct Upstream {
     pub min_speed: Option<crate::proxy::min_speed::MinSpeed>,
 }
 
+// The HTTP client timeout covers the *entire* stream. Retain the usual
+// connect and inter-frame idle limits, with room for final usage after 24h.
+pub(super) const PERSISTENT_TIMEOUT: Duration = Duration::from_secs(24 * 3600 + 300);
+
 impl Upstream {
     pub fn new(base_url: &str, headers: Vec<(String, String)>, shape: Shape, label: &str) -> Self {
         Self {
@@ -172,6 +176,100 @@ impl Upstream {
         }
     }
 
+    /// Non-generation operations use the provider's credential and proxy
+    /// policy, but never merge generation parameters into a multipart body.
+    pub(super) async fn resource(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        upload: Option<(&str, bytes::Bytes)>,
+        ctx: &CallCtx,
+    ) -> Result<reqwest::Response, GatewayError> {
+        self.resource_request(method, path, upload, ctx, None).await
+    }
+
+    pub(super) async fn resource_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        upload: Option<(&str, bytes::Bytes)>,
+        ctx: &CallCtx,
+        websocket_key: Option<&str>,
+    ) -> Result<reqwest::Response, GatewayError> {
+        if !matches!(self.shape, Shape::Standard) {
+            return Err(super::response_resources::missing());
+        }
+        let url = self.url(&[], path, None);
+        let send = |client: &reqwest::Client, auth: &[(String, String)]| {
+            let mut req = client.request(method.clone(), &url);
+            for (name, value) in &self.headers {
+                if (!auth.is_empty() && name.eq_ignore_ascii_case("authorization"))
+                    || name.eq_ignore_ascii_case("content-type")
+                {
+                    continue;
+                }
+                req = req.header(
+                    name,
+                    crate::call_ctx::substitute_template(value, &ctx.attrs),
+                );
+            }
+            for (name, value) in auth {
+                req = req.header(name, value);
+            }
+            if let Some(trace) = &ctx.trace_id {
+                req = req.header("x-trace-id", trace);
+            }
+            if let Some(key) = websocket_key {
+                req = req
+                    .version(reqwest::Version::HTTP_11)
+                    .header("connection", "Upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", key)
+                    .timeout(Duration::from_secs(10));
+            }
+            if let Some((content_type, body)) = &upload {
+                req = req.header("content-type", *content_type).body(body.clone());
+            }
+            req.send()
+        };
+        let mut auth = match &self.oauth {
+            Some(oauth) => oauth.headers(&self.client, None).await?,
+            None => vec![],
+        };
+        for attempt in 0..2 {
+            let sent = std::time::Instant::now();
+            let response = match send(&self.client, &auth).await {
+                Err(e)
+                    if e.is_connect()
+                        && self.on_proxy_fail == tw_config::OnProxyFail::Direct
+                        && self.direct_client.is_some() =>
+                {
+                    send(self.direct_client.as_ref().unwrap(), &auth).await
+                }
+                other => other,
+            }
+            .map_err(transport_error)?;
+            if attempt == 0
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && let Some(oauth) = &self.oauth
+            {
+                let fresh = oauth.headers_after_401(&self.client, &auth, sent).await?;
+                if fresh != auth {
+                    auth = fresh;
+                    continue;
+                }
+            }
+            if websocket_key.is_some() {
+                return Ok(response);
+            }
+            return inspect_status(response, &self.label)
+                .await
+                .map_err(|e| e.error);
+        }
+        unreachable!()
+    }
+
     /// Send `body` to `path`, and turn a non-2xx answer into an error.
     pub async fn send(
         &self,
@@ -187,6 +285,25 @@ impl Upstream {
             .map_err(|refusal| refusal.error)
     }
 
+    pub(super) fn generation_body(
+        &self,
+        body: Vec<u8>,
+        dialect: tw_dialect::ir::Dialect,
+        ctx: &CallCtx,
+    ) -> bytes::Bytes {
+        let body = bytes::Bytes::from(body);
+        let body = if self.forward_client_identity {
+            body
+        } else {
+            tw_gateway::egress::strip_body_identity(dialect, &body).unwrap_or(body)
+        };
+        let cache_key = self
+            .use_client_prompt_cache_key
+            .then_some(ctx.client_prompt_cache_key.as_deref())
+            .flatten();
+        tw_gateway::forward::apply_extra_body_fields(&body, cache_key, &self.extra_body)
+    }
+
     pub(crate) async fn send_with_refusal(
         &self,
         body: Vec<u8>,
@@ -199,17 +316,7 @@ impl Upstream {
         if let Shape::Chatgpt(account) = &self.shape {
             return self.send_chatgpt(account, body, path, dialect, ctx).await;
         }
-        let body = bytes::Bytes::from(body);
-        let body = if self.forward_client_identity {
-            body
-        } else {
-            tw_gateway::egress::strip_body_identity(dialect, &body).unwrap_or(body)
-        };
-        let cache_key = self
-            .use_client_prompt_cache_key
-            .then_some(ctx.client_prompt_cache_key.as_deref())
-            .flatten();
-        let body = tw_gateway::forward::apply_extra_body_fields(&body, cache_key, &self.extra_body);
+        let body = self.generation_body(body, dialect, ctx);
         let payload: Vec<u8> = body.into();
 
         // 若绑定了自定义 OAuth 凭据，动态注入 Bearer 令牌并在 401 时串行刷新重试一次
@@ -356,6 +463,9 @@ impl Upstream {
         let send_on = |client: &reqwest::Client, headers: Vec<(String, String)>| {
             let identity = chatgpt::identity_headers(&ctx.client_headers, &headers);
             let mut request = client.post(&url).header("content-type", "application/json");
+            if ctx.persistent {
+                request = request.timeout(PERSISTENT_TIMEOUT);
+            }
             for (name, value) in &ctx.client_headers {
                 if tw_gateway::egress::takes_from_client(&hop, name.as_str()) {
                     request = request.header(name, value);
@@ -444,6 +554,9 @@ impl Upstream {
         let url = self.url(&body, path, query);
 
         let mut req = http.post(&url).header("content-type", "application/json");
+        if ctx.persistent {
+            req = req.timeout(PERSISTENT_TIMEOUT);
+        }
         for (k, v) in &self.headers {
             if skip_static_auth && k.eq_ignore_ascii_case("authorization") {
                 continue;

@@ -72,7 +72,7 @@ pub fn raw_request_tokens(v: &Value) -> u64 {
     /// Images and files: a Chat or Responses `image_url` (often a data
     /// URI), the base64 `data` of an Anthropic or Gemini part, and a
     /// Responses `file_data`.
-    const MEDIA: &[&str] = &["image_url", "data", "file_data"];
+    const MEDIA: &[&str] = &["image_url", "audio_url", "video_url", "data", "file_data"];
     to_tokens(text_len(v, MEDIA))
 }
 
@@ -196,7 +196,8 @@ mod tests {
             "input": [
                 {"type": "message", "role": "user", "content": [
                     {"type": "input_text", "text": "12345678"},
-                    {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(4000))}
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(4000))},
+                    {"type": "input_audio", "audio_url": format!("data:audio/mpeg;base64,{}", "B".repeat(4000))}
                 ]},
                 {"type": "compaction", "encrypted_content": "x".repeat(4000)}
             ]

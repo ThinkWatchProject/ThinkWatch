@@ -104,7 +104,7 @@ async fn serve(
         };
         let turn = match body {
             Ok(mut body) => {
-                let history = continue_from(&mut body, last.as_ref());
+                let mut history = continue_from(&mut body, last.as_ref());
                 let answer = generate(
                     state.clone(),
                     headers.clone(),
@@ -133,7 +133,8 @@ async fn serve(
                 };
                 match answer {
                     Ok(resp) => {
-                        let (turn, completed) = relay(resp, &mut tx, &mut rx, &mut queued).await;
+                        let (turn, completed) =
+                            relay(resp, &mut tx, &mut rx, &mut queued, &mut history).await;
                         // A failed turn leaves the chain where it was.
                         if let (Some(history), Some(done)) = (history, completed) {
                             last = Last::of(history, &done).or(last);
@@ -242,6 +243,160 @@ fn continue_from(
     Some(items)
 }
 
+/// Mid-turn input is part of the active request. A second `response.create`
+/// remains queued. Never send a new turn or a different response's input
+/// on the steering channel.
+#[derive(Clone)]
+pub(super) struct Steering {
+    pub channel: tokio::sync::broadcast::Sender<String>,
+    guards: std::sync::Arc<crate::guards::Guards>,
+    audit: think_watch_common::audit::AuditLogger,
+    caller: crate::guards::Caller,
+}
+
+impl Steering {
+    pub fn new(
+        state: &GatewayState,
+        guards: &std::sync::Arc<crate::guards::Guards>,
+        caller: crate::guards::Caller,
+    ) -> Self {
+        Self {
+            channel: tokio::sync::broadcast::channel(8).0,
+            guards: guards.clone(),
+            audit: state.audit.clone(),
+            caller,
+        }
+    }
+
+    fn send(&self, frame: &Value, active: Option<&str>) -> Result<Value, &'static str> {
+        if active.is_none() || active != frame["previous_response_id"].as_str() {
+            return Err("The steering frame must name the active response.");
+        }
+        let input = frame["input"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("Expected a text steering instruction.")?;
+        let body = serde_json::json!({"type":"response.steer","previous_response_id":active,"input":input}).to_string();
+        let screening = self
+            .guards
+            .content
+            .screen(Dialect::Responses, body.as_bytes());
+        crate::content_filter::record(
+            &self.audit,
+            &self.caller,
+            self.guards.content.mode,
+            &screening,
+        );
+        if screening.refusal().is_some() {
+            return Err("Steering input blocked by content policy.");
+        }
+        let body = screening.body.as_deref().unwrap_or(body.as_bytes());
+        let (hits, ledger) = self
+            .guards
+            .redaction
+            .look(body, crate::redaction::Shape::Generate(Dialect::Responses));
+        crate::redaction::record(&self.audit, &self.caller, &self.guards.redaction, &hits);
+        // The response restorer already has its ledger. A new secret cannot
+        // acquire a placeholder safely while that answer is being decoded.
+        if !ledger.is_empty() {
+            return Err("Send this private input in a new turn so it can be redacted.");
+        }
+        let screened: Value =
+            serde_json::from_slice(body).map_err(|_| "Malformed steering instruction.")?;
+        self.channel
+            .send(String::from_utf8_lossy(body).into_owned())
+            .map_err(|_| "The provider does not support steering.")?;
+        Ok(serde_json::json!({"role":"user", "content":screened["input"]}))
+    }
+}
+
+/// Upgrade through the provider's configured HTTP transport. Only fall
+/// back to SSE before sending the create frame. Wrap the socket's events
+/// as SSE so the normal stream guards, usage and audit still run.
+pub(super) async fn open_persistent(
+    upstream: &super::transport::Upstream,
+    ctx: &crate::call_ctx::CallCtx,
+    wire: &super::generate::Wire,
+    channel: &tokio::sync::broadcast::Sender<String>,
+) -> Result<Option<reqwest::Response>, crate::error::GatewayError> {
+    use crate::error::GatewayError;
+    use tokio_tungstenite::tungstenite::{Message as Frame, handshake, protocol::Role};
+    let nonce = handshake::client::generate_key();
+    let Ok(resp) = upstream
+        .resource_request(
+            reqwest::Method::GET,
+            "/v1/responses",
+            None,
+            ctx,
+            Some(&nonce),
+        )
+        .await
+    else {
+        return Ok(None);
+    };
+    if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS
+        || resp
+            .headers()
+            .get("sec-websocket-accept")
+            .and_then(|v| v.to_str().ok())
+            != Some(handshake::derive_accept_key(nonce.as_bytes()).as_str())
+    {
+        return Ok(None);
+    }
+    let socket = resp
+        .upgrade()
+        .await
+        .map_err(super::transport::transport_error)?;
+    let mut ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(socket, Role::Client, None).await;
+    let body = upstream.generation_body(wire.body.clone(), wire.dialect, ctx);
+    let mut create: Value = serde_json::from_slice(&body)
+        .map_err(|_| GatewayError::TransformError("Malformed persistent request.".into()))?;
+    let Some(fields) = create.as_object_mut() else {
+        return Err(GatewayError::TransformError(
+            "Expected a Responses object.".into(),
+        ));
+    };
+    fields.remove("stream");
+    create["type"] = Value::String("response.create".into());
+    let mut rx = channel.subscribe();
+    ws.send(Frame::Text(create.to_string().into()))
+        .await
+        .map_err(|_| GatewayError::ProviderError("Could not send the persistent turn.".into()))?;
+    let events = async_stream::stream! {
+        let deadline = tokio::time::sleep(super::transport::PERSISTENT_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                change = rx.recv() => {
+                    let Ok(change) = change else { break };
+                    if ws.send(Frame::Text(change.into())).await.is_err() { break; }
+                }
+                incoming = ws.next() => {
+                    let Some(Ok(frame)) = incoming else { break; };
+                    match frame {
+                        Frame::Text(text) => {
+                            let Ok(value) = serde_json::from_str::<Value>(&text) else { break };
+                            let kind = value["type"].as_str().unwrap_or_default();
+                            let end = matches!(kind,
+                                "response.completed" | "response.failed" | "response.incomplete" | "error"
+                            );
+                            yield Ok::<_, std::io::Error>(Bytes::from(tw_dialect::frame::data(&value)));
+                            if end { return; }
+                        }
+                        Frame::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"Persistent connection ended before its final event."));
+    };
+    let response = axum::http::Response::new(reqwest::Body::wrap_stream(events));
+    Ok(Some(response.into()))
+}
+
 /// Send the turn's SSE to the client, a frame per event, and hand back the
 /// `response` of its `response.completed`, if it got that far.
 ///
@@ -258,7 +413,10 @@ async fn relay(
     tx: &mut futures::stream::SplitSink<WebSocket, Message>,
     rx: &mut futures::stream::SplitStream<WebSocket>,
     queued: &mut VecDeque<Message>,
+    history: &mut Option<Vec<Value>>,
 ) -> (Turn, Option<Value>) {
+    let steering = resp.extensions().get::<Steering>().cloned();
+    let mut active = None;
     let mut body = resp.into_body().into_data_stream();
     let mut decoder = Decoder::default();
     let mut completed = None;
@@ -275,6 +433,9 @@ async fn relay(
                     let Ok(mut event) = serde_json::from_str::<Value>(&f.data) else {
                         continue;
                     };
+                    if event["type"] == "response.created" {
+                        active = event["response"]["id"].as_str().map(str::to_owned);
+                    }
                     if event.get("type").and_then(Value::as_str) == Some("response.completed") {
                         completed = event.get_mut("response").map(Value::take);
                     }
@@ -289,7 +450,32 @@ async fn relay(
             }
             incoming = rx.next() => match incoming {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return (Turn::Gone, None),
-                Some(Ok(m @ (Message::Text(_) | Message::Binary(_)))) => queued.push_back(m),
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(steering) = &steering
+                        && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                        && frame["type"] == "response.steer"
+                    {
+                        match steering.send(&frame, active.as_deref()) {
+                            Ok(item) => {
+                                if let Some(items) = history { items.push(item); }
+                            }
+                            Err(why) => {
+                                let error = serde_json::json!({"type":"error","error":{
+                                    "type":"invalid_request_error","message":why
+                                }});
+                                if tx.send(Message::Text(error.to_string().into())).await.is_err() {
+                                    return (Turn::Gone, None);
+                                }
+                            }
+                        }
+                    } else if queued.len() < 8 {
+                        queued.push_back(Message::Text(text));
+                    } else {
+                        return (Turn::Gone, None);
+                    }
+                }
+                Some(Ok(m @ Message::Binary(_))) if queued.len() < 8 => queued.push_back(m),
+                Some(Ok(Message::Binary(_))) => return (Turn::Gone, None),
                 Some(Ok(_)) => {}
             },
         }

@@ -542,6 +542,11 @@ impl Outbound {
         // converted for another format, which is applied to the conversion
         // (see `effort::turn_off_converted`).
         let converted = protocol.dialect() != client;
+        if converted && super::native_responses::requires_native(client, &self.body) {
+            return Err(GatewayError::TransformError(
+                "This request needs an upstream supporting the native Responses API.".into(),
+            ));
+        }
         let off_converted =
             converted && self.reasoning.setting == Some(effort::ReasoningSetting::Off);
         let mut source = std::borrow::Cow::Borrowed(&self.body);
@@ -816,6 +821,12 @@ pub(crate) async fn send(
             send_alternate_mode(&first, outbound, upstream, call_ctx, mode).await
     {
         return Ok(adapted);
+    }
+    if let Some(channel) = &call_ctx.steering
+        && let Some(stream) =
+            super::responses_ws::open_persistent(upstream, call_ctx, &first, channel).await?
+    {
+        return Ok((UpstreamReply::Http(stream), first));
     }
     let refusal = match first.send_with_refusal(upstream, call_ctx).await {
         Ok(resp) => return Ok((UpstreamReply::Http(resp), first)),
@@ -1399,7 +1410,24 @@ pub(super) async fn run(
     //    conversation kept on OpenAI's servers (`previous_response_id`), or
     //    carries a compaction only OpenAI can read — can still be forwarded
     //    to an upstream of its own format, so that is where it goes (step 8).
+    let binding = if surface.dialect == Dialect::Responses {
+        super::response_resources::binding_for_request(&state, &identity, &raw)
+            .await
+            .map_err(|e| ctx.emit(e))?
+    } else {
+        None
+    };
+    let native =
+        binding.is_some() || super::native_responses::requires_native(surface.dialect, &raw);
+    let remember_response = native && raw["store"] != false;
+    let persistent =
+        native && super::native_responses::long_running(&raw).map_err(|e| ctx.emit(e))?;
     let decoded = resources::cpu(body.len(), || {
+        if native {
+            return Err(tw_dialect::ir::Rejection(
+                "This request needs an upstream supporting the native Responses API.".into(),
+            ));
+        }
         tw_dialect::convert::decode(surface.dialect, &raw, path, internal_query(surface.dialect))
     })
     .await;
@@ -1447,8 +1475,16 @@ pub(super) async fn run(
     let router = state.router.load();
     let model_config = router.config_for(&mapped_model);
     let max_output_tokens = model_config.max_output_tokens;
+    let setting = rule_reasoning_override.or(model_config.reasoning);
+    if persistent && setting == Some(effort::ReasoningSetting::Off) {
+        return Err(ctx
+            .emit(GatewayError::PolicyBlocked(
+                "Reasoning is disabled for this route.".into(),
+            ))
+            .into());
+    }
     let reasoning = effort::Asked::of(
-        rule_reasoning_override.or(model_config.reasoning),
+        if persistent { None } else { setting },
         surface.dialect,
         &outbound_body,
     );
@@ -1458,6 +1494,7 @@ pub(super) async fn run(
         identity.user_id.clone(),
         identity.user_email.clone(),
     );
+    call_ctx.persistent = persistent;
     call_ctx.client_headers = headers.clone();
     call_ctx.client_prompt_cache_key = outbound_body
         .get("prompt_cache_key")
@@ -1627,6 +1664,7 @@ pub(super) async fn run(
     // A request the conversion layer cannot read goes only to routes that
     // forward it as sent. With none, the reason it cannot be converted is
     // the answer, as it would be from any of the routes.
+    let background = surface.dialect == Dialect::Responses && outbound_body["background"] == true;
     let forwarding: Vec<RouteEntry>;
     let (routes, input_estimate) = match &decoded {
         Ok(decoded) => (
@@ -1637,6 +1675,8 @@ pub(super) async fn run(
             forwarding = routes
                 .iter()
                 .filter(|r| r.protocol.dialect() == surface.dialect)
+                .filter(|r| !background || super::response_resources::standard(r))
+                .filter(|r| binding.as_ref().is_none_or(|b| b.matches(r)))
                 .cloned()
                 .collect();
             if forwarding.is_empty() {
@@ -1684,18 +1724,23 @@ pub(super) async fn run(
         }
         _ => None,
     };
+    let collect_persistent = persistent && !background && !is_stream;
+    let mut outbound_body = outbound_body;
+    if collect_persistent {
+        outbound_body["stream"] = Value::Bool(true);
+    }
     let outbound = Outbound {
         surface,
         path: path.to_string(),
         body: outbound_body,
-        stream: is_stream,
+        stream: is_stream || collect_persistent,
         dialect_headers: dialect_headers(&headers),
         input_estimate,
         redaction: guards.redaction.clone(),
         ledger: ledger.clone(),
         max_output_tokens,
         reasoning,
-        adapt_response_mode: arrived.is_some(),
+        adapt_response_mode: arrived.is_some() && !persistent && !background,
         discovery,
     };
     let snapshot = |route: &RouteEntry, sel_record| crate::lifecycle::ChatPostInvokeDeps {
@@ -1745,7 +1790,7 @@ pub(super) async fn run(
     );
     let abort_switch = in_flight_guard.switch();
 
-    if outbound.stream {
+    if outbound.stream || background {
         // One pick, no failover once bytes have gone to the client. A
         // dialect rejection still gets its retry: it arrives before any
         // body. A transient failure before any of the answer went out
@@ -1762,7 +1807,14 @@ pub(super) async fn run(
         let (entry, sel_record, resend) = select_route_for_stream(
             routes,
             &sel_ctx,
-            Budget::new(request_started_at, retry_wait),
+            Budget::new(
+                request_started_at,
+                if background || persistent {
+                    std::time::Duration::ZERO
+                } else {
+                    retry_wait
+                },
+            ),
             input_estimate,
         )
         .await
@@ -1779,6 +1831,30 @@ pub(super) async fn run(
         )
         .await;
 
+        let mut deps = snapshot(entry, sel_record);
+        if background && !is_stream {
+            if !state.dynamic_config.audit_capture_request_bodies().await {
+                deps.request.request_for_audit = Bytes::new();
+            }
+            return super::background::create(
+                deps,
+                entry.clone(),
+                outbound,
+                call_ctx,
+                resend,
+                in_flight_guard,
+            )
+            .await
+            .map_err(|e| ctx.emit(e).into());
+        }
+        // HTTP handlers are stamped at ingress. Only a WS turn has a
+        // live peer that can send further input before it completes.
+        let steering = (persistent
+            && arrived.is_none()
+            && !background
+            && super::response_resources::standard(entry))
+        .then(|| super::responses_ws::Steering::new(&state, &guards, caller.clone()));
+        call_ctx.steering = steering.as_ref().map(|s| s.channel.clone());
         let hide_usage = outbound.hides_usage();
         // Started on the stream's first poll — see `build_chat_pump` for
         // why it must not be awaited here — and again for each retry.
@@ -1807,7 +1883,6 @@ pub(super) async fn run(
             })
         };
 
-        let mut deps = snapshot(entry, sel_record);
         // 两阶段降级：请求解析与脱敏已完成，进入长流转发阶段时收缩入站请求体预算；
         // 未开启请求体审计时不再保留原始请求字节，预算直接归 0，开启审计时按 1x 原始字节留存。
         let capture_req = state.dynamic_config.audit_capture_request_bodies().await;
@@ -1824,7 +1899,7 @@ pub(super) async fn run(
         let shaper = StreamShaper::new(mapped_model.clone(), &ledger, surface.dialect)
             .hiding_usage(hide_usage)
             .filtering(guards.content.stream(surface.dialect));
-        return Ok(launch_stream_pump(
+        let mut response = launch_stream_pump(
             deps,
             open,
             resend,
@@ -1832,7 +1907,34 @@ pub(super) async fn run(
             surface.dialect,
             client_sse,
             in_flight_guard,
-        ));
+        );
+        if let Some(steering) = steering {
+            response.extensions_mut().insert(steering);
+        }
+        if background {
+            return Ok(super::background::detach(
+                response,
+                state.clone(),
+                &identity,
+                entry,
+                &mapped_model,
+            ));
+        }
+        let response = if remember_response && super::response_resources::standard(entry) {
+            super::response_resources::remember_stream(
+                response,
+                state.clone(),
+                identity.clone(),
+                super::response_resources::Binding::new(&mapped_model, entry),
+            )
+        } else {
+            response
+        };
+        return Ok(if collect_persistent {
+            super::native_responses::collect(response)
+        } else {
+            response
+        });
     }
 
     // Buffered: full failover across healthy candidates.
@@ -1898,11 +2000,58 @@ pub(super) async fn run(
         GatewayErrorResponse::from(e)
     })?;
 
+    let deps = snapshot(entry, sel_record);
+    let result = finish_buffered(&deps, completed, &answer_ledger, surface.dialect).await?;
+    if remember_response
+        && super::response_resources::standard(entry)
+        && let Ok(v) = serde_json::from_slice::<Value>(&result)
+        && let Some(id) = v["id"].as_str()
+    {
+        let binding = super::response_resources::Binding::new(&mapped_model, entry);
+        super::response_resources::remember(&state, &identity, &binding, id).await;
+    }
+    tracing::info!(
+        request_id = %metadata.request_id,
+        metadata = %metadata.to_json(),
+        "Audit log: request completed"
+    );
+
+    let mut response = json_response(result);
+    response
+        .headers_mut()
+        .insert("X-Cache", HeaderValue::from_static("MISS"));
+    response.headers_mut().insert(
+        "X-Metadata-Request-Id",
+        request_id_header(&metadata.request_id),
+    );
+    Ok(response)
+}
+
+/// For a background request this runs once, when the provider has a
+/// terminal answer. Polling a stored answer never runs the billing hooks.
+pub(super) async fn finish_buffered(
+    deps: &crate::lifecycle::ChatPostInvokeDeps,
+    completed: Completed,
+    answer_ledger: &Ledger,
+    dialect: Dialect,
+) -> Result<Bytes, GatewayError> {
+    let state = &deps.state;
+    let guards = &deps.guards;
+    let req = &deps.request;
+    let caller = Caller::of(&req.identity, &req.trace_id, &req.mapped_model);
+    let ctx = LogCtx::new(
+        &state.audit,
+        &req.identity,
+        &req.trace_id,
+        req.session_id.as_deref(),
+        &req.mapped_model,
+        req.request_started_at,
+    );
     // The answer as the caller will receive it: their values restored,
     // then its text through the content rules that check answers.
     let response_memory = completed.memory.clone();
     let restored = resources::cpu(completed.body.len(), || {
-        crate::redaction::restore_body(&answer_ledger, &completed.body)
+        crate::redaction::restore_body(answer_ledger, &completed.body)
     })
     .await;
     let restored = resources::cpu(restored.len(), || {
@@ -1910,8 +2059,8 @@ pub(super) async fn run(
             &guards.content,
             &state.audit,
             &caller,
-            &entry.provider_name,
-            surface.dialect,
+            &deps.route.provider_name,
+            dialect,
             restored,
         )
     })
@@ -1927,14 +2076,14 @@ pub(super) async fn run(
             &guards.redaction,
             &state.audit,
             &caller,
-            &entry.provider_name,
+            &deps.route.provider_name,
             &restored,
         )
     })
     .await
     {
-        finalize_health(&state, &sel_record, true).await;
-        return Err(ctx.emit(e).into());
+        finalize_health(state, &deps.route.sel_record, true).await;
+        return Err(ctx.emit(e));
     }
 
     // Cache fill, audit, breaker and budget debit — the same hooks the
@@ -1945,31 +2094,16 @@ pub(super) async fn run(
         logged: guards.content.answer.is_some().then(|| {
             guards
                 .redaction
-                .mask_for_storage(restored.clone(), &answer_ledger)
+                .mask_for_storage(restored.clone(), answer_ledger)
         }),
         ..completed
     };
-    let deps = snapshot(entry, sel_record);
-    run_buffered_post_invoke(&deps, completed).await;
+    run_buffered_post_invoke(deps, completed).await;
 
-    tracing::info!(
-        request_id = %metadata.request_id,
-        metadata = %metadata.to_json(),
-        "Audit log: request completed"
-    );
-
-    let mut response = json_response(resources::retain(
+    Ok(resources::retain(
         restored.into(),
         response_memory.unwrap_or_default(),
-    ));
-    response
-        .headers_mut()
-        .insert("X-Cache", HeaderValue::from_static("MISS"));
-    response.headers_mut().insert(
-        "X-Metadata-Request-Id",
-        request_id_header(&metadata.request_id),
-    );
-    Ok(response)
+    ))
 }
 
 /// `(prompt, completion)` for billing and limits.
@@ -2028,7 +2162,7 @@ fn dialect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn json_response(body: impl Into<Bytes>) -> axum::response::Response {
+pub(super) fn json_response(body: impl Into<Bytes>) -> axum::response::Response {
     (
         [(
             header::CONTENT_TYPE,
