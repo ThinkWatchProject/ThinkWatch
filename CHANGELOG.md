@@ -11,6 +11,23 @@ target.
 
 ## [Unreleased]
 
+## [4.8.0] — 2026-12-16
+
+### Added
+
+- **GPT-6.3 Astra in Codex.** The gateway uses the Codex client version when fetching the ChatGPT model catalog. Codex sees the native reasoning levels, tools and instructions available to that client.
+- **Native Responses support.** Compatible routes preserve audio, video and persistent reasoning. Persistent turns require the clock tool, a `24h` deadline and no fixed reasoning effort. WebSocket clients can send text updates during a turn with `response.steer`. The gateway checks these updates for the same content rules as the initial request.
+- **Hosted media.** Upload one file with `purpose=user_data` to `POST /v1/files` and remove it with `DELETE /v1/files/{id}`. The default route is `gpt-6.3-astra`. Set `X-ThinkWatch-Model` to use an alias. The existing request size limit applies. The file stays bound to the original provider and API key lineage.
+- **Background Responses.** Use the creating key to retrieve a task with `GET /v1/responses/{id}` or cancel it with `POST /v1/responses/{id}/cancel`. The gateway accounts for usage once and keeps the filtered result encrypted in Redis for ten minutes.
+
+### Changed
+
+- The gateway uses ThinkWatch Core `v0.105.0`. Routes that would lose native audio, video or persistent reasoning during protocol conversion now return an error before sending the request.
+
+### Deployment notes
+
+Hosted media and background tasks require a standard Responses API provider. The gateway process that starts a background task tracks its progress. Restarting that process interrupts tracking. Let active tasks finish before restarting a gateway.
+
 ## [4.7.0] — 2026-12-12
 
 ### Added
@@ -3077,7 +3094,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.7.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.0...HEAD
+[4.8.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.6.4...v4.7.0
 [4.1.2]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...v4.1.2
 [4.1.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.0...v4.1.1

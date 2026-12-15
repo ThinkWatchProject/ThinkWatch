@@ -455,10 +455,114 @@ fn metadata_url(
     )
 }
 
+async fn read_metadata(resp: reqwest::Response) -> Option<(Metadata, Duration)> {
+    let ttl = metadata_ttl(resp.headers());
+    let (body, _memory): (Value, _) = resources::read_json(resp, 1024 * 1024).await.ok()?;
+    let rows = body
+        .get("data")
+        .or_else(|| body.get("models"))?
+        .as_array()?;
+    Some((
+        rows.iter()
+            .take(4096)
+            .filter_map(|item| {
+                let native = is_native(item);
+                let name = if native {
+                    item["slug"].as_str()?
+                } else {
+                    item["id"].as_str().or_else(|| item["name"].as_str())?
+                };
+                let id = name.strip_prefix("models/").unwrap_or(name);
+                (id.len() <= 256).then(|| {
+                    (
+                        id.to_owned(),
+                        ModelMetadata {
+                            reported: reported(item),
+                            native: native.then(|| item.clone()),
+                        },
+                    )
+                })
+            })
+            .collect::<Metadata>(),
+        ttl,
+    ))
+}
+
+// ChatGPT has its own fixed catalog endpoint. Use the actual Codex version
+// for native tools and instructions, not the provider inventory version.
+fn chatgpt_catalog_request(
+    client: &reqwest::Client,
+    version: &str,
+    headers: &[(String, String)],
+) -> (MetadataKey, reqwest::RequestBuilder) {
+    use sha2::{Digest, Sha256};
+
+    let url = tw_dialect::url::upstream_url(
+        tw_gateway::chatgpt::BASE_URL,
+        "/models",
+        Some(&format!("client_version={version}")),
+    );
+    // A provider can be reauthorized without rebuilding its routes. Scope
+    // cached definitions to the current account and token, without storing either.
+    let digest = Sha256::digest(serde_json::to_vec(headers).expect("string pairs are JSON"));
+    let request = tw_gateway::forward::apply_headers(client.get(&url), headers);
+    ((hex::encode(digest), url), request)
+}
+
+async fn chatgpt_metadata(
+    upstream: &super::transport::Upstream,
+    account: &crate::chatgpt_account::Account,
+    version: &str,
+) -> Option<Arc<Metadata>> {
+    let client = &upstream.client;
+    let headers = account.headers(client, None).await.ok()?;
+    let (mut key, request) = chatgpt_catalog_request(client, version, &headers);
+    if let Some(specs) = upstream.model_metadata.lookup(&key).await {
+        return Some(specs);
+    }
+
+    let sent_at = Instant::now();
+    let mut response = request.send().await.ok()?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        drop(response);
+        let fresh = account
+            .headers_after_401(client, &headers, sent_at)
+            .await
+            .ok()?;
+        if fresh == headers {
+            return None;
+        }
+        let (fresh_key, retry) = chatgpt_catalog_request(client, version, &fresh);
+        key = fresh_key;
+        response = retry.send().await.ok()?;
+    }
+    let (specs, ttl) = read_metadata(response.error_for_status().ok()?).await?;
+    let specs = Arc::new(specs);
+    upstream.model_metadata.store(key, specs.clone(), ttl).await;
+    Some(specs)
+}
+
 async fn metadata(route: &RouteEntry, ctx: &CallCtx, version: Option<&str>) -> Arc<Metadata> {
     let upstream = &route.upstream;
-    if !matches!(&upstream.shape, Shape::Standard) {
-        return Default::default();
+    match &upstream.shape {
+        Shape::Chatgpt(account) => {
+            let Some(version) = version else {
+                return Default::default();
+            };
+            let Ok(_slot) = CATALOG_FETCHES.try_acquire() else {
+                return Default::default();
+            };
+            return tokio::time::timeout(
+                Duration::from_secs(3),
+                chatgpt_metadata(upstream, account, version),
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        }
+        Shape::Standard => {}
+        _ => return Default::default(),
     }
     let dialect = route.protocol.dialect();
     let (url, official_cross_origin) = metadata_url(&upstream.base_url, dialect, version);
@@ -491,36 +595,7 @@ async fn metadata(route: &RouteEntry, ctx: &CallCtx, version: Option<&str>) -> A
             req = req.header("anthropic-version", tw_dialect::official::ANTHROPIC_VERSION);
         }
         let resp = req.send().await.ok()?.error_for_status().ok()?;
-        let ttl = metadata_ttl(resp.headers());
-        let (body, _memory): (Value, _) = resources::read_json(resp, 1024 * 1024).await.ok()?;
-        let rows = body
-            .get("data")
-            .or_else(|| body.get("models"))?
-            .as_array()?;
-        Some((
-            rows.iter()
-                .take(4096)
-                .filter_map(|item| {
-                    let native = is_native(item);
-                    let name = if native {
-                        item["slug"].as_str()?
-                    } else {
-                        item["id"].as_str().or_else(|| item["name"].as_str())?
-                    };
-                    let id = name.strip_prefix("models/").unwrap_or(name);
-                    (id.len() <= 256).then(|| {
-                        (
-                            id.to_owned(),
-                            ModelMetadata {
-                                reported: reported(item),
-                                native: native.then(|| item.clone()),
-                            },
-                        )
-                    })
-                })
-                .collect::<Metadata>(),
-            ttl,
-        ))
+        read_metadata(resp).await
     };
     let (specs, ttl) = tokio::time::timeout(Duration::from_secs(3), async {
         let result = fetch(url, official_cross_origin).await;
@@ -778,6 +853,66 @@ fn project(name: &str, candidates: &[ReportedSpec], native: Option<&Value>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_catalog_uses_the_codex_version_and_partitions_accounts() {
+        let client = super::super::transport::client();
+        let request = |version: &str, account: &str, token: &str| {
+            chatgpt_catalog_request(
+                &client,
+                version,
+                &[
+                    ("authorization".into(), format!("Bearer {token}")),
+                    (tw_gateway::chatgpt::ACCOUNT_HEADER.into(), account.into()),
+                ],
+            )
+        };
+        let (key, builder) = request("0.177.4", "account-a", "test-token");
+        let req = builder.build().unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.4"
+        );
+        assert_eq!(req.headers()["authorization"], "Bearer test-token");
+        assert_eq!(
+            req.headers()[tw_gateway::chatgpt::ACCOUNT_HEADER],
+            "account-a"
+        );
+        assert!(!key.0.contains("test-token"));
+        assert_eq!(key, request("0.177.4", "account-a", "test-token").0);
+        assert_ne!(key, request("0.177.3", "account-a", "test-token").0);
+        assert_ne!(key, request("0.177.4", "account-b", "test-token").0);
+        assert_ne!(key, request("0.177.4", "account-a", "rotated").0);
+    }
+
+    #[tokio::test]
+    async fn astra_63_preserves_native_codex_tools_and_efforts() {
+        let model = "gpt-6.3-astra";
+        let levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+            .map(|effort| json!({"effort":effort, "description":format!("Native {effort}")}));
+        let native = json!({
+            "slug": model, "display_name":"GPT-6.3-Astra",
+            "model_messages":{"instructions_template":"Native instructions"},
+            "shell_type":"unified_exec", "truncation_policy":{"mode":"tokens","limit":10000},
+            "context_window":272000, "max_context_window":872000,
+            "supported_reasoning_levels":levels, "default_reasoning_level":"medium",
+            "input_modalities":["text","image"], "use_responses_lite":true,
+            "node_repl_disabled":false, "tool_mode":"code_mode_only",
+            "experimental_supported_tools":["clock","request_user_input_async"]
+        });
+        let response = http_1x::Response::builder()
+            .header("cache-control", "private, max-age=30")
+            .body(json!({"models":[native]}).to_string())
+            .unwrap();
+        let (catalog, ttl) = read_metadata(response.into()).await.unwrap();
+        assert_eq!(ttl, Duration::from_secs(30));
+        let row = &catalog[model];
+        let spec = resolve_route_spec(None, Some(&row.reported), model);
+        let projected = project(model, &[spec], row.native.as_ref());
+        for (field, value) in native.as_object().unwrap() {
+            assert_eq!(&projected[field], value, "{field}");
+        }
+    }
 
     #[test]
     fn publishes_only_capabilities_shared_by_every_route() {

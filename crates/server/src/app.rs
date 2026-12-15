@@ -274,6 +274,9 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
     let weight_cache = state.weight_cache.clone();
 
     let gateway_state = GatewayState {
+        response_key: Arc::new(think_watch_common::crypto::parse_encryption_key(
+            &state.config.encryption_key,
+        )?),
         hosted_web: state.hosted_web.clone(),
         router: state.gateway_router.clone(),
         // Share the hot-swappable guards with the gateway state.
@@ -318,6 +321,13 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
             "/v1/responses",
             post(gateway_proxy::proxy_responses).get(gateway_proxy::proxy_responses_ws),
         )
+        .route("/v1/responses/{id}", get(gateway_proxy::retrieve_response))
+        .route(
+            "/v1/responses/{id}/cancel",
+            post(gateway_proxy::cancel_response),
+        )
+        .route("/v1/files", post(gateway_proxy::upload_file))
+        .route("/v1/files/{id}", delete(gateway_proxy::delete_file))
         .route("/v1/models", get(gateway_proxy::list_models_handler))
         .route(
             "/codex/models",
@@ -457,7 +467,12 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
         CorsLayer::new()
             .allow_origin(origins)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::ACCEPT,
+                header::HeaderName::from_static("x-thinkwatch-model"),
+            ])
             .allow_credentials(true)
     };
 
