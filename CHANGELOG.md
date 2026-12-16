@@ -11,6 +11,13 @@ target.
 
 ## [Unreleased]
 
+## [4.8.1] — 2026-12-16
+
+### Fixed
+
+- The gateway now protects more literal credentials in repeated headers, name/value records, typed assignments and commands inside tool calls. It keeps recognizable code symbols, settings lookups and labeled file checksums readable. Saved credentials remain protected in these contexts.
+- The console explains the updated redaction rules. Existing rules and exceptions continue to apply. This release uses ThinkWatch Core `v0.105.1` and requires no database migration.
+
 ## [4.8.0] — 2026-12-16
 
 ### Added
@@ -3094,7 +3101,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.1...HEAD
+[4.8.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.0...v4.8.1
 [4.8.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.6.4...v4.7.0
 [4.1.2]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.1.1...v4.1.2

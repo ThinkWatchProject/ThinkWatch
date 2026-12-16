@@ -102,7 +102,7 @@
       },
       "crypto-address": {
         "name": "區塊鏈賬戶／擴充套件公鑰",
-        "about": "EVM 十六進位制地址，經校驗的 Bitcoin／TRON／XRP／Stellar 地址、Bitcoin 隔離見證地址和 BIP32／SLIP-0132 擴充套件公鑰；也覆蓋 Solana 等無校驗和的 32 位元組 Base58 賬戶格式"
+        "about": "EVM 十六進位制地址，經校驗的 Bitcoin／TRON／XRP／Stellar 地址、Bitcoin 隔離見證地址和 BIP32／SLIP-0132 擴充套件公鑰；也覆蓋 Solana 等無校驗和的 32 位元組 Base58 賬戶格式。比對這類帳戶時會略過可識別的函式名稱和測試名稱。"
       },
       "crypto-extended-key": {
         "name": "擴充套件私鑰",
@@ -110,7 +110,7 @@
       },
       "crypto-hex-key": {
         "name": "裸錢包私鑰／32 位元組雜湊",
-        "about": "64 位十六進位制串，可帶 `0x` 字首；覆蓋 EVM、TRON 裸私鑰以及格式無法區分的交易雜湊和摘要"
+        "about": "64 位十六進位字串，可帶 `0x` 前綴。涵蓋 EVM 和 TRON 原始私鑰、交易雜湊和未標明用途的摘要。保留可識別且不帶 `0x` 的工程校驗碼。"
       },
       "crypto-keystore": {
         "name": "錢包金鑰庫／密文",
@@ -169,7 +169,7 @@
       },
       "exchange-credential": {
         "name": "交易 API／簽名鑑權憑證",
-        "about": "SDK／配置欄位或交易請求頭中的 API key、secret、passphrase、簽名 Memo、OTP 和鑑權簽名；覆蓋 Binance、OKX、Bybit、Coinbase、Kraken、KuCoin、Bitget、Gate、MEXC、Gemini、Bitfinex、HTX、BitMart、Phemex、Bitstamp、Polymarket 和 predict.fun；只換值"
+        "about": "SDK／配置欄位或交易請求頭中的 API key、secret、passphrase、簽名 Memo、OTP 和鑑權簽名；覆蓋 Binance、OKX、Bybit、Coinbase、Kraken、KuCoin、Bitget、Gate、MEXC、Gemini、Bitfinex、HTX、BitMart、Phemex、Bitstamp、Polymarket 和 predict.fun。支援成對傳入的請求標頭，以及名稱和值分開儲存的記錄。只替換憑證值。"
       },
       "fireworks-key": {
         "name": "Fireworks AI API 金鑰"
@@ -438,7 +438,7 @@
       },
       "uuid": {
         "name": "UUID／緊湊識別符號",
-        "about": "帶連字元的 UUID 和 32 位十六進位制串，不區分大小寫、不限制版本，包括訂單號和追蹤 ID；同形狀的緊湊雜湊也替換"
+        "about": "帶連字號的 UUID 和 32 位十六進位字串，包括訂單編號和追蹤 ID。可識別的專案、工作和工具呼叫 ID、本機檔案路徑及標明用途的 MD5 校驗碼會保留。"
       },
       "vault-token": {
         "name": "HashiCorp Vault 令牌"
