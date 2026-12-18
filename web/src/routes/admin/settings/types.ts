@@ -77,6 +77,41 @@ export interface AuditConfig {
   connected: boolean;
 }
 
+export const AUDIT_LOG_TYPES = ['audit', 'gateway', 'mcp', 'access', 'app'] as const;
+export type AuditLogType = (typeof AUDIT_LOG_TYPES)[number];
+
+export interface AuditCategorySetting {
+  enabled: boolean;
+  sample_rate: number;
+}
+
+export type AuditCategorySettings = Record<AuditLogType, AuditCategorySetting>;
+
+export const DEFAULT_AUDIT_CATEGORY_SETTINGS: AuditCategorySettings = {
+  audit: { enabled: true, sample_rate: 1 },
+  gateway: { enabled: true, sample_rate: 1 },
+  mcp: { enabled: true, sample_rate: 1 },
+  access: { enabled: true, sample_rate: 1 },
+  app: { enabled: true, sample_rate: 1 },
+};
+
+export function parseAuditCategorySettings(value: unknown): AuditCategorySettings {
+  const result = { ...DEFAULT_AUDIT_CATEGORY_SETTINGS };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return result;
+  const raw = value as Record<string, unknown>;
+  for (const type of AUDIT_LOG_TYPES) {
+    const category = raw[type];
+    if (!category || typeof category !== 'object' || Array.isArray(category)) continue;
+    const item = category as Record<string, unknown>;
+    const rate = Number(item.sample_rate);
+    result[type] = {
+      enabled: item.enabled !== false,
+      sample_rate: Number.isFinite(rate) ? Math.min(1, Math.max(0, rate)) : 1,
+    };
+  }
+  return result;
+}
+
 export interface SettingEntry {
   key: string;
   value: unknown;

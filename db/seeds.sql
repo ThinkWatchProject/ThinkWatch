@@ -64,7 +64,9 @@ ON CONFLICT (key) DO NOTHING;
 INSERT INTO system_settings (key, value, category, description) VALUES
 ('gateway.cache_ttl_secs',       '3600',     'gateway', 'Response cache TTL in seconds'),
 ('gateway.request_timeout_secs', '120',      'gateway', 'Gateway request timeout (requires restart)'),
-('gateway.body_limit_bytes',     '10485760', 'gateway', 'Gateway max request body size (requires restart)')
+('gateway.body_limit_bytes',     '10485760', 'gateway', 'Gateway max request body size (requires restart)'),
+('gateway.provider_status_poll_enabled', 'true', 'gateway', 'Refresh provider balances and subscription quotas in the background'),
+('gateway.provider_status_poll_interval_secs', '900', 'gateway', 'Background provider status refresh interval in seconds')
 ON CONFLICT (key) DO NOTHING;
 
 -- Console
@@ -100,7 +102,9 @@ INSERT INTO system_settings (key, value, category, description) VALUES
 ('audit.batch_size',          '50',    'audit', 'Quickwit batch flush size'),
 ('audit.flush_interval_secs', '2',     'audit', 'Quickwit batch flush interval in seconds'),
 ('audit.channel_capacity',    '10000', 'audit', 'Audit log channel buffer capacity'),
-('audit.sample_rate',         '1.0',   'audit', 'Fraction of audit events to keep (0.0-1.0). Lower on high-volume deployments to spare ClickHouse; sampled-out entries increment audit_log_sampled_out_total.')
+('audit.sample_rate',         '1.0',   'audit', 'Legacy global fraction of audit events to keep (0.0-1.0); category settings take precedence.'),
+('audit.enabled',             'true',  'audit', 'Global switch for persisting and forwarding enterprise logs'),
+('audit.category_settings',   '{"audit":{"enabled":true,"sample_rate":1.0},"gateway":{"enabled":true,"sample_rate":1.0},"mcp":{"enabled":true,"sample_rate":1.0},"access":{"enabled":true,"sample_rate":1.0},"app":{"enabled":true,"sample_rate":1.0}}', 'audit', 'Per-log-category enable switches and sampling rates')
 ON CONFLICT (key) DO NOTHING;
 
 -- API Keys

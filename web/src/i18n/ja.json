@@ -543,8 +543,6 @@
     "live": "ライブ",
     "reconnecting": "再接続中",
     "providerHealth": "プロバイダー稼働状況",
-    "providerQuotaEyebrow": "アップストリーム残高・クォータ",
-    "manageProviders": "プロバイダーを管理",
     "degraded": "低下",
     "down": "停止",
     "noTraffic": "対象期間にトラフィックがありません",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "接続と認証",
     "networkLimits": "ネットワークと制限",
-    "recheckModels": "モデルの利用可否を再確認",
     "recheckDone": "{{checked}} 件中 {{available}} 件のモデルが利用可能です",
     "recheckUnavailable": "{{count}} 件はこのプロバイダーで提供されていません：{{models}}",
     "title": "プロバイダー",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "サブスクリプションクォータを取得",
     "quotaUnavailable": "利用可能なサブスクリプションクォータはありません。",
     "quotaResets": "リセット：{{date}}",
+    "quotaRefreshIn": "{{time}}後に更新",
     "resetCredits": {
       "title": "クォータリセットクレジット",
       "available": "{{count}} 件利用可能",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "アカウントとクォータ",
       "needsLogin": "再サインインが必要",
-      "refresh": "残高またはサブスクリプションクォータを更新",
-      "refreshed": "残高とクォータを更新しました",
-      "noQuotaOrBalance": "対応する残高・クォータ API が検出されませんでした（編集画面で残高取得元を指定できます）",
       "balanceReadFailed": "残高取得失敗"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "カスタム"
     },
     "addProvider": "プロバイダーを追加",
-    "importModels": "このプロバイダーからモデルをインポート",
     "displayName": "表示名",
     "searchProviders": "プロバイダーを検索",
     "baseUrl": "ベース URL",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "残高を取得できません: {{secs}} 秒以内に応答がありませんでした。",
       "gw_balance_connect": "残高を取得できません: アップストリームに接続できません。",
       "gw_balance_request_failed": "残高を取得できません: {{detail}}"
+    },
+    "actions": {
+      "more": "その他の操作",
+      "probe": "診断",
+      "import": "モデルをインポート",
+      "recheck": "モデルを再確認"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "非アクティブタイムアウト（日）",
     "rotationPeriod": "ローテーション周期（日）",
     "gracePeriod": "猶予期間（時間）",
+    "logging": {
+      "title": "企業ログ制御",
+      "hint": "企業ログ全体を制御し、カテゴリごとに記録の有効化とサンプリング率を設定します。",
+      "enabled": "企業ログを有効化",
+      "category": "ログカテゴリ",
+      "recording": "記録",
+      "sampleRate": "サンプリング率",
+      "sampleHint": "100% はすべて記録します。全体スイッチを有効にしたまま、カテゴリを 0% にするとそのカテゴリの記録を停止できます。",
+      "categoryToggle": "{{category}}の記録を切り替え",
+      "sampleRateFor": "{{category}}のサンプリング率",
+      "categories": {
+        "audit": "監査ログ",
+        "gateway": "ゲートウェイログ",
+        "mcp": "MCP ログ",
+        "access": "アクセスログ",
+        "app": "アプリケーションログ"
+      },
+      "categoryHints": {
+        "audit": "ログイン、設定、キー、ロール変更などユーザーに帰属するイベント。",
+        "gateway": "AI API リクエスト、モデル、トークン、コスト、遅延。",
+        "mcp": "MCP ツール呼び出し、サーバー、所要時間、ステータス。",
+        "access": "Gateway と Console ポートへの HTTP リクエスト。",
+        "app": "レベル、モジュール、メッセージを含む実行時トレース。"
+      }
+    },
     "retention": {
       "title": "データ保持期間",
       "intro": "自動削除されるまでのログ保持日数です。すべてのログは ClickHouse に格納され、ClickHouse の TTL によって自動的にクリーンアップされます。保存すると新しい TTL が対象テーブルに即座に適用され、期間外の古いデータはバックグラウンドで削除されます。",

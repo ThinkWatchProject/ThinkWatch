@@ -543,8 +543,6 @@
     "live": "en vivo",
     "reconnecting": "reconectando",
     "providerHealth": "Salud de proveedores",
-    "providerQuotaEyebrow": "Saldos y cuotas upstream",
-    "manageProviders": "Administrar proveedores",
     "degraded": "Degradado",
     "down": "Caído",
     "noTraffic": "Sin tráfico en la ventana",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "Conexión y autenticación",
     "networkLimits": "Red y límites",
-    "recheckModels": "Volver a comprobar disponibilidad de modelos",
     "recheckDone": "{{available}} de {{checked}} modelos disponibles",
     "recheckUnavailable": "{{count}} no son ofrecidos por este proveedor: {{models}}",
     "title": "Proveedores",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "Consultar cuota de suscripción",
     "quotaUnavailable": "No hay cuota de suscripción disponible.",
     "quotaResets": "Se restablece el {{date}}",
+    "quotaRefreshIn": "Se actualiza en {{time}}",
     "resetCredits": {
       "title": "Créditos de restablecimiento de cuota",
       "available": "{{count}} disponibles",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "Cuenta y cuota",
       "needsLogin": "Requiere inicio de sesión",
-      "refresh": "Actualizar saldo o cuota de suscripción",
-      "refreshed": "Saldo y cuota actualizados",
-      "noQuotaOrBalance": "No se detectó un endpoint compatible de saldo o cuota para este proveedor (puedes especificar el origen en Editar)",
       "balanceReadFailed": "Error de saldo"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "Personalizado"
     },
     "addProvider": "Agregar proveedor",
-    "importModels": "Importar modelos de este proveedor",
     "displayName": "Nombre para mostrar",
     "searchProviders": "Buscar proveedores",
     "baseUrl": "URL base",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "No se pudo leer el saldo: sin respuesta en {{secs}} segundos.",
       "gw_balance_connect": "No se pudo leer el saldo: no se pudo conectar al proveedor.",
       "gw_balance_request_failed": "No se pudo leer el saldo: {{detail}}"
+    },
+    "actions": {
+      "more": "Más acciones",
+      "probe": "Diagnosticar",
+      "import": "Importar modelos",
+      "recheck": "Revisar modelos"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "Tiempo de inactividad (días)",
     "rotationPeriod": "Período de rotación (días)",
     "gracePeriod": "Período de gracia (horas)",
+    "logging": {
+      "title": "Controles de registros empresariales",
+      "hint": "Controla todos los registros empresariales y configura por separado qué categorías se guardan y su tasa de muestreo.",
+      "enabled": "Activar registros empresariales",
+      "category": "Categoría de registro",
+      "recording": "Registrar",
+      "sampleRate": "Tasa de muestreo",
+      "sampleHint": "100% conserva todas las entradas. Usa 0% para desactivar una categoría con el interruptor global activo.",
+      "categoryToggle": "Alternar registros de {{category}}",
+      "sampleRateFor": "Tasa de muestreo de {{category}}",
+      "categories": {
+        "audit": "Registros de auditoría",
+        "gateway": "Registros de gateway",
+        "mcp": "Registros MCP",
+        "access": "Registros de acceso",
+        "app": "Registros de aplicación"
+      },
+      "categoryHints": {
+        "audit": "Eventos atribuibles a usuarios, como inicios de sesión, ajustes, claves y roles.",
+        "gateway": "Solicitudes de API de IA, modelos, tokens, costes y latencia.",
+        "mcp": "Llamadas a herramientas MCP, servidores, duración y estado.",
+        "access": "Solicitudes HTTP a los puertos Gateway y Console.",
+        "app": "Eventos de ejecución con nivel, módulo y mensaje."
+      }
+    },
     "retention": {
       "title": "Retención de datos",
       "intro": "Cuánto tiempo se conservan los registros antes de su eliminación automática. Todos los tipos de registros viven en ClickHouse y se depuran mediante el TTL de ClickHouse. Al guardar, el nuevo TTL se aplica de inmediato a la tabla correspondiente y los datos antiguos fuera de la nueva ventana se purgan en segundo plano.",

@@ -12,7 +12,6 @@ import {
   ProviderFilterTabs,
   ProviderHealthPanel,
 } from '@/components/dashboard/provider-health-panel';
-import { ProviderQuotaStrip } from '@/components/dashboard/provider-quota-panel';
 import { Section } from '@/components/dashboard/section';
 import {
   CostCard,
@@ -320,8 +319,6 @@ export function DashboardPage() {
           }}
         />
       </Section>
-
-      <ProviderQuotaStrip />
 
       {/* Bottom region — flex-1 fills the rest of the viewport. The inner
           panels use `min-h-0 flex-1` + internal `overflow-y-auto` so they
