@@ -24,7 +24,12 @@ import { api, apiPatch } from '@/lib/api';
 // live in the `settings/` sibling directory.
 import {
   type AuditConfig,
+  AUDIT_LOG_TYPES,
+  DEFAULT_AUDIT_CATEGORY_SETTINGS,
   getSettingValue,
+  parseAuditCategorySettings,
+  type AuditCategorySettings,
+  type AuditLogType,
   num,
   type SettingEntry,
   str,
@@ -121,6 +126,10 @@ export function SettingsPage() {
   const [inactivityTimeout, setInactivityTimeout] = useState(0);
   const [rotationPeriod, setRotationPeriod] = useState(0);
   const [gracePeriod, setGracePeriod] = useState(24);
+  // Enterprise log controls
+  const [auditLoggingEnabled, setAuditLoggingEnabled] = useState(true);
+  const [auditCategorySettings, setAuditCategorySettings] = useState<AuditCategorySettings>(DEFAULT_AUDIT_CATEGORY_SETTINGS);
+
   // Data retention
   const [auditRetention, setAuditRetention] = useState(90);
   const [gatewayRetention, setGatewayRetention] = useState(90);
@@ -179,6 +188,9 @@ export function SettingsPage() {
     setInactivityTimeout(num(getSettingValue(data, 'api_keys', 'inactivity_timeout_days'), 0));
     setRotationPeriod(num(getSettingValue(data, 'api_keys', 'rotation_period_days'), 0));
     setGracePeriod(num(getSettingValue(data, 'api_keys', 'rotation_grace_period_hours'), 24));
+
+    setAuditLoggingEnabled(getSettingValue(data, 'audit', 'enabled') !== false);
+    setAuditCategorySettings(parseAuditCategorySettings(getSettingValue(data, 'audit', 'category_settings')));
 
     setAuditRetention(num(getSettingValue(data, 'data', 'retention_days_audit'), 90));
     setGatewayRetention(num(getSettingValue(data, 'data', 'retention_days_gateway'), 90));
@@ -271,6 +283,10 @@ export function SettingsPage() {
   const inactivityTimeoutSave = useFieldAutosave({ value: inactivityTimeout, isLoaded, persist: (v) => patchOne('api_keys.inactivity_timeout_days', v) });
   const rotationPeriodSave = useFieldAutosave({ value: rotationPeriod, isLoaded, persist: (v) => patchOne('api_keys.rotation_period_days', v) });
   const gracePeriodSave = useFieldAutosave({ value: gracePeriod, isLoaded, persist: (v) => patchOne('api_keys.rotation_grace_period_hours', v) });
+  // Enterprise log controls
+  const auditLoggingEnabledSave = useFieldAutosave({ value: auditLoggingEnabled, isLoaded, persist: (v) => patchOne('audit.enabled', v), debounceMs: 0 });
+  const auditCategorySettingsSave = useFieldAutosave({ value: auditCategorySettings, isLoaded, persist: (v) => patchOne('audit.category_settings', v), debounceMs: 0 });
+
   // Data retention
   const auditRetentionSave = useFieldAutosave({ value: auditRetention, isLoaded, persist: (v) => patchOne('data.retention_days_audit', v) });
   const gatewayRetentionSave = useFieldAutosave({ value: gatewayRetention, isLoaded, persist: (v) => patchOne('data.retention_days_gateway', v) });
@@ -287,6 +303,21 @@ export function SettingsPage() {
   const perfDashboardWsTickSave = useFieldAutosave({ value: perfDashboardWsTickSecs, isLoaded, persist: (v) => patchOne('perf.dashboard_ws_tick_secs', v) });
   const perfDashboardWsMaxPerUserSave = useFieldAutosave({ value: perfDashboardWsMaxPerUser, isLoaded, persist: (v) => patchOne('perf.dashboard_ws_max_per_user', v) });
 
+
+  const updateAuditCategory = (type: AuditLogType, update: Partial<AuditCategorySettings[AuditLogType]>) => {
+    setAuditCategorySettings((current) => ({
+      ...current,
+      [type]: { ...current[type], ...update },
+    }));
+  };
+
+  const auditCategoryLabelKey: Record<AuditLogType, string> = {
+    audit: 'settings.logging.categories.audit',
+    gateway: 'settings.logging.categories.gateway',
+    mcp: 'settings.logging.categories.mcp',
+    access: 'settings.logging.categories.access',
+    app: 'settings.logging.categories.app',
+  };
 
   // ---------------------------------------------------------------------------
   // Render
@@ -928,6 +959,76 @@ export function SettingsPage() {
         {/* ---------------------------------------------------------------- */}
         <TabsContent value="audit">
           <div className="space-y-6">
+            {/* Global log switch + per-category policy */}
+            <Card>
+              <CardHeader>
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <CardTitle className="text-base">{t('settings.logging.title')}</CardTitle>
+                    <p className="text-xs text-muted-foreground mt-1 max-w-2xl">
+                      {t('settings.logging.hint')}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <SaveIndicator state={auditLoggingEnabledSave.state} error={auditLoggingEnabledSave.error} />
+                    <Switch
+                      checked={auditLoggingEnabled}
+                      onCheckedChange={setAuditLoggingEnabled}
+                      aria-label={t('settings.logging.enabled')}
+                    />
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <div className="rounded-md border divide-y">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto_8rem] items-center gap-4 px-4 py-3 text-xs font-medium text-muted-foreground">
+                    <span>{t('settings.logging.category')}</span>
+                    <span>{t('settings.logging.recording')}</span>
+                    <span>{t('settings.logging.sampleRate')}</span>
+                  </div>
+                  {AUDIT_LOG_TYPES.map((type) => {
+                    const category = auditCategorySettings[type];
+                    return (
+                      <div key={type} className="grid grid-cols-[minmax(0,1fr)_auto_8rem] items-center gap-4 px-4 py-3">
+                        <div className="min-w-0">
+                          <Label className="text-sm">{t(auditCategoryLabelKey[type])}</Label>
+                          <p className="text-xs text-muted-foreground mt-0.5">
+                            {t(`settings.logging.categoryHints.${type}`)}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={category.enabled}
+                          disabled={!auditLoggingEnabled}
+                          onCheckedChange={(enabled) => updateAuditCategory(type, { enabled })}
+                          aria-label={t('settings.logging.categoryToggle', { category: t(auditCategoryLabelKey[type]) })}
+                        />
+                        <div className="relative">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={Math.round(category.sample_rate * 100)}
+                            disabled={!auditLoggingEnabled || !category.enabled}
+                            onChange={(event) => {
+                              const value = Math.min(100, Math.max(0, Number(event.target.value) || 0));
+                              updateAuditCategory(type, { sample_rate: value / 100 });
+                            }}
+                            aria-label={t('settings.logging.sampleRateFor', { category: t(auditCategoryLabelKey[type]) })}
+                          />
+                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+                  <SaveIndicator state={auditCategorySettingsSave.state} error={auditCategorySettingsSave.error} />
+                  <span>{t('settings.logging.sampleHint')}</span>
+                </div>
+              </CardContent>
+            </Card>
+
             {/* ClickHouse status — read-only */}
             <Card>
               <CardHeader>

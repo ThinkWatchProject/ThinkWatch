@@ -543,8 +543,6 @@
     "live": "live",
     "reconnecting": "reconnecting",
     "providerHealth": "Provider health",
-    "providerQuotaEyebrow": "Upstream balances & quotas",
-    "manageProviders": "Manage providers",
     "degraded": "Degraded",
     "down": "Down",
     "noTraffic": "No traffic in window",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "Connection and authentication",
     "networkLimits": "Network and limits",
-    "recheckModels": "Re-check model availability",
     "recheckDone": "{{available}} of {{checked}} models available",
     "recheckUnavailable": "{{count}} not served by this provider: {{models}}",
     "title": "Providers",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "Read subscription quota",
     "quotaUnavailable": "No subscription quota is available.",
     "quotaResets": "Resets {{date}}",
+    "quotaRefreshIn": "Refreshes in {{time}}",
     "resetCredits": {
       "title": "Quota reset credits",
       "available": "{{count}} available",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "Account & quota",
       "needsLogin": "Sign-in required",
-      "refresh": "Refresh balance or subscription quota",
-      "refreshed": "Balance and quota refreshed",
-      "noQuotaOrBalance": "No supported balance or quota endpoint detected for this provider (you can specify a balance source in Edit)",
       "balanceReadFailed": "Balance unavailable"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "Custom"
     },
     "addProvider": "Add Provider",
-    "importModels": "Import models from this provider",
     "displayName": "Display Name",
     "searchProviders": "Search providers",
     "baseUrl": "Base URL",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "Could not read balance: no response within {{secs}} seconds.",
       "gw_balance_connect": "Could not read balance: the upstream could not be reached.",
       "gw_balance_request_failed": "Could not read balance: {{detail}}"
+    },
+    "actions": {
+      "more": "More actions",
+      "probe": "Diagnose",
+      "import": "Import models",
+      "recheck": "Recheck models"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "Inactivity Timeout (days)",
     "rotationPeriod": "Rotation Period (days)",
     "gracePeriod": "Grace Period (hours)",
+    "logging": {
+      "title": "Enterprise log controls",
+      "hint": "Control all enterprise logs globally, then enable individual categories and choose a sampling rate for each one.",
+      "enabled": "Enable enterprise logging",
+      "category": "Log category",
+      "recording": "Record",
+      "sampleRate": "Sample rate",
+      "sampleHint": "100% keeps every entry. Set 0% to disable recording for a category while leaving the global switch on.",
+      "categoryToggle": "Toggle {{category}} recording",
+      "sampleRateFor": "Sampling rate for {{category}}",
+      "categories": {
+        "audit": "Audit logs",
+        "gateway": "Gateway logs",
+        "mcp": "MCP logs",
+        "access": "Access logs",
+        "app": "Application logs"
+      },
+      "categoryHints": {
+        "audit": "User-attributable events such as sign-ins, settings, keys and roles.",
+        "gateway": "AI API requests, models, tokens, costs and latency.",
+        "mcp": "MCP tool calls, servers, duration and status.",
+        "access": "HTTP requests to the Gateway and Console ports.",
+        "app": "Runtime tracing events with level, target and message."
+      }
+    },
     "retention": {
       "title": "Data Retention",
       "intro": "How long to keep records before automatic deletion. Every log type lives in ClickHouse and is cleaned up by ClickHouse TTL. Saving applies the new TTL to the corresponding table immediately — old data outside the new window is purged in the background.",

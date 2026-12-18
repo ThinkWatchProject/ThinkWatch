@@ -11,6 +11,26 @@ target.
 
 ## [Unreleased]
 
+## [4.9.0] — 2026-12-18
+
+### Added
+
+- **Enterprise log controls.** Added a global audit/log switch, independent enablement for audit, gateway, MCP, access and application logs, and per-category sampling rates with hot reload across replicas.
+- **Provider status automation.** Provider balances and subscription quotas refresh in the background and are served from the status snapshot API; the console refreshes the snapshot view automatically.
+- **Provider console workflow.** Simplified provider rows, compacted typography, removed the base URL column, clarified ChatGPT Pro 100/200/500 labels, added quota-window refresh countdowns, and moved low-frequency actions into a concise menu.
+- **Development demo mode.** Added a development-only Provider demo dataset and auth/API adapter for fast frontend iteration without a running backend or database.
+
+### Changed
+
+- **Provider actions.** Manual balance refresh was removed from each row; diagnosis, model import, model recheck and deletion are grouped under the actions menu.
+- **Console localization.** Updated the six supported locales for the logging controls and compact Provider actions.
+
+### Upgrade
+
+- Existing installations should apply `db/release_migrations/2026-12-18_add_audit_log_controls.sql` before using the new audit controls.
+- Provider status polling is enabled by default at a 15-minute interval and can be disabled with `gateway.provider_status_poll_enabled`.
+
+
 ## [4.8.1] — 2026-12-16
 
 ### Fixed

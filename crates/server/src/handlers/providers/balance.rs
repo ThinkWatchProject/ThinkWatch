@@ -474,7 +474,7 @@ pub async fn refresh_provider_status(
     }))
 }
 
-/// 启动后台可选巡检循环：默认关闭；在系统设置开启 `gateway.provider_status_poll_enabled` 后，
+/// 启动后台巡检循环：默认开启；在系统设置关闭 `gateway.provider_status_poll_enabled` 后，
 /// 多副本通过 Redis 分布式锁互斥，每隔 `gateway.provider_status_poll_interval_secs`（默认 15 分钟）
 /// 错峰限速刷新活跃提供商的余额与订阅额度缓存。
 pub fn spawn_provider_status_loop(state: AppState) {
@@ -488,7 +488,7 @@ pub fn spawn_provider_status_loop(state: AppState) {
                 .get(SETTING_POLL_ENABLED)
                 .await
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(true);
             if !enabled {
                 continue;
             }

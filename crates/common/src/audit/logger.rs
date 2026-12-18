@@ -16,7 +16,7 @@ use super::forwarders::{
     send_webhook,
 };
 use super::outbox::{drain_once, webhook_outbox_drain_loop};
-use super::types::AuditEntry;
+use super::types::{AuditEntry, LogType};
 use crate::models::LogForwarder;
 use crate::tasks::supervise_restart;
 
@@ -45,16 +45,56 @@ impl Default for AuditConfig {
 
 /// Async audit log dispatcher. Receives entries via a bounded channel,
 /// writes to ClickHouse + DB-configured forwarders (syslog, kafka, webhook).
+struct AuditPolicy {
+    enabled: std::sync::atomic::AtomicBool,
+    category_enabled: [std::sync::atomic::AtomicBool; 5],
+    sample_rate_bps: [std::sync::atomic::AtomicU32; 5],
+}
+
+impl Default for AuditPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            category_enabled: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(true)),
+            sample_rate_bps: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(10_000)),
+        }
+    }
+}
+
+impl AuditPolicy {
+    fn index(log_type: LogType) -> usize {
+        match log_type {
+            LogType::Audit => 0,
+            LogType::Gateway => 1,
+            LogType::Mcp => 2,
+            LogType::Access => 3,
+            LogType::App => 4,
+        }
+    }
+
+    fn apply(&self, config: crate::dynamic_config::AuditPolicyConfig) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.enabled.store(config.enabled, Relaxed);
+        for log_type in crate::dynamic_config::AUDIT_LOG_TYPES {
+            let index = Self::index(log_type);
+            let category = config.category(log_type);
+            self.category_enabled[index].store(category.enabled, Relaxed);
+            self.sample_rate_bps[index].store(
+                (category.sample_rate.clamp(0.0, 1.0) * 10_000.0).round() as u32,
+                Relaxed,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuditLogger {
     tx: mpsc::Sender<AuditEntry>,
     db: Option<PgPool>,
     registry: ForwarderRegistry,
-    /// Sample rate in 1/10000ths (0 = drop everything, 10000 = keep
-    /// everything). Stored as a `u32` so reads are lock-free on the
-    /// hot logging path; written by the dynamic-config subscriber
-    /// when `audit.sample_rate` changes.
-    sample_rate_bps: Arc<std::sync::atomic::AtomicU32>,
+    /// Global/category switches and sampling rates. Atomics keep the hot log
+    /// path non-blocking while settings are reloaded from Postgres/Redis.
+    policy: Arc<AuditPolicy>,
 }
 
 /// Bounded audit channel capacity.
@@ -101,7 +141,7 @@ impl AuditLogger {
             tx,
             db: None,
             registry: Arc::new(Registry::new()),
-            sample_rate_bps: Arc::new(std::sync::atomic::AtomicU32::new(10_000)),
+            policy: Arc::new(AuditPolicy::default()),
         }
     }
 
@@ -136,7 +176,7 @@ impl AuditLogger {
     ) -> Self {
         let (tx, rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
         let registry: ForwarderRegistry = Arc::new(Registry::new());
-        let sample_rate_bps = Arc::new(std::sync::atomic::AtomicU32::new(10_000));
+        let policy = Arc::new(AuditPolicy::default());
 
         // Populate the forwarder registry BEFORE the worker starts
         // consuming audit entries. Without this, an audit log sent in
@@ -148,33 +188,22 @@ impl AuditLogger {
             reload_forwarders(pool, &registry).await;
         }
 
-        // Pick up the persisted sample rate once before the worker
-        // sees any traffic, then poll periodically. The dynamic_config
-        // subscriber on Redis already keeps the in-memory cache fresh,
-        // so polling every 30s costs nothing more than an Arc clone.
+        // Pick up the persisted global/category policy once before the
+        // worker sees traffic, then poll periodically as a safety net. The
+        // server's Redis config subscriber also calls `refresh_policy`, so
+        // normal edits take effect immediately on every replica.
         if let Some(dc) = dynamic_config.as_ref() {
-            let initial = dc.audit_sample_rate().await;
-            sample_rate_bps.store(
-                (initial.clamp(0.0, 1.0) * 10_000.0).round() as u32,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            policy.apply(dc.audit_policy().await);
             let dc = dc.clone();
-            let bps = sample_rate_bps.clone();
-            // Sample-rate poller — survives panics so a misbehaving
-            // dynamic_config call can't silently freeze the audit
-            // sampling rate at its last value.
-            supervise_restart("audit_sample_rate_poller", move || {
+            let policy = policy.clone();
+            supervise_restart("audit_policy_poller", move || {
                 let dc = dc.clone();
-                let bps = bps.clone();
+                let policy = policy.clone();
                 async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
                     loop {
                         interval.tick().await;
-                        let rate = dc.audit_sample_rate().await;
-                        bps.store(
-                            (rate.clamp(0.0, 1.0) * 10_000.0).round() as u32,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        policy.apply(dc.audit_policy().await);
                     }
                 }
             });
@@ -281,32 +310,47 @@ impl AuditLogger {
             tx,
             db,
             registry,
-            sample_rate_bps,
+            policy,
         }
     }
 
-    /// Update the audit sample rate (0.0..=1.0). Lower values drop a
-    /// proportional fraction of entries at `log()` time before the
-    /// channel send, so a high-volume deployment can spare CH without
-    /// also starving the forwarder queue. Called by the dynamic-config
-    /// subscriber on startup and on every `audit.sample_rate` update.
+    /// Refresh the global/category switches and sampling rates after a
+    /// dynamic-config reload. The operation is lock-free for producers.
+    pub async fn refresh_policy(&self, dynamic_config: &crate::dynamic_config::DynamicConfig) {
+        self.policy.apply(dynamic_config.audit_policy().await);
+    }
+
+    /// Update every category's sampling rate (kept for callers that used the
+    /// legacy global knob). New code should use the category policy.
     pub fn set_sample_rate(&self, rate: f64) {
-        let clamped = rate.clamp(0.0, 1.0);
-        let bps = (clamped * 10_000.0).round() as u32;
-        self.sample_rate_bps
-            .store(bps, std::sync::atomic::Ordering::Relaxed);
+        let bps = (rate.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+        for sample_rate in &self.policy.sample_rate_bps {
+            sample_rate.store(bps, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn log(&self, mut entry: AuditEntry) {
-        // Sampling: consult the atomic rate and skip the entry when a
-        // uniform draw falls outside the keep window. A full keep
-        // (10000) short-circuits the RNG so the hot path pays nothing
-        // until an operator actually dials sampling down.
-        let bps = self
-            .sample_rate_bps
-            .load(std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        let category = entry.log_type;
+        if !self.policy.enabled.load(Relaxed) {
+            metrics::counter!("audit_log_disabled_total", "reason" => "global").increment(1);
+            return;
+        }
+        let index = AuditPolicy::index(category);
+        if !self.policy.category_enabled[index].load(Relaxed) {
+            metrics::counter!("audit_log_disabled_total", "reason" => category.as_str())
+                .increment(1);
+            return;
+        }
+
+        // Sampling: consult the category-specific rate and skip the entry
+        // when a uniform draw falls outside the keep window. A full keep
+        // (10000) short-circuits the RNG so the hot path pays nothing until
+        // an operator actually dials sampling down.
+        let bps = self.policy.sample_rate_bps[index].load(Relaxed);
         if bps < 10_000 && rand::random_range(0..10_000) >= bps {
-            metrics::counter!("audit_log_sampled_out_total").increment(1);
+            metrics::counter!("audit_log_sampled_out_total", "category" => category.as_str())
+                .increment(1);
             return;
         }
         if !entry.reserve_memory(crate::resources::audit_budget()) {

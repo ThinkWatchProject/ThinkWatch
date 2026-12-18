@@ -543,8 +543,6 @@
     "live": "即時",
     "reconnecting": "重新連線中",
     "providerHealth": "上游健康狀態",
-    "providerQuotaEyebrow": "上游餘額與訂閱額度",
-    "manageProviders": "管理供應商",
     "degraded": "效能降級",
     "down": "離線",
     "noTraffic": "視窗內無流量",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "連線與驗證",
     "networkLimits": "網路與限額",
-    "recheckModels": "重新檢測模型可用性",
     "recheckDone": "{{checked}} 個模型中 {{available}} 個可用",
     "recheckUnavailable": "{{count}} 個此供應商不提供：{{models}}",
     "title": "供應商",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "讀取訂閱額度",
     "quotaUnavailable": "此帳號沒有可讀取的訂閱額度。",
     "quotaResets": "重設時間 {{date}}",
+    "quotaRefreshIn": "{{time}} 後重新整理",
     "resetCredits": {
       "title": "額度重設卡",
       "available": "可用 {{count}} 張",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "帳號與額度",
       "needsLogin": "需重新登入",
-      "refresh": "重新整理餘額或訂閱額度",
-      "refreshed": "已重新整理餘額與額度狀態",
-      "noQuotaOrBalance": "未偵測到該供應商支援的餘額或額度介面（可在編輯頁手動指定餘額來源）",
       "balanceReadFailed": "餘額讀取失敗"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "自訂"
     },
     "addProvider": "新增供應商",
-    "importModels": "從此供應商匯入模型",
     "displayName": "顯示名稱",
     "searchProviders": "搜尋供應商",
     "baseUrl": "基礎 URL",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "無法讀取餘額：{{secs}} 秒內無回應。",
       "gw_balance_connect": "無法讀取餘額：無法連線上游。",
       "gw_balance_request_failed": "無法讀取餘額：{{detail}}"
+    },
+    "actions": {
+      "more": "更多操作",
+      "probe": "診斷",
+      "import": "匯入模型",
+      "recheck": "重新檢查模型"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "閒置逾時（天）",
     "rotationPeriod": "輪替週期（天）",
     "gracePeriod": "寬限期（小時）",
+    "logging": {
+      "title": "企業日誌控制",
+      "hint": "先統一控制企業日誌，再分別開啟日誌分類，並為每類設定取樣比例。",
+      "enabled": "啟用企業日誌",
+      "category": "日誌分類",
+      "recording": "記錄",
+      "sampleRate": "取樣比例",
+      "sampleHint": "100% 表示全部記錄；設為 0% 可在保留總開關開啟的情況下停用某一分類。",
+      "categoryToggle": "切換{{category}}記錄",
+      "sampleRateFor": "{{category}}取樣比例",
+      "categories": {
+        "audit": "稽核日誌",
+        "gateway": "閘道日誌",
+        "mcp": "MCP 日誌",
+        "access": "存取日誌",
+        "app": "應用程式日誌"
+      },
+      "categoryHints": {
+        "audit": "可歸因到使用者的事件，例如登入、設定、金鑰和角色變更。",
+        "gateway": "AI API 請求、模型、Token、費用和延遲。",
+        "mcp": "MCP 工具呼叫、伺服器、耗時和狀態。",
+        "access": "Gateway 和 Console 連接埠的 HTTP 請求。",
+        "app": "包含層級、模組和訊息的執行階段追蹤。"
+      }
+    },
     "retention": {
       "title": "資料保留",
       "intro": "記錄自動刪除前的保留天數。所有日誌類型均儲存於 ClickHouse，由 ClickHouse TTL 自動清理。儲存後立即套用新的 TTL 至對應資料表，超出新視窗的舊資料將於背景清除。",

@@ -543,8 +543,6 @@
     "live": "실시간",
     "reconnecting": "재연결 중",
     "providerHealth": "공급자 상태",
-    "providerQuotaEyebrow": "업스트림 잔액 및 할당량",
-    "manageProviders": "공급자 관리",
     "degraded": "성능 저하",
     "down": "오프라인",
     "noTraffic": "해당 기간에 트래픽 없음",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "연결 및 인증",
     "networkLimits": "네트워크 및 한도",
-    "recheckModels": "모델 가용성 다시 확인",
     "recheckDone": "{{checked}}개 중 {{available}}개 모델 사용 가능",
     "recheckUnavailable": "이 공급자에서 제공하지 않는 모델 {{count}}개: {{models}}",
     "title": "공급자",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "구독 할당량 조회",
     "quotaUnavailable": "사용 가능한 구독 할당량이 없습니다.",
     "quotaResets": "{{date}} 초기화",
+    "quotaRefreshIn": "{{time}} 후 새로고침",
     "resetCredits": {
       "title": "할당량 초기화 크레딧",
       "available": "{{count}}개 사용 가능",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "계정 및 할당량",
       "needsLogin": "로그인 필요",
-      "refresh": "잔액 또는 구독 할당량 새로고침",
-      "refreshed": "잔액 및 할당량이 새로고침되었습니다",
-      "noQuotaOrBalance": "지원되는 잔액 또는 할당량 API가 감지되지 않았습니다(편집에서 잔액 소스를 직접 지정할 수 있습니다)",
       "balanceReadFailed": "잔액 조회 실패"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "사용자 지정"
     },
     "addProvider": "공급자 추가",
-    "importModels": "이 공급자에서 모델 가져오기",
     "displayName": "표시 이름",
     "searchProviders": "공급자 검색",
     "baseUrl": "기본 URL",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "잔액을 읽을 수 없습니다: {{secs}}초 내에 응답이 없습니다.",
       "gw_balance_connect": "잔액을 읽을 수 없습니다: 업스트림에 연결할 수 없습니다.",
       "gw_balance_request_failed": "잔액을 읽을 수 없습니다: {{detail}}"
+    },
+    "actions": {
+      "more": "추가 작업",
+      "probe": "진단",
+      "import": "모델 가져오기",
+      "recheck": "모델 재검사"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "비활성 만료 시간 (일)",
     "rotationPeriod": "순환 주기 (일)",
     "gracePeriod": "유예 기간 (시간)",
+    "logging": {
+      "title": "기업 로그 제어",
+      "hint": "기업 로그를 전체적으로 제어한 뒤, 로그 종류별 기록 여부와 샘플링 비율을 설정합니다.",
+      "enabled": "기업 로그 사용",
+      "category": "로그 종류",
+      "recording": "기록",
+      "sampleRate": "샘플링 비율",
+      "sampleHint": "100%는 모든 항목을 기록합니다. 전체 스위치를 켠 상태에서 0%로 설정하면 해당 종류만 기록하지 않습니다.",
+      "categoryToggle": "{{category}} 기록 전환",
+      "sampleRateFor": "{{category}} 샘플링 비율",
+      "categories": {
+        "audit": "감사 로그",
+        "gateway": "게이트웨이 로그",
+        "mcp": "MCP 로그",
+        "access": "접근 로그",
+        "app": "애플리케이션 로그"
+      },
+      "categoryHints": {
+        "audit": "로그인, 설정, 키, 역할 변경 등 사용자에게 귀속되는 이벤트입니다.",
+        "gateway": "AI API 요청, 모델, 토큰, 비용 및 지연 시간입니다.",
+        "mcp": "MCP 도구 호출, 서버, 소요 시간 및 상태입니다.",
+        "access": "Gateway 및 Console 포트의 HTTP 요청입니다.",
+        "app": "수준, 모듈 및 메시지가 포함된 런타임 추적입니다."
+      }
+    },
     "retention": {
       "title": "데이터 보존",
       "intro": "자동 삭제 전까지 기록을 보관하는 기간입니다. 모든 로그 유형은 ClickHouse에 저장되며 ClickHouse TTL에 의해 자동 정리됩니다. 저장 시 새 TTL이 해당 테이블에 즉시 적용되며 새 보존 기간을 벗어난 오래된 데이터는 백그라운드에서 삭제됩니다.",

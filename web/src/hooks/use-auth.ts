@@ -13,6 +13,7 @@ import {
 } from '@/lib/api';
 import type { BrowserSessionInfo } from '@/lib/crypto-store';
 import { UserResponseSchema, type UserResponse } from '@/lib/schemas';
+import { DEMO_USER, isDevDemoMode } from '@/lib/dev-demo';
 
 type User = UserResponse;
 
@@ -45,9 +46,12 @@ const ME_KEY = ['auth', 'me'];
  */
 function endSession(queryClient: QueryClient) {
   clearCachedPermissions();
-  queryClient.setQueryData(ME_KEY, null);
-  const me = hashKey(ME_KEY);
-  queryClient.removeQueries({ predicate: (query) => query.queryHash !== me });
+  // The auth query has a development-mode suffix so demo and live sessions
+  // never share a cache entry. Clear both variants when ending a session.
+  const authKeys = [ME_KEY, [...ME_KEY, 'live'], [...ME_KEY, 'demo']];
+  for (const key of authKeys) queryClient.setQueryData(key, null);
+  const authHashes = new Set(authKeys.map((key) => hashKey(key)));
+  queryClient.removeQueries({ predicate: (query) => !authHashes.has(query.queryHash) });
 }
 
 async function completeSsoSignIn() {
@@ -70,9 +74,10 @@ async function completeSsoSignIn() {
 
 export function useAuth() {
   const queryClient = useQueryClient();
+  const demoMode = isDevDemoMode();
 
   const { data: user = null, isPending: loading, error } = useQuery({
-    queryKey: ME_KEY,
+    queryKey: [...ME_KEY, demoMode ? 'demo' : 'live'],
     // No localStorage check anymore — the access cookie is opaque
     // from JS, so the only way to know if we're logged in is to
     // ask the server. /api/auth/me returns 401 if the cookie is
@@ -82,6 +87,10 @@ export function useAuth() {
     // No abort signal: every failure below reads as "signed out", and a
     // request cancelled because a component unmounted is not one.
     queryFn: async () => {
+      if (demoMode) {
+        setCachedPermissions([...DEMO_USER.permissions]);
+        return { ...DEMO_USER, permissions: [...DEMO_USER.permissions], denied_permissions: [] };
+      }
       await completeSsoSignIn();
       try {
         const u = await api<User>('/api/auth/me', { no401Redirect: true, schema: UserResponseSchema });
@@ -153,6 +162,10 @@ export function useAuth() {
   };
 
   const logout = useCallback(async () => {
+    if (demoMode) {
+      endSession(queryClient);
+      return;
+    }
     const { getSigningEntry, clearSigningKey } = await import('@/lib/crypto-store');
     const sessionId = (await getSigningEntry())?.session?.id;
     try {
@@ -163,7 +176,7 @@ export function useAuth() {
     await clearSigningKey(sessionId);
     broadcastLogout(sessionId);
     endSession(queryClient);
-  }, [queryClient]);
+  }, [queryClient, demoMode]);
 
   const retry = () => queryClient.refetchQueries({ queryKey: ME_KEY });
   return { user, loading, error, retry, login, logout, handleTotpEnrolled };
