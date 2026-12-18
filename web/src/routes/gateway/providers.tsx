@@ -16,11 +16,19 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Plus, Trash2, Pencil, Plug, AlertCircle, Download, RefreshCw, Gauge, Activity } from 'lucide-react';
+import { Plus, Trash2, Pencil, Plug, AlertCircle, Download, RefreshCw, Activity, MoreHorizontal } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
+import { DEMO_PROVIDERS, DEMO_STATUS, isDevDemoMode } from '@/lib/dev-demo';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
 import { PageHeader } from '@/components/layout/page-header';
@@ -34,17 +42,32 @@ import { EditProviderDialog } from './provider-dialogs';
 import { ProviderProbeDialog } from './provider-probe-dialog';
 import { ProviderProxies } from './provider-proxies';
 
+function formatQuotaRefreshIn(resetsAtMs: number | null): string | null {
+  if (!resetsAtMs) return null;
+  const remainingMs = Math.max(0, resetsAtMs - Date.now());
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  return restHours ? `${days}d ${restHours}h` : `${days}d`;
+}
+
 export function ProvidersPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const demoMode = isDevDemoMode();
   const providersQuery = useQuery({
-    queryKey: ['admin', 'providers'],
-    queryFn: ({ signal }) => api<Provider[]>('/api/admin/providers', { signal }),
+    queryKey: ['admin', 'providers', demoMode ? 'demo' : 'live'],
+    queryFn: ({ signal }) => demoMode ? Promise.resolve(DEMO_PROVIDERS) : api<Provider[]>('/api/admin/providers', { signal }),
   });
   const statusQuery = useQuery({
-    queryKey: ['admin', 'providers', 'status-summary'],
-    queryFn: ({ signal }) => api<ProviderStatusSummary[]>('/api/admin/providers/status-summary', { signal }),
+    queryKey: ['admin', 'providers', 'status-summary', demoMode ? 'demo' : 'live'],
+    queryFn: ({ signal }) => demoMode ? Promise.resolve(DEMO_STATUS) : api<ProviderStatusSummary[]>('/api/admin/providers/status-summary', { signal }),
+    refetchInterval: demoMode ? false : 30_000,
   });
   const statusById = new Map((statusQuery.data ?? []).map((item) => [item.provider_id, item]));
   const providers = providersQuery.data ?? [];
@@ -67,39 +90,12 @@ export function ProvidersPage() {
   const [probeProvider, setProbeProvider] = useState<Provider | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [rechecking, setRechecking] = useState<string | null>(null);
-  const [refreshingStatus, setRefreshingStatus] = useState<string | null>(null);
-
-  const refreshProviderStatus = async (providerId: string) => {
-    setRefreshingStatus(providerId);
-    try {
-      const res = await apiPost<ProviderStatusSummary>(`/api/admin/providers/${providerId}/refresh-status`, {});
-      await invalidateProviders();
-      if (res.balance?.error) {
-        toast.error(formatCoreMsg(res.balance.error, t));
-      } else {
-        const hasStatusData =
-          Boolean(res.balance?.wallet)
-          || Boolean(res.balance?.quota)
-          || Boolean(res.balance?.windows?.length)
-          || Boolean(res.balance?.spent)
-          || Boolean(res.subscription?.windows?.length)
-          || Boolean(res.account_meta?.plan)
-          || Boolean(res.account_meta?.email)
-          || Boolean(res.account_meta?.needs_login);
-        if (hasStatusData) {
-          toast.success(t('providers.accountStatus.refreshed'));
-        } else {
-          toast.info(t('providers.accountStatus.noQuotaOrBalance'));
-        }
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('common.operationFailed'));
-    } finally {
-      setRefreshingStatus(null);
-    }
-  };
 
   const handleDelete = async (id: string) => {
+    if (demoMode) {
+      toast.info('演示模式不会删除数据');
+      return;
+    }
     try {
       await apiDelete(`/api/admin/providers/${id}`);
       setDeleteTargetId(null);
@@ -115,6 +111,10 @@ export function ProvidersPage() {
   /// upstream, so this is how an operator says "I enabled that model on
   /// your side, look again".
   const recheckModels = async (providerId: string) => {
+    if (demoMode) {
+      toast.info('演示模式不会执行写入或刷新请求');
+      return;
+    }
     setRechecking(providerId);
     try {
       const res = await apiPost<{
@@ -145,6 +145,10 @@ export function ProvidersPage() {
   };
 
   const openEditDialog = (p: Provider) => {
+    if (demoMode) {
+      toast.info('演示数据不可编辑');
+      return;
+    }
     setEditProvider(p);
     setEditDialogOpen(true);
   };
@@ -182,12 +186,11 @@ export function ProvidersPage() {
             <Table>
               <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b shadow-[inset_0_-1px_0_var(--border)]">
                 <TableRow>
-                  <TableHead>{t('common.name')}</TableHead>
-                  <TableHead>{t('providers.type')}</TableHead>
-                  <TableHead>{t('providers.baseUrl')}</TableHead>
-                  <TableHead>{t('providers.accountStatus.column')}</TableHead>
-                  <TableHead>{t('common.status')}</TableHead>
-                  <TableHead>{t('providers.created')}</TableHead>
+                  <TableHead className="text-xs">{t('common.name')}</TableHead>
+                  <TableHead className="text-xs">{t('providers.type')}</TableHead>
+                  <TableHead className="text-xs">{t('providers.accountStatus.column')}</TableHead>
+                  <TableHead className="text-xs">{t('common.status')}</TableHead>
+                  <TableHead className="text-xs">{t('providers.created')}</TableHead>
                   <TableHead className="w-10" />
                 </TableRow>
               </TableHeader>
@@ -197,31 +200,37 @@ export function ProvidersPage() {
                   const meta = summary?.account_meta ?? p.config_json?.account_meta;
                   const planName = chatgptPlanLabel(meta?.plan);
                   const tightest = summary?.subscription?.windows.reduce<
-                    { window: string; used_percent: number } | null
+                    { window: string; used_percent: number; resets_at_ms: number | null } | null
                   >((acc, cur) => (!acc || cur.used_percent > acc.used_percent ? cur : acc), null);
                   const numFmt = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 });
                   return (
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.display_name || p.name}</TableCell>
                     <TableCell>
-                      {
-                        p.provider_type === 'chatgpt' ? t('providers.chatgptAccount')
-                          : PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
-                        ?? <ProviderTypeBadge type={p.provider_type} />
-                      }
+                      {p.provider_type === 'chatgpt' ? (
+                        <Badge
+                          variant="secondary"
+                          className="bg-violet-500/10 px-2 py-1 text-xs text-violet-600 dark:text-violet-400"
+                        >
+                          {t('providers.chatgptAccount')}
+                        </Badge>
+                      ) : (
+                        PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
+                          ? <Badge variant="secondary" className="text-xs">{PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label}</Badge>
+                          : <ProviderTypeBadge type={p.provider_type} />
+                      )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{p.base_url}</TableCell>
                     <TableCell className="text-xs">
                       <div className="flex flex-col gap-1 max-w-56">
                         {(meta?.needs_login || planName || meta?.email) && (
                           <div className="flex flex-wrap items-center gap-1">
                             {meta?.needs_login && (
-                              <Badge variant="destructive" className="text-[10px] px-1.5 py-0">
+                              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
                                 {t('providers.accountStatus.needsLogin')}
                               </Badge>
                             )}
                             {planName && (
-                              <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                              <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
                                 {planName}
                               </Badge>
                             )}
@@ -236,8 +245,13 @@ export function ProvidersPage() {
                           <div className="flex flex-col gap-1">
                             <div className="flex items-center justify-between gap-2 text-[11px]">
                               <span>{tightest.window} · {Math.round(tightest.used_percent)}%</span>
+                              {formatQuotaRefreshIn(tightest.resets_at_ms) && (
+                                <span className="text-muted-foreground">
+                                  {t('providers.quotaRefreshIn', { time: formatQuotaRefreshIn(tightest.resets_at_ms) })}
+                                </span>
+                              )}
                               {(summary?.subscription?.reset_credits ?? 0) > 0 && (
-                                <Badge variant="outline" className="text-[10px] px-1 py-0">
+                                <Badge variant="outline" className="px-1 py-0 text-[10px]">
                                   {t('providers.resetCredits.available', { count: summary?.subscription?.reset_credits ?? 0 })}
                                 </Badge>
                               )}
@@ -315,57 +329,7 @@ export function ProvidersPage() {
                       {new Date(p.created_at).toLocaleDateString()}
                     </TableCell>
                     <TableCell>
-                      <div className="flex gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => setProbeProvider(p)}
-                          title={t('providers.probe.title')}
-                          aria-label={t('providers.probe.title')}
-                          disabled={!p.is_active}
-                        >
-                          <Activity className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => void refreshProviderStatus(p.id)}
-                          title={t('providers.accountStatus.refresh')}
-                          aria-label={t('providers.accountStatus.refresh')}
-                          disabled={!p.is_active || refreshingStatus === p.id}
-                        >
-                          <Gauge className={`h-4 w-4 ${refreshingStatus === p.id ? 'animate-pulse' : ''}`} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() =>
-                            // Jump to Models page with `?import=<providerId>`;
-                            // that page auto-opens the two-step import dialog
-                            // pre-selected on this provider.
-                            void navigate({
-                              to: '/gateway/models',
-                              search: { import: p.id },
-                            })
-                          }
-                          title={t('providers.importModels')}
-                          aria-label={t('providers.importModels')}
-                          disabled={!hasPermission('models:write')}
-                        >
-                          <Download className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => void recheckModels(p.id)}
-                          title={t('providers.recheckModels')}
-                          aria-label={t('providers.recheckModels')}
-                          disabled={!hasPermission('models:write') || rechecking === p.id}
-                        >
-                          <RefreshCw
-                            className={`h-4 w-4 ${rechecking === p.id ? 'animate-spin' : ''}`}
-                          />
-                        </Button>
+                      <div className="flex items-center justify-end gap-1">
                         <Button
                           variant="ghost"
                           size="icon-sm"
@@ -376,16 +340,47 @@ export function ProvidersPage() {
                         >
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => setDeleteTargetId(p.id)}
-                          title={t('common.delete')}
-                          aria-label={t('common.delete')}
-                          disabled={!hasPermission('providers:delete')}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              title={t('providers.actions.more')}
+                              aria-label={t('providers.actions.more')}
+                            >
+                              <MoreHorizontal className="h-4 w-4" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-48">
+                            <DropdownMenuItem onClick={() => setProbeProvider(p)} disabled={!p.is_active}>
+                              <Activity className="mr-2 h-4 w-4" />
+                              {t('providers.actions.probe')}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onClick={() => void navigate({ to: '/gateway/models', search: { import: p.id } })}
+                              disabled={!hasPermission('models:write')}
+                            >
+                              <Download className="mr-2 h-4 w-4" />
+                              {t('providers.actions.import')}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onClick={() => void recheckModels(p.id)}
+                              disabled={!hasPermission('models:write') || rechecking === p.id}
+                            >
+                              <RefreshCw className={`mr-2 h-4 w-4 ${rechecking === p.id ? 'animate-spin' : ''}`} />
+                              {t('providers.actions.recheck')}
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              variant="destructive"
+                              onClick={() => setDeleteTargetId(p.id)}
+                              disabled={!hasPermission('providers:delete')}
+                            >
+                              <Trash2 className="mr-2 h-4 w-4" />
+                              {t('common.delete')}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </div>
                     </TableCell>
                   </TableRow>

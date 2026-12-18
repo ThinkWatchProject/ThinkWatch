@@ -274,6 +274,7 @@ pub async fn spawn_config_subscriber(state: &AppState) -> anyhow::Result<()> {
     let saved_clone = state.saved_secrets.clone();
     let http_clone = state.http_client.clone();
     let pool_clone = state.mcp_pool.clone();
+    let audit_clone = state.audit.clone();
     // Wrap in `supervise()` so a panic inside the reload (e.g.
     // load_guards blowing up on a malformed
     // system_settings.value blob) emits a metric +
@@ -306,6 +307,7 @@ pub async fn spawn_config_subscriber(state: &AppState) -> anyhow::Result<()> {
                 tracing::warn!("Failed to reload dynamic config: {e}");
                 return;
             }
+            audit_clone.refresh_policy(dc).await;
             guards.store(Arc::new(app::load_guards(dc, &saved_clone.load()).await));
             // Same policy, swapped alongside — the MCP gateway's at-rest
             // redactor must stay in lockstep with the AI gateway's, or

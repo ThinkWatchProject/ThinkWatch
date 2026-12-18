@@ -543,8 +543,6 @@
     "live": "实时",
     "reconnecting": "重连中",
     "providerHealth": "上游健康",
-    "providerQuotaEyebrow": "上游余额与订阅额度",
-    "manageProviders": "管理提供商",
     "degraded": "降级",
     "down": "离线",
     "noTraffic": "窗口内无流量",
@@ -560,7 +558,6 @@
   "providers": {
     "connectionAuth": "连接与认证",
     "networkLimits": "网络与限额",
-    "recheckModels": "重新检测模型可用性",
     "recheckDone": "{{checked}} 个模型中 {{available}} 个可用",
     "recheckUnavailable": "{{count}} 个该提供商不提供: {{models}}",
     "title": "提供商",
@@ -574,6 +571,7 @@
     "readSubscriptionQuota": "读取订阅额度",
     "quotaUnavailable": "此账号没有可读取的订阅额度。",
     "quotaResets": "重置时间 {{date}}",
+    "quotaRefreshIn": "{{time}} 后刷新",
     "resetCredits": {
       "title": "额度重置卡",
       "available": "可用 {{count}} 张",
@@ -716,9 +714,6 @@
     "accountStatus": {
       "column": "账号与额度",
       "needsLogin": "需重新登录",
-      "refresh": "刷新余额或订阅额度",
-      "refreshed": "已刷新余额与额度状态",
-      "noQuotaOrBalance": "未检测到该提供商支持的余额或额度接口（可在编辑页手动指定余额来源）",
       "balanceReadFailed": "余额读取失败"
     },
     "probe": {
@@ -779,7 +774,6 @@
       "local": "自定义"
     },
     "addProvider": "添加提供商",
-    "importModels": "从此提供商导入模型",
     "displayName": "显示名称",
     "searchProviders": "搜索提供商",
     "baseUrl": "基础 URL",
@@ -881,6 +875,12 @@
       "gw_balance_timeout": "无法读取余额：{{secs}} 秒内没有响应。",
       "gw_balance_connect": "无法读取余额：无法连接上游。",
       "gw_balance_request_failed": "无法读取余额：{{detail}}"
+    },
+    "actions": {
+      "more": "更多操作",
+      "probe": "诊断",
+      "import": "导入模型",
+      "recheck": "重检模型"
     }
   },
   "apiKeys": {
@@ -2175,6 +2175,31 @@
     "inactivityTimeout": "不活跃超时（天）",
     "rotationPeriod": "轮换周期（天）",
     "gracePeriod": "过渡期（小时）",
+    "logging": {
+      "title": "企业日志控制",
+      "hint": "先统一控制企业日志，再分别开启日志分类，并为每类设置采样比例。",
+      "enabled": "启用企业日志",
+      "category": "日志分类",
+      "recording": "记录",
+      "sampleRate": "采样比例",
+      "sampleHint": "100% 表示全部记录；设为 0% 可在保留总开关开启的情况下停用某一分类。",
+      "categoryToggle": "切换{{category}}记录",
+      "sampleRateFor": "{{category}}采样比例",
+      "categories": {
+        "audit": "审计日志",
+        "gateway": "网关日志",
+        "mcp": "MCP 日志",
+        "access": "访问日志",
+        "app": "应用日志"
+      },
+      "categoryHints": {
+        "audit": "可归因到用户的事件，例如登录、设置、密钥和角色变更。",
+        "gateway": "AI API 请求、模型、Token、费用和延迟。",
+        "mcp": "MCP 工具调用、服务器、耗时和状态。",
+        "access": "Gateway 和 Console 端口的 HTTP 请求。",
+        "app": "包含级别、模块和消息的运行时追踪。"
+      }
+    },
     "retention": {
       "title": "数据保留",
       "intro": "记录被自动删除前的保留天数。所有日志类型均存于 ClickHouse，由 ClickHouse TTL 自动清理。保存后立即应用新 TTL 到对应表，超出新窗口的旧数据会在后台清理。",

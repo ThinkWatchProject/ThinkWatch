@@ -602,6 +602,10 @@ pub async fn update_settings(
     // when blob-store offload isn't configured.
     apply_blob_lifecycle(&state, &req.settings).await;
 
+    // Apply the audit policy on this replica before publishing the change so
+    // a global/category toggle does not wait for the Redis subscriber.
+    state.audit.refresh_policy(&state.dynamic_config).await;
+
     // Notify other instances via Redis Pub/Sub
     dynamic_config::notify_config_changed(&state.redis).await;
 
@@ -786,7 +790,8 @@ fn validate_setting_with_proxies(
             }
         }
 
-        "auth.allow_registration"
+        "audit.enabled"
+        | "auth.allow_registration"
         | "security.rate_limit_fail_closed"
         | "security.totp_required" => {
             if !value.is_boolean() {
@@ -798,6 +803,43 @@ fn validate_setting_with_proxies(
             value
                 .as_str()
                 .ok_or_else(|| AppError::BadRequest(format!("{key} must be a string")))?;
+        }
+
+        "audit.category_settings" => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| AppError::BadRequest(format!("{key} must be an object")))?;
+            for log_type in think_watch_common::dynamic_config::AUDIT_LOG_TYPES {
+                let name = log_type.as_str();
+                let category = object
+                    .get(name)
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| {
+                        AppError::BadRequest(format!("{key}.{name} must be an object"))
+                    })?;
+                if !category
+                    .get("enabled")
+                    .is_some_and(serde_json::Value::is_boolean)
+                {
+                    return Err(AppError::BadRequest(format!(
+                        "{key}.{name}.enabled must be a boolean"
+                    )));
+                }
+                let rate = category
+                    .get("sample_rate")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .ok_or_else(|| {
+                        AppError::BadRequest(format!("{key}.{name}.sample_rate must be a number"))
+                    })?;
+                if !(0.0..=1.0).contains(&rate) {
+                    return Err(AppError::BadRequest(format!(
+                        "{key}.{name}.sample_rate must be between 0 and 1"
+                    )));
+                }
+            }
         }
 
         "mcp_store.registry_url" => {

@@ -1,4 +1,6 @@
 use serde_json::Value;
+
+use crate::audit::LogType;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -241,7 +243,98 @@ pub const RETRY_WAIT_MAX_SECS: i64 = 600;
 /// from silently disabling the check.
 pub const SIGNATURE_DRIFT_MAX_SECS: i64 = 300;
 
+/// The log categories exposed by the enterprise audit pipeline. Keep this
+/// list in one place so the persisted policy, runtime logger and console stay
+/// aligned.
+pub const AUDIT_LOG_TYPES: [LogType; 5] = [
+    LogType::Audit,
+    LogType::Gateway,
+    LogType::Mcp,
+    LogType::Access,
+    LogType::App,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuditCategoryConfig {
+    pub enabled: bool,
+    pub sample_rate: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuditPolicyConfig {
+    pub enabled: bool,
+    pub audit: AuditCategoryConfig,
+    pub gateway: AuditCategoryConfig,
+    pub mcp: AuditCategoryConfig,
+    pub access: AuditCategoryConfig,
+    pub app: AuditCategoryConfig,
+}
+
+impl AuditPolicyConfig {
+    pub fn category(&self, log_type: LogType) -> AuditCategoryConfig {
+        match log_type {
+            LogType::Audit => self.audit,
+            LogType::Gateway => self.gateway,
+            LogType::Mcp => self.mcp,
+            LogType::Access => self.access,
+            LogType::App => self.app,
+        }
+    }
+}
+
+fn parse_rate(value: Option<&Value>, fallback: f64) -> f64 {
+    value
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(fallback)
+        .clamp(0.0, 1.0)
+}
+
+fn parse_category(value: Option<&Value>, fallback_rate: f64) -> AuditCategoryConfig {
+    let Some(object) = value.and_then(Value::as_object) else {
+        return AuditCategoryConfig {
+            enabled: true,
+            sample_rate: fallback_rate,
+        };
+    };
+    AuditCategoryConfig {
+        enabled: object
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        sample_rate: parse_rate(object.get("sample_rate"), fallback_rate),
+    }
+}
+
 impl DynamicConfig {
+    /// Read the complete enterprise log policy. Missing new keys fall back to
+    /// the legacy `audit.sample_rate` setting and keep all categories enabled,
+    /// so upgrading an existing installation does not change its behavior.
+    pub async fn audit_policy(&self) -> AuditPolicyConfig {
+        let settings = self.cache.read().await;
+        let fallback_rate = parse_rate(settings.get("audit.sample_rate"), 1.0);
+        let categories = settings
+            .get("audit.category_settings")
+            .and_then(Value::as_object);
+        let category = |log_type: LogType| {
+            let key = log_type.as_str();
+            parse_category(categories.and_then(|all| all.get(key)), fallback_rate)
+        };
+        AuditPolicyConfig {
+            enabled: settings
+                .get("audit.enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            audit: category(LogType::Audit),
+            gateway: category(LogType::Gateway),
+            mcp: category(LogType::Mcp),
+            access: category(LogType::Access),
+            app: category(LogType::App),
+        }
+    }
+
     /// `security.signature_drift_secs` with a hard upper bound applied
     /// at read time. A value outside `[1, SIGNATURE_DRIFT_MAX_SECS]`
     /// in the DB is clamped to the bound rather than trusted.
@@ -649,13 +742,44 @@ fn validate_setting(key: &str, value: &Value) -> anyhow::Result<()> {
         }
 
         // Boolean settings
-        "setup.initialized"
+        "audit.enabled"
+        | "setup.initialized"
         | "auth.allow_registration"
         | "security.rate_limit_fail_closed"
         | "security.totp_required" => {
             value
                 .as_bool()
                 .ok_or_else(|| anyhow::anyhow!("{key}: expected a boolean value"))?;
+        }
+
+        // Per-category audit switches and sampling rates. The server UI sends
+        // one object so category changes are persisted atomically.
+        "audit.category_settings" => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("{key}: expected an object"))?;
+            for log_type in AUDIT_LOG_TYPES {
+                let name = log_type.as_str();
+                let category = object
+                    .get(name)
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| anyhow::anyhow!("{key}.{name}: expected an object"))?;
+                if category.get("enabled").and_then(Value::as_bool).is_none() {
+                    anyhow::bail!("{key}.{name}.enabled: expected a boolean");
+                }
+                let rate = category
+                    .get("sample_rate")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{key}.{name}.sample_rate: expected a number")
+                    })?;
+                if !(0.0..=1.0).contains(&rate) {
+                    anyhow::bail!("{key}.{name}.sample_rate: must be between 0 and 1");
+                }
+            }
         }
 
         // MCP store remote registry URL
