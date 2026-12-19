@@ -168,7 +168,7 @@ pub(crate) async fn probe_l3(
 
     let materials =
         ProviderMaterials::from_provider(&provider, &state.config.encryption_key, Some(&state.db));
-    let upstream = build_upstream(&materials, &state.provider_egress)?;
+    let upstream = build_upstream(&materials, &state, id)?;
     let dialect = resolve_probe_dialect(&materials);
     let max_output_tokens = compute_l3_max_output_tokens(&provider.provider_type, dialect, &model);
     let core_provider = core_probe_provider(&materials, dialect);

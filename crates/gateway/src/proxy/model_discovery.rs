@@ -167,7 +167,9 @@ impl ModelDiscovery {
             }
             for route in routes {
                 let snap = health.snapshot(route.route_id, breaker).await;
-                if snap.state != tw_breaker::State::Open {
+                if snap.state != tw_breaker::State::Open
+                    && !health.quota_exhausted(route.provider_id).await
+                {
                     return target.clone();
                 }
             }

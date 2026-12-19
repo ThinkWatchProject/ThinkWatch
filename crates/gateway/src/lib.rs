@@ -14,6 +14,7 @@ pub mod metrics_labels;
 pub mod model_mapping;
 pub mod oauth_account;
 pub mod protocol;
+pub mod provider_quota;
 mod provider_slots;
 mod provider_usage;
 pub mod proxy;

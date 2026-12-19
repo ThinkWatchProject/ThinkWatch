@@ -55,6 +55,25 @@ pub async fn create_dashboard_ws_ticket(
     auth_user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WsTicketResponse>, AppError> {
+    mint_ticket(auth_user, state, false).await
+}
+
+/// The stream is selected by the signed ticket request. A dashboard
+/// ticket cannot be upgraded to a provider subscription via query params.
+pub async fn create_provider_ws_ticket(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WsTicketResponse>, AppError> {
+    auth.require_global_permission(&state.db, "providers:read")
+        .await?;
+    mint_ticket(auth, state, true).await
+}
+
+async fn mint_ticket(
+    auth_user: AuthUser,
+    state: AppState,
+    providers: bool,
+) -> Result<Json<WsTicketResponse>, AppError> {
     let mut bytes = [0u8; 32];
     rand::fill(&mut bytes);
     let ticket = data_encoding::BASE64URL_NOPAD.encode(&bytes);
@@ -63,6 +82,11 @@ pub async fn create_dashboard_ws_ticket(
     let value = match auth_user.claims.session_id {
         Some(session_id) => format!("{user_id}:{session_id}"),
         None => user_id.to_string(),
+    };
+    let value = if providers {
+        format!("providers:{value}")
+    } else {
+        value
     };
     let _: () = fred::interfaces::KeysInterface::set(
         &state.redis,
@@ -105,12 +129,19 @@ pub async fn dashboard_ws(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let ticket_owner = ticket_owner.ok_or(StatusCode::UNAUTHORIZED)?;
-    let (user_id, session_id) = match ticket_owner.split_once(':') {
+    let provider_owner = ticket_owner.strip_prefix("providers:");
+    let stream = if provider_owner.is_some() {
+        Stream::Providers { revision: None }
+    } else {
+        Stream::Dashboard(range)
+    };
+    let owner = provider_owner.unwrap_or(&ticket_owner);
+    let (user_id, session_id) = match owner.split_once(':') {
         Some((user, session)) => (
             user,
             Some(session.parse().map_err(|_| StatusCode::UNAUTHORIZED)?),
         ),
-        None => (ticket_owner.as_str(), None),
+        None => (owner, None),
     };
     let user_id = user_id.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
     if let Some(id) = session_id {
@@ -137,7 +168,7 @@ pub async fn dashboard_ws(
     // though we never parse the payload. 64 KiB is far more than any
     // legitimate Ping/Close needs.
     let ws = ws.max_message_size(64 * 1024).max_frame_size(64 * 1024);
-    Ok(ws.on_upgrade(move |socket| dashboard_ws_loop(socket, state, user_id, session_id, range)))
+    Ok(ws.on_upgrade(move |socket| dashboard_ws_loop(socket, state, user_id, session_id, stream)))
 }
 
 /// Redis key set by `auth.revoke_sessions` to forcibly close all live
@@ -196,12 +227,17 @@ impl Drop for WsSlotGuard {
     }
 }
 
+enum Stream {
+    Dashboard(crate::handlers::time_range::TimeRange),
+    Providers { revision: Option<String> },
+}
+
 async fn dashboard_ws_loop(
     mut socket: WebSocket,
     state: AppState,
     user_id: uuid::Uuid,
     session_id: Option<uuid::Uuid>,
-    top_users_range: crate::handlers::time_range::TimeRange,
+    mut stream: Stream,
 ) {
     let _slot = WsSlotGuard(user_id);
 
@@ -210,7 +246,10 @@ async fn dashboard_ws_loop(
     // snapshot pushes for that connection.
     let io_timeout =
         Duration::from_secs(state.dynamic_config.perf_dashboard_ws_io_secs().await as u64);
-    let tick_secs = state.dynamic_config.perf_dashboard_ws_tick_secs().await as u64;
+    let tick_secs = match stream {
+        Stream::Providers { .. } => 1,
+        Stream::Dashboard(_) => state.dynamic_config.perf_dashboard_ws_tick_secs().await as u64,
+    };
 
     // Resolve the team / user filter on connect and re-resolve on every
     // revoke tick (~32s) so a role that's revoked mid-session stops
@@ -220,11 +259,15 @@ async fn dashboard_ws_loop(
     // that team's data to the user's open tab until they refreshed.
     // The RBAC query is two indexed joins (~1ms); at the 32s cadence
     // it's well under the gateway-snapshot cost.
-    let mut user_filter = match resolve_dashboard_user_filter(&state.db, user_id).await {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(%user_id, "dashboard scope resolve failed: {e}");
-            return;
+    let mut user_filter = if matches!(stream, Stream::Providers { .. }) {
+        None
+    } else {
+        match resolve_dashboard_user_filter(&state.db, user_id).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(%user_id, "dashboard scope resolve failed: {e}");
+                return;
+            }
         }
     };
 
@@ -234,7 +277,7 @@ async fn dashboard_ws_loop(
         &mut socket,
         &state,
         user_filter.as_deref(),
-        top_users_range,
+        &mut stream,
         io_timeout,
     )
     .await
@@ -260,85 +303,112 @@ async fn dashboard_ws_loop(
 
     loop {
         tokio::select! {
-                _ = revoke_ticker.tick() => {
-                    let ended = if let Some(id) = session_id {
-                        match crate::services::browser_sessions::load(&state, id, user_id).await {
-                            Ok(session) => session.is_none(),
-                            Err(error) => {
-                                tracing::warn!(%error, %user_id, "Dashboard session check failed");
-                                true
-                            }
+            _ = revoke_ticker.tick() => {
+                let ended = if let Some(id) = session_id {
+                    match crate::services::browser_sessions::load(&state, id, user_id).await {
+                        Ok(session) => session.is_none(),
+                        Err(error) => {
+                            tracing::warn!(%error, %user_id, "Dashboard session check failed");
+                            true
                         }
-                    } else {
-                        let revoked: u8 = fred::interfaces::KeysInterface::exists(&state.redis, &revoke_key)
-                            .await
-                            .unwrap_or(0);
-                        revoked > 0
-                    };
-                    if ended {
-                        tracing::info!(%user_id, "Dashboard session ended");
-                        let _ = tokio::time::timeout(
-                            io_timeout,
-                            socket.send(Message::Close(None)),
-                        )
-                        .await;
+                    }
+                } else {
+                    let revoked: u8 = fred::interfaces::KeysInterface::exists(&state.redis, &revoke_key)
+                        .await
+                        .unwrap_or(0);
+                    revoked > 0
+                };
+                if ended {
+                    tracing::info!(%user_id, "Dashboard session ended");
+                    let _ = tokio::time::timeout(
+                        io_timeout,
+                        socket.send(Message::Close(None)),
+                    )
+                    .await;
+                    return;
+                }
+                if matches!(stream, Stream::Providers { .. }) {
+                    if !can_read_providers(&state, user_id).await {
                         return;
                     }
-                    // Refresh the team/user filter. A role un-assignment or
-                    // team membership change between two revoke ticks
-                    // tightens the visible-user set on the next snapshot.
-                    match resolve_dashboard_user_filter(&state.db, user_id).await {
-                        Ok(f) => user_filter = f,
-                        Err(e) => tracing::warn!(%user_id, "dashboard scope re-resolve failed (keeping stale filter): {e}"),
-                    }
-                }
-                _ = ticker.tick() => {
-                    if let Err(e) =
-            push_snapshot(&mut socket, &state, user_filter.as_deref(), top_users_range, io_timeout)
-                .await
-        {
-                        tracing::debug!("dashboard ws push failed: {e}");
+                    // Keep idle connections alive even when no quota changes.
+                    if !matches!(tokio::time::timeout(io_timeout, socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
                         return;
                     }
+                    continue;
                 }
-                msg = socket.recv() => {
-                    match msg {
-                        Some(Ok(Message::Close(_))) | None => return,
-                        Some(Ok(Message::Ping(p))) => {
-                            // Respect the same per-frame timeout for pings.
-                            match tokio::time::timeout(io_timeout, socket.send(Message::Pong(p))).await {
-                                Ok(Ok(())) => {}
-                                _ => return,
-                            }
-                        }
-                        Some(Err(_)) => return,
-                        _ => {} // ignore client text/binary frames
-                    }
+                // Refresh the team/user filter. A role un-assignment or
+                // team membership change between two revoke ticks
+                // tightens the visible-user set on the next snapshot.
+                match resolve_dashboard_user_filter(&state.db, user_id).await {
+                    Ok(f) => user_filter = f,
+                    Err(e) => tracing::warn!(%user_id, "dashboard scope re-resolve failed (keeping stale filter): {e}"),
                 }
             }
+            _ = ticker.tick() => {
+                if let Err(e) = push_snapshot(
+                    &mut socket, &state, user_filter.as_deref(), &mut stream, io_timeout,
+                ).await {
+                    tracing::debug!("dashboard ws push failed: {e}");
+                    return;
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => return,
+                    Some(Ok(Message::Ping(p))) => {
+                        // Respect the same per-frame timeout for pings.
+                        match tokio::time::timeout(io_timeout, socket.send(Message::Pong(p))).await {
+                            Ok(Ok(())) => {}
+                            _ => return,
+                        }
+                    }
+                    Some(Err(_)) => return,
+                    _ => {} // ignore client text/binary frames
+                }
+            }
+        }
     }
+}
+
+async fn can_read_providers(state: &AppState, user: uuid::Uuid) -> bool {
+    use think_watch_auth::rbac;
+    let perm = "providers:read";
+    AuthUser::check_global_scope(&state.db, user, perm)
+        .await
+        .is_ok()
+        && rbac::compute_denied_permissions(&state.db, user, &[perm.to_owned()])
+            .await
+            .is_ok_and(|denied| denied.is_empty())
 }
 
 async fn push_snapshot(
     socket: &mut WebSocket,
     state: &AppState,
     user_filter: Option<&[String]>,
-    top_users_range: crate::handlers::time_range::TimeRange,
+    stream: &mut Stream,
     io_timeout: Duration,
 ) -> Result<(), String> {
-    let snap = build_live_snapshot(state, user_filter, top_users_range)
-        .await
-        .map_err(|e| format!("snapshot build failed: {e}"))?;
-    // Build a compact serialisation (no whitespace) so each tick ships
-    // the smallest representation we can produce without negotiating a
-    // permessage-deflate extension. Axum's WebSocket layer in the
-    // current axum/tokio-tungstenite version doesn't expose the deflate
-    // negotiation flag — gzipped binary frames would force a custom
-    // client and break the existing JSON consumer. The compact form
-    // keeps the payload size win that's achievable in-process; for
-    // wire-level compression run an nginx terminator with
-    // `proxy_set_header X-Forwarded-WebSocket-Compression on`.
-    let json = serde_json::to_string(&snap).map_err(|e| e.to_string())?;
+    let json = match stream {
+        Stream::Dashboard(range) => {
+            let snap = build_live_snapshot(state, user_filter, *range)
+                .await
+                .map_err(|e| format!("snapshot build failed: {e}"))?;
+            serde_json::to_string(&snap).map_err(|e| e.to_string())?
+        }
+        Stream::Providers { revision } => {
+            let latest = crate::handlers::providers::status_revision(&state.redis)
+                .await
+                .map_err(|e| e.to_string())?;
+            if *revision == latest {
+                return Ok(());
+            }
+            *revision = latest;
+            // No provider data on this channel. The authenticated summary
+            // GET applies the current permissions and serves the latest state.
+            r#"{"type":"providers_changed"}"#.to_owned()
+        }
+    };
     // Wrap the send in a timeout so a slow/dead client can't park us
     // here forever, blocking future pushes.
     match tokio::time::timeout(io_timeout, socket.send(Message::Text(json.into()))).await {

@@ -194,6 +194,7 @@ fn probe_request(
 fn is_inconclusive(err: &GatewayError) -> bool {
     match err {
         GatewayError::UpstreamAuthError { .. }
+        | GatewayError::LocalRateLimited { .. }
         | GatewayError::UpstreamRateLimited { .. }
         | GatewayError::NetworkError(_)
         | GatewayError::ProviderTimeout(_) => true,
@@ -217,7 +218,8 @@ enum Probe {
 async fn probe_one(
     materials: &ProviderMaterials,
     upstream_model: &str,
-    egress: &crate::provider_egress::ProviderEgress,
+    state: &crate::app::AppState,
+    id: uuid::Uuid,
 ) -> Probe {
     let candidates = match materials.protocol {
         Some(protocol) => vec![protocol],
@@ -230,7 +232,7 @@ async fn probe_one(
     // dialect-specific failure is different from the fix for "this
     // upstream won't serve you this model at all".
     let mut refusals: Vec<String> = Vec::new();
-    let Ok(upstream) = build_upstream(materials, egress) else {
+    let Ok(upstream) = build_upstream(materials, state, id) else {
         return Probe::Verdict(Verdict::Unknown);
     };
 
@@ -322,7 +324,8 @@ fn settle(probe: Probe, credential_good: bool) -> Verdict {
 /// anyone. For any other provider a refusal stays inconclusive.
 async fn is_credential_good(
     materials: &ProviderMaterials,
-    egress: &crate::provider_egress::ProviderEgress,
+    state: &crate::app::AppState,
+    id: uuid::Uuid,
 ) -> bool {
     if materials.provider_type != "bedrock" {
         return false;
@@ -330,7 +333,7 @@ async fn is_credential_good(
     let Ok(endpoint) = crate::bedrock_catalog::endpoint(&materials.base_url) else {
         return false;
     };
-    let Ok(upstream) = build_upstream(materials, egress) else {
+    let Ok(upstream) = build_upstream(materials, state, id) else {
         return false;
     };
     let check = crate::bedrock_catalog::accepts_credential(&upstream.client, &endpoint, &upstream);
@@ -357,13 +360,12 @@ fn unavailable_reason(refusals: &[String]) -> String {
 /// [`PROBE_CONCURRENCY`] in flight, and cached models cost nothing, so
 /// a repeat import returns immediately.
 pub(crate) async fn resolve(
-    db: &sqlx::PgPool,
+    state: &crate::app::AppState,
     provider: &Provider,
-    encryption_key: &str,
-    egress: &crate::provider_egress::ProviderEgress,
     upstream_models: &[String],
     force: bool,
 ) -> HashMap<String, Verdict> {
+    let db = &state.db;
     let mut out: HashMap<String, Verdict> = HashMap::new();
     let cached = if force {
         HashMap::new()
@@ -387,11 +389,12 @@ pub(crate) async fn resolve(
         return out;
     }
 
-    let materials = ProviderMaterials::from_provider(provider, encryption_key, Some(db));
+    let materials =
+        ProviderMaterials::from_provider(provider, &state.config.encryption_key, Some(db));
     let materials = &materials;
     let probed: Vec<(String, Probe)> = stream::iter(to_probe)
         .map(move |model| async move {
-            let probe = probe_one(materials, &model, egress).await;
+            let probe = probe_one(materials, &model, state, provider.id).await;
             (model, probe)
         })
         .buffer_unordered(PROBE_CONCURRENCY)
@@ -402,7 +405,7 @@ pub(crate) async fn resolve(
     let credential_good = probed
         .iter()
         .any(|(_, probe)| matches!(probe, Probe::CredentialRefused(_)))
-        && is_credential_good(materials, egress).await;
+        && is_credential_good(materials, state, provider.id).await;
 
     for (model, probe) in probed {
         if let Probe::CredentialRefused(refusals) = &probe

@@ -217,3 +217,62 @@ async fn ws_ticket_is_single_use() {
         }
     }
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn provider_socket_requires_global_read_and_only_notifies_on_change() {
+    let app = TestApp::spawn().await;
+    let endpoint = "/api/admin/providers/ws-ticket";
+    let member = fixtures::create_user(
+        &app.db,
+        "member@example.org",
+        "Member",
+        "MemberPwd_1234567!",
+    )
+    .await
+    .unwrap();
+    let client = app.console_client();
+    client
+        .post(
+            "/api/auth/login",
+            json!({"email":member.user.email, "password":member.plaintext_password}),
+        )
+        .await
+        .unwrap()
+        .assert_ok();
+    client
+        .post_empty(endpoint)
+        .await
+        .unwrap()
+        .assert_status(403);
+
+    let (admin, _) = admin_ws_ticket(&app).await;
+    let body: Value = admin.post_empty(endpoint).await.unwrap().json().unwrap();
+    let url = ws_url(&app.console_url, body["ticket"].as_str().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+    // An unsupported balance source exercises the write without external I/O.
+    let provider = fixtures::create_provider(&app.db, "local-test", "bedrock", "us-east-1", None)
+        .await
+        .unwrap();
+    admin
+        .post_empty(&format!(
+            "/api/admin/providers/{}/refresh-status",
+            provider.id
+        ))
+        .await
+        .unwrap()
+        .assert_ok();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let payload: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(payload, json!({"type":"providers_changed"}));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1200), socket.next())
+            .await
+            .is_err()
+    );
+}

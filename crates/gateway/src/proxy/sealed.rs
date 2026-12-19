@@ -29,9 +29,18 @@
 //! any other request; an upstream that then cannot read the history says
 //! so in plain words (see [`explain_refusal`]).
 
-use fred::interfaces::KeysInterface;
+use fred::interfaces::{HashesInterface, KeysInterface, LuaInterface};
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tw_dialect::ir::Dialect;
 use tw_dialect::sealed::Sealed;
+use tw_gateway::seal::{self, Seal};
 use uuid::Uuid;
 
 use crate::error::GatewayError;
@@ -90,6 +99,274 @@ impl Conversation {
             tracing::warn!(error = %e, "could not remember which provider answered a conversation");
         }
     }
+}
+
+impl Conversation {
+    fn index(&self) -> String {
+        format!("sealed_notes:{}", self.key)
+    }
+
+    pub(crate) async fn record_output(
+        &self,
+        redis: &fred::clients::Client,
+        provider: Uuid,
+        body: &[u8],
+    ) {
+        let ids = think_watch_common::resources::cpu(body.len(), || {
+            if !String::from_utf8_lossy(body).contains("encrypted_content") {
+                return Vec::new();
+            }
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .map_or_else(Vec::new, |v| seal::notes(&v["output"]))
+        })
+        .await;
+        self.remember(redis, &provider.to_string(), &ids).await;
+    }
+
+    async fn remember(&self, redis: &fred::clients::Client, owner: &str, ids: &[Seal]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut args = vec![owner.to_owned(), BINDING_TTL_SECS.to_string()];
+        args.extend(ids.iter().take(4096).map(hex::encode));
+        let result: Result<i64, _> = redis
+            .eval(
+                r#"
+            local n = redis.call('HLEN', KEYS[1])
+            for i=3,#ARGV do
+                if n >= 4096 then break end
+                n = n + redis.call('HSETNX', KEYS[1], ARGV[i], ARGV[1])
+            end
+            return redis.call('EXPIRE', KEYS[1], ARGV[2])
+        "#,
+                vec![self.index()],
+                args,
+            )
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error,"could not record reasoning fingerprints");
+        }
+    }
+}
+
+/// Redis stores an observed provider UUID, an inferred holder prefixed
+/// with "?", or a bounded list of providers that refused an unknown note.
+/// An inferred owner is weaker evidence than the account's own output.
+#[derive(Debug)]
+enum Origin {
+    Observed(Uuid),
+    Inferred(Uuid),
+    Unknown(Vec<Uuid>),
+}
+
+impl Origin {
+    fn read(value: Option<&str>, holder: Option<&Holder>) -> Self {
+        if let Some(value) = value {
+            if let Ok(id) = value.parse() {
+                return Self::Observed(id);
+            }
+            if let Some(id) = value.strip_prefix('?').and_then(|s| s.parse().ok()) {
+                return Self::Inferred(id);
+            }
+            if value.starts_with('!') {
+                return Self::Unknown(value.split('!').filter_map(|s| s.parse().ok()).collect());
+            }
+        }
+        holder.map_or_else(|| Self::Unknown(vec![]), |h| Self::Inferred(h.provider_id))
+    }
+
+    fn accepts(&self, provider: Uuid) -> bool {
+        match self {
+            Self::Observed(id) | Self::Inferred(id) => *id == provider,
+            Self::Unknown(rejected) => !rejected.contains(&provider),
+        }
+    }
+}
+
+/// One immutable input plan per request. Selection is per attempt, so
+/// failing over never mutates the next candidate's copy of the history.
+#[derive(Debug)]
+pub(crate) struct Replay {
+    conversation: Option<Conversation>,
+    notes: Vec<(Seal, Origin)>,
+    repaired: AtomicBool,
+}
+
+impl Replay {
+    pub(crate) async fn prepare(
+        redis: &fred::clients::Client,
+        conversation: Option<&Conversation>,
+        holder: Option<&Holder>,
+        ids: Vec<Seal>,
+    ) -> Arc<Self> {
+        let mut origins: Vec<Option<String>> = vec![];
+        if let Some(c) = conversation {
+            if let Some(h) = holder {
+                // Old sessions only have a holder. Backfill once before the
+                // binding moves, without overwriting observed output owners.
+                c.remember(redis, &format!("?{}", h.provider_id), &ids)
+                    .await;
+            }
+            origins = redis
+                .hmget(c.index(), ids.iter().map(hex::encode).collect::<Vec<_>>())
+                .await
+                .unwrap_or_default();
+        }
+        let notes = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let owner = origins.get(i).and_then(Option::as_deref);
+                (id, Origin::read(owner, holder))
+            })
+            .collect();
+        Arc::new(Self {
+            conversation: conversation.cloned(),
+            notes,
+            repaired: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn filter(&self, provider: Uuid, body: &Value, retry: bool) -> Option<Value> {
+        let keep_observed = retry && self.has_uncertain(provider);
+        let omit: HashSet<_> = self
+            .notes
+            .iter()
+            .filter(|(_, owner)| {
+                !owner.accepts(provider)
+                    || (retry && !(keep_observed && matches!(owner, Origin::Observed(_))))
+            })
+            .map(|(seal, _)| *seal)
+            .collect();
+        if omit.is_empty() {
+            return None;
+        }
+        let bytes = serde_json::to_vec(body).ok()?;
+        let (clean, _) = seal::strip(Dialect::Responses, &bytes, Some(&omit))?;
+        serde_json::from_slice(&clean).ok()
+    }
+
+    fn has_uncertain(&self, provider: Uuid) -> bool {
+        self.notes
+            .iter()
+            .any(|(_, owner)| owner.accepts(provider) && !matches!(owner, Origin::Observed(_)))
+    }
+
+    pub(crate) async fn repair(&self, redis: &fred::clients::Client, provider: Uuid) -> bool {
+        let keep_observed = self.has_uncertain(provider);
+        let remaining: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|(_, owner)| {
+                owner.accepts(provider) && !(keep_observed && matches!(owner, Origin::Observed(_)))
+            })
+            .map(|(seal, _)| *seal)
+            .collect();
+        if remaining.is_empty() || self.repaired.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(c) = &self.conversation {
+            let mut fields = vec![provider.to_string(), BINDING_TTL_SECS.to_string()];
+            fields.extend(remaining.iter().take(4096).map(hex::encode));
+            // A rejection overrides an inferred holder, never a different
+            // account's observed provenance. Do not repeat it on every turn.
+            let _: Result<i64, _> = redis
+                .eval(
+                    r#"
+                for i=3,#ARGV do
+                    local old = redis.call('HGET',KEYS[1],ARGV[i])
+                    local rejected = '!' .. ARGV[1]
+                    if old == ARGV[1] or old == '?' .. ARGV[1] or
+                        (not old and redis.call('HLEN',KEYS[1]) < 4096) then
+                        redis.call('HSET',KEYS[1],ARGV[i],rejected)
+                    elseif old and string.sub(old,1,1) == '!' and not string.find(old,rejected,1,true) then
+                        redis.call('HSET',KEYS[1],ARGV[i],rejected .. string.sub(old,1,7*37))
+                    end
+                end
+                return redis.call('EXPIRE',KEYS[1],ARGV[2])
+            "#,
+                    vec![c.index()],
+                    fields,
+                )
+                .await;
+        }
+        true
+    }
+}
+
+/// Inspect only the preamble. Any output, tool call, unknown event, timeout
+/// or large opening commits the original stream, including the bytes read.
+pub(crate) async fn opening(
+    mut response: reqwest::Response,
+    provider: &str,
+) -> Result<reqwest::Response, GatewayError> {
+    use futures::StreamExt;
+    if response
+        .headers()
+        .get("content-type")
+        .is_some_and(|ct| !ct.as_bytes().starts_with(b"text/event-stream"))
+    {
+        return Ok(response);
+    }
+    let mut frames = tw_dialect::frame::Decoder::default();
+    let mut held = vec![];
+    let mut size = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    'read: while let Ok(chunk) = tokio::time::timeout_at(deadline, response.chunk()).await {
+        let chunk = chunk.map_err(super::transport::transport_error)?;
+        let end = chunk.is_none();
+        let batch = if let Some(chunk) = chunk {
+            size += chunk.len();
+            held.push(chunk);
+            if size > 65536 || held.len() > 256 {
+                break;
+            }
+            frames.feed(held.last().unwrap())
+        } else {
+            frames.flush()
+        };
+        for frame in batch {
+            let value = serde_json::from_str::<Value>(&frame.data).ok();
+            match value
+                .as_ref()
+                .and_then(|v| v["type"].as_str())
+                .or(frame.event.as_deref())
+            {
+                Some("response.created" | "response.in_progress" | "ping") => continue,
+                Some("error" | "response.failed") => {
+                    let error = value.as_ref().and_then(|v| {
+                        v.pointer("/response/error")
+                            .or_else(|| v.get("error"))
+                            .or(Some(v))
+                    });
+                    if let Some(e) = error
+                        && seal::refusal(Dialect::Responses, e.to_string().as_bytes())
+                    {
+                        return Err(GatewayError::SealedHistoryRefused {
+                            status: 400,
+                            provider: provider.to_owned(),
+                            said: "invalid_encrypted_content".into(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            break 'read;
+        }
+        if end {
+            break;
+        }
+    }
+    let mut builder = axum::http::Response::builder()
+        .status(response.status())
+        .version(response.version());
+    *builder.headers_mut().unwrap() = response.headers().clone();
+    let stream = futures::stream::iter(held.into_iter().map(Ok)).chain(response.bytes_stream());
+    Ok(builder
+        .body(reqwest::Body::wrap_stream(stream))
+        .expect("valid response")
+        .into())
 }
 
 /// The provider that last answered a conversation. Its name is kept for

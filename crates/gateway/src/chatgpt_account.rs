@@ -181,6 +181,7 @@ impl Credential {
 /// 快速路径直接读取已保存的加密凭据并由 Core 校验过期时间。
 /// 需要刷新时先进程内加锁，再对数据库行加 `FOR UPDATE` 行锁，保证多副本下只有一个实例轮换同一 refresh token。
 pub struct Account {
+    quota: tokio::sync::watch::Sender<Option<QuotaReading>>,
     db: PgPool,
     provider_id: Uuid,
     encryption_key: String,
@@ -188,9 +189,66 @@ pub struct Account {
     refresh: tokio::sync::Mutex<()>,
 }
 
+#[derive(Clone)]
+pub struct QuotaReading {
+    pub observed_at_ms: u64,
+    pub windows: Vec<tw_api::QuotaWindow>,
+}
+
 impl Account {
+    /// One latest reading per account. Slow cache writes never block streaming
+    /// or create an unbounded queue of requests.
+    pub fn subscribe_quota(&self) -> tokio::sync::watch::Receiver<Option<QuotaReading>> {
+        self.quota.subscribe()
+    }
+
+    pub(crate) async fn observe_quota(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        gate: Option<&crate::provider_quota::Gate>,
+    ) -> bool {
+        let observed_at_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let quota = tw_gateway::quota::from_headers(headers, observed_at_ms);
+        let windows: Vec<_> = quota
+            .windows
+            .iter()
+            .filter(|w| w.used_percent.is_finite())
+            .map(tw_api::QuotaWindow::from)
+            .collect();
+        if windows.is_empty() {
+            return false;
+        }
+        let usage = tw_api::ChatgptUsage {
+            windows,
+            reset_credits: None,
+        };
+        let blocked =
+            crate::provider_quota::QuotaBlock::from_reading(None, Some(&usage), observed_at_ms)
+                .is_some();
+        // Exhaustion must reach the shared gate before another attempt.
+        // Ordinary readings can still be coalesced off the response path.
+        if blocked && let Some(gate) = gate {
+            crate::provider_quota::save_status_snapshot(
+                &gate.redis,
+                gate.id,
+                None,
+                Some(usage),
+                observed_at_ms,
+                crate::provider_quota::ReadingSource::Headers,
+            )
+            .await;
+        } else {
+            let _ = self.quota.send(Some(QuotaReading {
+                observed_at_ms,
+                windows: usage.windows,
+            }));
+        }
+        blocked
+    }
+
     pub fn new(db: PgPool, provider_id: Uuid, encryption_key: String) -> Self {
         Self {
+            quota: tokio::sync::watch::channel(None).0,
             db,
             provider_id,
             encryption_key,
@@ -446,6 +504,32 @@ mod tests {
             Some("acc-explicit".into()),
         );
         assert_eq!(overridden.account_id.as_deref(), Some("acc-explicit"));
+    }
+
+    #[tokio::test]
+    async fn traffic_quota_keeps_latest_reading_and_ignores_missing_headers() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        let account = Account::new(db, Uuid::nil(), String::new());
+        let mut rx = account.subscribe_quota();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-window-minutes", "10080".parse().unwrap());
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            "120".parse().unwrap(),
+        );
+        for value in ["1", "29"] {
+            headers.insert("x-codex-primary-used-percent", value.parse().unwrap());
+            account.observe_quota(&headers, None).await;
+        }
+        let reading = rx.borrow_and_update().clone().unwrap();
+        let window = &reading.windows[0];
+        assert_eq!(window.window, "weekly");
+        assert_eq!(window.used_percent, 29.0);
+        assert_eq!(window.resets_at_ms, Some(reading.observed_at_ms + 120_000));
+        account.observe_quota(&Default::default(), None).await;
+        assert!(!rx.has_changed().unwrap());
     }
 
     #[tokio::test]

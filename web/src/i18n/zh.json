@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "读取订阅额度",
     "quotaUnavailable": "此账号没有可读取的订阅额度。",
     "quotaResets": "重置时间 {{date}}",
-    "quotaRefreshIn": "{{time}} 后刷新",
+    "quotaRefreshIn": "{{time}} 后重置",
     "resetCredits": {
       "title": "额度重置卡",
       "available": "可用 {{count}} 张",
@@ -712,7 +712,11 @@
       "verifyAndImport": "验证并导入"
     },
     "accountStatus": {
-      "column": "账号与额度",
+      "providerColumn": "供应商",
+      "quotaColumn": "额度",
+      "refresh": "刷新额度",
+      "updated": "上次更新 {{time}}",
+      "exhausted": "额度耗尽",
       "needsLogin": "需重新登录",
       "balanceReadFailed": "余额读取失败"
     },

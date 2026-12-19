@@ -571,8 +571,11 @@ pub(crate) fn build_chat_pump(
                     // held ended without content: an error it reported that
                     // is transient goes out again; anything else goes to the
                     // client as it would have.
+                    let said = readers.lock().ok().and_then(|mut r| r.reported(true));
+                    if let Some(block) = said.as_ref().and_then(|s| s.quota) {
+                        resend.block_quota(block).await;
+                    }
                     if let Some(h) = hold.take() {
-                        let said = readers.lock().ok().and_then(|mut r| r.reported(true));
                         if said.as_ref().is_some_and(|said| said.status == Some(429)) {
                             resend.refund_provider_request(&active_charge).await;
                         }
@@ -642,6 +645,9 @@ pub(crate) fn build_chat_pump(
                             }
                             Err(_) => (None, None),
                         }).await;
+                        if let Some(block) = said.as_ref().and_then(|s| s.quota) {
+                            resend.block_quota(block).await;
+                        }
                         // The upstream cannot read the conversation's encrypted
                         // history: the client is told why in plain words, in
                         // place of the upstream's own error.
@@ -962,7 +968,10 @@ impl Readers {
     /// The upstream's refusal of the conversation's encrypted history, once
     /// its stream has said it. Left in place for the tail.
     fn sealed_refusal(&self) -> Option<Said> {
-        self.said.as_ref().filter(|s| s.sealed).cloned()
+        self.said
+            .as_ref()
+            .filter(|s| s.sealed && !s.after_content)
+            .cloned()
     }
 
     /// The error the upstream reported in its stream so far, left in place
@@ -976,7 +985,12 @@ impl Readers {
             self.said = Some(said);
             self.errors = None;
         }
-        self.said.clone()
+        // Persist a quota refusal once, even if more frames follow.
+        let reported = self.said.clone();
+        if let Some(said) = &mut self.said {
+            said.quota = None;
+        }
+        reported
     }
 
     /// The error the upstream reported in its stream, if it did — read to
@@ -995,13 +1009,26 @@ impl Readers {
 /// `response.failed`, an `error` in a Chat or Gemini chunk). Read on the
 /// upstream's bytes, so a converted stream is watched the same way as one
 /// forwarded as sent.
-struct ErrorWatch {
+pub(crate) struct ErrorWatch {
     upstream: Dialect,
     frames: tw_dialect::frame::Decoder,
 }
 
 impl ErrorWatch {
-    fn new(upstream: Dialect) -> Self {
+    /// Buffered ChatGPT calls also arrive as SSE. Catch an error before
+    /// waiting for the stream to close or attempting another response mode.
+    pub(crate) fn quota_error(
+        &mut self,
+        chunk: Option<&[u8]>,
+    ) -> Option<crate::provider_quota::QuotaBlock> {
+        match chunk {
+            Some(bytes) => self.feed(bytes),
+            None => self.flush(),
+        }?
+        .quota
+    }
+
+    pub(crate) fn new(upstream: Dialect) -> Self {
         Self {
             upstream,
             frames: Default::default(),
@@ -1021,13 +1048,27 @@ impl ErrorWatch {
     }
 
     fn first(&self, frames: &[tw_dialect::frame::Frame]) -> Option<Said> {
-        frames.iter().find_map(|f| said_in(self.upstream, f))
+        frames.iter().enumerate().find_map(|(i, frame)| {
+            let mut said = said_in(self.upstream, frame)?;
+            // Substituting our own refusal would discard earlier text or
+            // tool events coalesced into this same transport chunk. Pass
+            // those through the usual inspection and delivery path.
+            said.after_content = said.sealed
+                && frames[..i].iter().any(|f| {
+                    !matches!(
+                        f.event.as_deref(),
+                        Some("response.created" | "response.in_progress" | "ping")
+                    )
+                });
+            Some(said)
+        })
     }
 }
 
 /// An error the upstream reported in its stream.
 #[derive(Debug, Clone, PartialEq)]
 struct Said {
+    quota: Option<crate::provider_quota::QuotaBlock>,
     /// In its words, or [`NO_MESSAGE`] when the error carried none.
     message: String,
     /// The status the same error has as an answer, when the error names
@@ -1036,6 +1077,7 @@ struct Said {
     /// The error refuses the conversation's encrypted history: another
     /// provider sealed it (see `proxy::sealed`).
     sealed: bool,
+    after_content: bool,
 }
 
 /// The message of an error the upstream reported without one.
@@ -1089,10 +1131,21 @@ fn said_in(upstream: Dialect, f: &tw_dialect::frame::Frame) -> Option<Said> {
     .map(str::trim)
     .filter(|m| !m.is_empty())
     .unwrap_or(NO_MESSAGE);
+    let status = error.and_then(status_of);
+    // Only classify the error object, never echoed model output.
+    let quota = error.and_then(|e| {
+        crate::provider_quota::QuotaBlock::from_refusal(
+            status.unwrap_or(502),
+            &Default::default(),
+            &serde_json::to_vec(e).ok()?,
+        )
+    });
     Some(Said {
+        quota,
         message: message.to_string(),
-        status: error.and_then(status_of),
+        status,
         sealed: crate::proxy::sealed::refused(upstream, &f.data),
+        after_content: false,
     })
 }
 
@@ -1236,9 +1289,11 @@ fn bedrock_ended(
         StreamError::Malformed(_) => broke_off(told),
         StreamError::Upstream { kind, message } => {
             let said = Said {
+                quota: None,
                 message: format!("{kind}: {message}"),
                 status: Some(bedrock_status(&kind)),
                 sealed: false,
+                after_content: false,
             };
             (told, failed_partway(provider, &said))
         }
@@ -1655,6 +1710,15 @@ impl Surface for ChatCompletionSurface {
             } | CapturedView::Buffered(ChatCompletionOutcome::Success(_))
         );
         if answered && let Some(c) = &deps.request.conversation {
+            let output = match &invoked.view {
+                CapturedView::Buffered(ChatCompletionOutcome::Success(c)) => Some(c.body.as_ref()),
+                CapturedView::Streaming { captured, .. } => captured.assembled.as_deref(),
+                _ => None,
+            };
+            if let Some(body) = output {
+                c.record_output(&deps.state.redis, deps.route.provider_id, body)
+                    .await;
+            }
             c.answered_by(
                 &deps.state.redis,
                 deps.route.provider_id,
@@ -2082,6 +2146,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_explicit_stream_quota_errors_trigger_a_block() {
+        let mut watch = ErrorWatch::new(Dialect::Responses);
+        assert_eq!(
+            watch.quota_error(Some(
+                br#"data: {"type":"response.output_text.delta","delta":"usage_limit_reached"}
+
+"#
+            )),
+            None
+        );
+        assert_eq!(watch.quota_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}
+
+"#)), None);
+        assert_eq!(watch.quota_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}"#)), None);
+        assert_eq!(
+            watch.quota_error(None),
+            Some(crate::provider_quota::QuotaBlock::UntilRefresh)
+        );
+    }
+
     /// A last error frame without a blank line after it is read once the
     /// stream ends.
     #[test]
@@ -2436,9 +2521,11 @@ mod tests {
     #[test]
     fn what_the_upstream_said_is_cut() {
         let said = Said {
+            quota: None,
             message: "x".repeat(2_000),
             status: None,
             sealed: false,
+            after_content: false,
         };
         let StreamOutcome::UpstreamError { message, .. } = failed_partway("anthropic-main", &said)
         else {
@@ -2455,9 +2542,11 @@ mod tests {
     #[test]
     fn a_refused_credential_in_a_stream_keeps_its_words_out_of_the_row() {
         let said = Said {
+            quota: None,
             message: "arn:aws:iam::123456789012:user/gateway may not".into(),
             status: Some(403),
             sealed: false,
+            after_content: false,
         };
         let StreamOutcome::UpstreamError {
             error_type,

@@ -224,6 +224,13 @@ pub struct HealthTracker {
 }
 
 impl HealthTracker {
+    pub async fn quota_exhausted(&self, provider_id: Uuid) -> bool {
+        matches!(
+            crate::provider_quota::retry_after(&self.redis, provider_id).await,
+            Ok(Some(_))
+        )
+    }
+
     pub fn new(redis: Client) -> Self {
         Self { redis }
     }

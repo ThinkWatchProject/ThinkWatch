@@ -769,10 +769,8 @@ pub async fn create_model_route(
     // it and letting the operator find out on their first call — unless
     // they say to create it anyway.
     let verdict = crate::protocol_probe::resolve(
-        &state.db,
+        &state,
         &provider,
-        &state.config.encryption_key,
-        &state.provider_egress,
         std::slice::from_ref(&upstream_model),
         false,
     )
@@ -1073,15 +1071,7 @@ pub async fn batch_create_routes(
         v.dedup();
         v
     };
-    let verdicts = crate::protocol_probe::resolve(
-        &state.db,
-        &provider,
-        &state.config.encryption_key,
-        &state.provider_egress,
-        &selected,
-        false,
-    )
-    .await;
+    let verdicts = crate::protocol_probe::resolve(&state, &provider, &selected, false).await;
     let skipped: Vec<serde_json::Value> = verdicts
         .iter()
         .filter_map(|(model, verdict)| match verdict {
@@ -1541,15 +1531,7 @@ pub async fn recheck_provider_models(
     }
     let models = resp.models.unwrap_or_default();
 
-    let verdicts = crate::protocol_probe::resolve(
-        &state.db,
-        &provider,
-        &state.config.encryption_key,
-        &state.provider_egress,
-        &models,
-        true,
-    )
-    .await;
+    let verdicts = crate::protocol_probe::resolve(&state, &provider, &models, true).await;
 
     let mut available = 0usize;
     let mut unavailable: Vec<serde_json::Value> = Vec::new();

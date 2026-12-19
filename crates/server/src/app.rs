@@ -841,6 +841,10 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::providers::account::status).delete(handlers::providers::account::cancel),
         )
         .route(
+            "/api/admin/providers/ws-ticket",
+            post(handlers::dashboard::ws::create_provider_ws_ticket),
+        )
+        .route(
             "/api/admin/providers/status-summary",
             get(handlers::providers::list_provider_status_summary),
         )
@@ -1445,14 +1449,15 @@ async fn load_providers_into_router(
     let mut provider_map: HashMap<uuid::Uuid, ProviderMaterials> = HashMap::new();
 
     for provider in &providers {
-        provider_map.insert(
-            provider.id,
-            ProviderMaterials::from_provider(
-                provider,
-                &state.config.encryption_key,
-                Some(&state.db),
-            ),
+        let materials = ProviderMaterials::from_provider(
+            provider,
+            &state.config.encryption_key,
+            Some(&state.db),
         );
+        if let Some(account) = &materials.chatgpt {
+            handlers::providers::watch_account_quota(state.redis.clone(), provider.id, account);
+        }
+        provider_map.insert(provider.id, materials);
         tracing::info!(
             provider = %provider.name,
             provider_type = %provider.provider_type,
@@ -1558,7 +1563,7 @@ async fn load_providers_into_router(
     // whatever format a route speaks to it in.
     use think_watch_gateway::protocol::UpstreamProtocol;
     let upstreams: HashMap<_, _> = provider_map.iter().filter_map(|(id, materials)| {
-        match build_upstream(materials, &state.provider_egress) {
+        match build_upstream(materials, state, *id) {
             Ok(upstream) => Some((*id, upstream)),
             Err(error) => {
                 tracing::warn!(provider = %materials.name, %error, "Provider egress unavailable");
