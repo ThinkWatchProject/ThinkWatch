@@ -748,8 +748,10 @@ pub(crate) async fn send(
     redis: &fred::clients::Client,
     model: &str,
 ) -> Result<(UpstreamReply, Wire), GatewayError> {
+    // Each send can include protocol negotiation and a streaming adapter.
+    // Avoid embedding that entire future in every caller's retry loop.
     let Some(replay) = &call_ctx.replay else {
-        return send_once(entry, outbound, call_ctx, db, redis, model).await;
+        return Box::pin(send_once(entry, outbound, call_ctx, db, redis, model)).await;
     };
     let mut retry = false;
     loop {
@@ -761,7 +763,7 @@ pub(crate) async fn send(
         })
         .await;
         let request = filtered.as_ref().unwrap_or(outbound);
-        let result = match send_once(entry, request, call_ctx, db, redis, model).await {
+        let result = match Box::pin(send_once(entry, request, call_ctx, db, redis, model)).await {
             Ok((UpstreamReply::Http(resp), wire))
                 if !retry
                     && wire.dialect == Dialect::Responses
