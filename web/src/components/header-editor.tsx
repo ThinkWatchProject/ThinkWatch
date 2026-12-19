@@ -14,6 +14,7 @@ export interface HeaderEditorProps {
    * index so callers can mark individual rows (e.g. "a secret is stored,
    * leave blank to keep it") without it bleeding onto freshly added rows.
    */
+  maskValues?: boolean;
   valuePlaceholder?: string | ((index: number) => string | undefined);
   heading?: string;
   description?: string;
@@ -27,6 +28,7 @@ export function HeaderEditor({
   onChange,
   keyPlaceholder = 'Header-Name',
   valuePlaceholder,
+  maskValues = false,
   presets,
   heading,
   description,
@@ -98,6 +100,8 @@ export function HeaderEditor({
               (typeof valuePlaceholder === 'function' ? valuePlaceholder(i) : valuePlaceholder)
                 ?? t('mcpServers.headerValuePlaceholder')
             }
+            type={maskValues ? "password" : "text"}
+            autoComplete={maskValues ? "new-password" : undefined}
             value={v}
             onChange={(e) => updateValue(i, e.target.value)}
           />

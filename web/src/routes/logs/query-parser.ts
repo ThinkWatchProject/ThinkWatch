@@ -26,7 +26,7 @@ export function parseQuery(input: string): ParsedQuery {
   const excludes: string[] = [];
   const freeText: string[] = [];
   // Match optional leading "-" then key:value (value can be quoted)
-  const regex = /(-?)(\w+):(?:"([^"]*)"|(\S+))/g;
+  const regex = /(-?)(\w+):(?:"((?:\\.|[^"\\])*)"|(\S+))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(input)) !== null) {
@@ -36,7 +36,7 @@ export function parseQuery(input: string): ParsedQuery {
     lastIndex = regex.lastIndex;
     const negate = match[1] === '-';
     const key = match[2];
-    const value = match[3] ?? match[4];
+    const value = match[3]?.replace(/\\(["\\])/g, '$1') ?? match[4];
     if (negate) {
       // Re-quote if the value contains anything that would confuse the
       // backend splitter (whitespace, comma, colon, quote, backslash).
@@ -65,7 +65,7 @@ export function parseQuery(input: string): ParsedQuery {
 export function removeFilterToken(input: string, key: string, negate: boolean): string {
   const prefix = negate ? '-' : '';
   const pattern = new RegExp(
-    `(^|\\s)${escapeRegex(prefix)}${escapeRegex(key)}:(?:"[^"]*"|\\S+)`,
+    String.raw`(^|\s)${escapeRegex(prefix)}${escapeRegex(key)}:(?:"(?:\\.|[^"\\])*"|\S+)`,
   );
   return input.replace(pattern, '').replace(/\s+/g, ' ').trim();
 }

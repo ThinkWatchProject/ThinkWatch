@@ -1,28 +1,23 @@
 import { expect, test } from './fixtures';
 
-/**
- * Unified log explorer — `/logs`.
- *
- * Reads CH-backed `gateway_logs` / `mcp_logs` / `audit_logs` /
- * `app_logs` through `/api/admin/logs/unified`. The page renders
- * filter inputs + a virtualised table; we assert the heading and
- * a search affordance render, with no error banner.
- */
+test('request logs group gateway and MCP traffic', async ({ adminPage: page }) => {
+  await page.goto('/logs?category=gateway');
+  await expect(page.getByRole('heading', { name: /Request logs|请求日志/i })).toBeVisible();
+  await expect(page.getByRole('tab', { name: /Gateway|网关/i, selected: true })).toBeVisible();
+  await expect(page.getByPlaceholder(/Search|搜索/i).first()).toBeVisible();
+  await page.getByRole('tab', { name: /MCP/i }).click();
+  await expect(page).toHaveURL(/category=mcp/);
+  await expect(page.getByRole('tab', { name: /Audit|审计/i })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
 
-test('log explorer page renders header + filter input', async ({ adminPage: page }) => {
+test('legacy logs link opens audit with access and application tabs', async ({ adminPage: page }) => {
   await page.goto('/logs');
-
-  await expect(page.getByRole('heading', { name: /Logs|日志/i })).toBeVisible({
-    timeout: 15_000,
-  });
-
-  // The search input drives substring filter on the unified row
-  // stream. Either a placeholder-tagged input or any textbox works.
-  const search = page
-    .getByPlaceholder(/Search|搜索/i)
-    .or(page.getByRole('searchbox'))
-    .or(page.getByRole('textbox').first());
-  await expect(search.first()).toBeVisible();
-
-  expect(await page.getByRole('alert').count()).toBe(0);
+  await expect(page.getByRole('heading', { name: /System logs|系统日志/i })).toBeVisible();
+  await expect(page.getByRole('tab', { name: /Audit|审计/i, selected: true })).toBeVisible();
+  await expect(page.getByRole('tab', { name: /Access|访问/i })).toBeVisible();
+  await page.getByRole('tab', { name: /App|应用/i }).click();
+  await expect(page).toHaveURL(/category=app/);
+  await expect(page.getByRole('tab', { name: /MCP/i })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });

@@ -11,6 +11,23 @@ target.
 
 ## [Unreleased]
 
+## [4.11.0] — 2026-12-19
+
+### Added
+
+- **Usage statistics.** Compare usage and cost with the previous period, group results by one or two dimensions, export filtered rows as CSV and open the matching request logs. The new `GET /api/analytics/statistics` endpoint respects access permissions and accepts ranges of up to 90 days.
+- **Request investigation.** Check in-flight requests, inspect a completed request and open its trace directly. Gateway and MCP log lists include trace IDs so opening a trace does not require fetching request or response bodies.
+
+### Changed
+
+- **Analytics navigation.** Usage and cost share one page with common filters, trends and details. Existing cost links open the cost view with their filters intact. The console also shows monthly ChatGPT subscription fees.
+- **Logs and forwarding.** Request logs and system logs have separate views. The console supports team filtering for gateway logs and makes it easier to review forwarding status, retry deliveries and edit destinations.
+- **License information.** Review the current tier, cumulative token and MCP call counts, daily activity and tier limits together. List prices are for reference. The updated console includes translations across all six supported languages.
+
+### Upgrade
+
+- Upgrade the server and web console together to enable the new statistics endpoint and log filters. Existing analytics APIs remain available. No database migration is required.
+
 ## [4.10.0] — 2026-12-19
 
 ### Added
@@ -3137,7 +3154,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...HEAD
+[4.11.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...v4.11.0
 [4.10.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.9.0...v4.10.0
 [4.9.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.1...v4.9.0
 [4.8.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.0...v4.8.1

@@ -6,9 +6,10 @@ import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
   Search, Server, Store, Wrench, Key, FileText, Users, Building2, Shield, Settings,
-  Sliders, BookOpen, Activity, DollarSign, UserCog, Braces, Radio, GitBranch,
+  Sliders, BookOpen, Activity, UserCog, Braces, Radio, GitBranch,
 } from 'lucide-react';
-import { api } from '@/lib/api';
+import { api,hasPermission } from '@/lib/api';
+import { permissionForRoute } from '@/lib/route-permissions';
 import { cn } from '@/lib/utils';
 
 interface CmdAction {
@@ -32,6 +33,7 @@ interface CmdAction {
 
 interface RecentGatewayLog {
   id: string;
+  trace_id?: string | null;
   model_id: string | null;
   latency_ms: number | null;
   status_code: number | null;
@@ -54,7 +56,7 @@ function useRecentTraces(open: boolean): CmdAction[] {
   });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !hasPermission('logs:read_all') || !hasPermission('analytics:read_all')) return;
     let cancelled = false;
     api<RecentGatewayResponse>('/api/gateway/logs?limit=5&offset=0', {
       no401Redirect: true,
@@ -62,12 +64,12 @@ function useRecentTraces(open: boolean): CmdAction[] {
       .then((res) => {
         if (cancelled) return;
         setItems(
-          res.items.map((r) => ({
+          res.items.filter((r)=>!!r.trace_id).map((r) => ({
             id: `trace:${r.id}`,
             labelKey: '',
-            label: r.id,
+            label: r.trace_id!,
             to: '/admin/trace/$traceId',
-            traceId: r.id,
+            traceId: r.trace_id!,
             icon: GitBranch,
             group: 'recent' as const,
             hint: [
@@ -97,9 +99,10 @@ const ACTIONS: CmdAction[] = [
   { id: 'gw.models',       labelKey: 'nav.models',          to: '/gateway/models',     icon: Braces,     group: 'gateway' },
   { id: 'gw.security',     labelKey: 'nav.contentSecurity', to: '/gateway/security',   icon: Shield,     group: 'gateway',   keywords: 'content filter pii' },
   { id: 'api-keys',        labelKey: 'nav.apiKeys',         to: '/api-keys',           icon: Key,        group: 'gateway' },
-  { id: 'logs',            labelKey: 'nav.logs',            to: '/logs',               icon: FileText,   group: 'analytics' },
-  { id: 'usage',           labelKey: 'nav.usage',           to: '/analytics/usage',    icon: Activity,   group: 'analytics' },
-  { id: 'costs',           labelKey: 'nav.costs',           to: '/analytics/costs',    icon: DollarSign, group: 'analytics' },
+  { id: 'logs',            labelKey: 'nav.logExplorer',     to: '/logs',               icon: FileText,   group: 'analytics', keywords: 'requests gateway mcp' },
+  { id: 'system-logs',     labelKey: 'nav.systemLogs',      to: '/logs',               icon: Server,     group: 'analytics', keywords: 'audit app access' },
+  { id: 'license',         labelKey: 'nav.usageLicense',    to: '/admin/usage-license',icon: BookOpen,   group: 'admin' },
+  { id: 'usage',           labelKey: 'nav.usage',           to: '/analytics/usage',    icon: Activity,   group: 'analytics', keywords: 'cost costs usage 成本 费用' },
   { id: 'users',           labelKey: 'nav.users',           to: '/admin/users',        icon: UserCog,    group: 'admin' },
   { id: 'teams',           labelKey: 'nav.teams',           to: '/admin/teams',        icon: Users,      group: 'admin' },
   { id: 'roles',           labelKey: 'nav.roles',           to: '/admin/roles',        icon: Shield,     group: 'admin',     keywords: 'rbac permissions' },
@@ -141,7 +144,9 @@ export function CommandPalette() {
 
   const runSelect = (pick: CmdAction) => {
     setOpen(false);
-    if (pick.traceId) {
+    if (pick.to === '/logs') {
+      navigate({ to: '/logs', search: { category: pick.id === 'logs' ? 'gateway' : 'audit' } });
+    } else if (pick.traceId) {
       navigate({ to: '/admin/trace/$traceId', params: { traceId: pick.traceId } });
     } else {
       // TanStack's typed-routes signature rejects arbitrary strings; the
@@ -154,10 +159,14 @@ export function CommandPalette() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return [...ACTIONS, ...recentTraces];
+    const allowed = ACTIONS.filter(a=>{
+      const permission = permissionForRoute(a.to);
+      return !permission || hasPermission(permission);
+    });
+    if (!q) return [...allowed, ...recentTraces];
     // Traces are a discovery aid — only surface them when the typed query
     // actually looks like a UUID fragment. Otherwise they drown out navs.
-    const navMatches = ACTIONS.filter((a) => {
+    const navMatches = allowed.filter((a) => {
       const label = t(a.labelKey).toLowerCase();
       const kw = a.keywords?.toLowerCase() ?? '';
       return label.includes(q) || kw.includes(q) || a.id.includes(q);

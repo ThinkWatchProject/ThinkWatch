@@ -17,11 +17,11 @@ export interface ApiKeyUsageSummary {
 const EMPTY_OPTIONS: AnalyticsFilterOptions = { models: [], providers: [] };
 
 /** 加载分析页当前权限与时间窗内真实产生过调用的模型与供应商候选项。 */
-export function useAnalyticsFilters(range: string, teamId: string) {
+export function useAnalyticsFilters(range: string, teamId: string, from: number, to: number) {
   const query = useQuery({
-    queryKey: ['analytics', 'filters', { range, team_id: teamId }],
+    queryKey: ['analytics', 'filters', { range, team_id: teamId, from, to }],
     queryFn: ({ signal }) => {
-      const params = new URLSearchParams();
+      const params = new URLSearchParams({ from: String(from), to: String(to) });
       if (range) params.set('range', range);
       if (teamId) params.set('team_id', teamId);
       const qs = params.toString();

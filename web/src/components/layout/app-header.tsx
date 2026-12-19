@@ -35,16 +35,15 @@ const exactBreadcrumbs: Record<string, CrumbEntry> = {
   '/mcp/store': { sectionKey: 'nav.mcpGateway', pageKey: 'nav.mcpStore' },
   '/connections': { sectionKey: 'nav.mcpGateway', pageKey: 'nav.connections' },
   '/analytics/usage': { sectionKey: 'nav.analytics', pageKey: 'nav.usage' },
-  '/analytics/costs': { sectionKey: 'nav.analytics', pageKey: 'nav.costs' },
-  '/logs': { sectionKey: 'nav.logs', pageKey: 'nav.logExplorer' },
-  '/logs/forwarders': { sectionKey: 'nav.logs', pageKey: 'nav.logForwarders' },
+  '/logs': { sectionKey: 'nav.analytics', pageKey: 'nav.logExplorer' },
+  '/logs/forwarders': { sectionKey: 'nav.admin', pageKey: 'nav.logForwarders' },
   '/admin/users': { sectionKey: 'nav.admin', pageKey: 'nav.users' },
   '/admin/teams': { sectionKey: 'nav.admin', pageKey: 'nav.teams' },
   '/admin/roles': { sectionKey: 'nav.admin', pageKey: 'nav.roles' },
   '/admin/settings': { sectionKey: 'nav.admin', pageKey: 'nav.settings' },
   '/admin/api-docs': { sectionKey: 'nav.admin', pageKey: 'nav.apiDocs' },
   '/admin/usage-license': { sectionKey: 'nav.admin', pageKey: 'nav.usageLicense' },
-  '/admin/trace': { sectionKey: 'nav.logs', pageKey: 'nav.trace' },
+  '/admin/trace': { sectionKey: 'nav.analytics', pageKey: 'nav.trace' },
   '/profile': { sectionKey: 'nav.admin', pageKey: 'auth.profile' },
 };
 
@@ -53,7 +52,7 @@ const exactBreadcrumbs: Record<string, CrumbEntry> = {
 /// before `/admin/teams`.
 const prefixBreadcrumbs: { prefix: string; crumb: CrumbEntry }[] = [
   { prefix: '/admin/teams/', crumb: { sectionKey: 'nav.admin', pageKey: 'nav.teams' } },
-  { prefix: '/admin/trace/', crumb: { sectionKey: 'nav.logs', pageKey: 'nav.trace' } },
+  { prefix: '/admin/trace/', crumb: { sectionKey: 'nav.analytics', pageKey: 'nav.trace' } },
 ];
 
 function resolveCrumb(pathname: string): CrumbEntry | undefined {
@@ -73,7 +72,10 @@ interface AppHeaderProps {
 export function AppHeader({ userEmail, onLogout }: AppHeaderProps) {
   const { t } = useTranslation();
   const location = useLocation();
-  const crumb = resolveCrumb(location.pathname);
+  const category = new URLSearchParams(location.searchStr).get('category');
+  const crumb = location.pathname === '/logs' && category !== 'gateway' && category !== 'mcp'
+    ? { sectionKey: 'nav.analytics', pageKey: 'nav.systemLogs' }
+    : resolveCrumb(location.pathname);
 
   return (
     <header className="flex h-16 shrink-0 items-center gap-2 transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12">

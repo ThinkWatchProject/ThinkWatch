@@ -33,7 +33,7 @@ interface AbortSessionResponse {
   trace_ids: string[];
 }
 
-export function InFlightRequestsPanel() {
+export function InFlightRequestsPanel({onTrace}: {onTrace?:(id:string)=>void}={}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [abortingTrace, setAbortingTrace] = useState<string | null>(null);
@@ -123,7 +123,7 @@ export function InFlightRequestsPanel() {
                   const elapsedSecs = Math.max(0, Math.floor((nowMs - item.started_at_ms) / 1000));
                   return (
                     <TableRow key={item.trace_id}>
-                      <TableCell className="font-mono text-xs">{item.trace_id.slice(0, 12)}</TableCell>
+                      <TableCell className="font-mono text-xs">{onTrace?<button type="button" title={item.trace_id} className="text-violet-500 underline" onClick={()=>onTrace(item.trace_id)}>{item.trace_id.slice(0,12)}…</button>:item.trace_id.slice(0,12)}</TableCell>
                       <TableCell className="font-mono text-xs">{item.model}</TableCell>
                       <TableCell className="text-xs">{item.provider ?? '—'}</TableCell>
                       <TableCell className="font-mono text-xs">
