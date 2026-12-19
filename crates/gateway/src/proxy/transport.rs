@@ -96,6 +96,7 @@ pub struct Upstream {
     /// Header templates from the provider row, `{{…}}` unresolved.
     pub headers: Vec<(String, String)>,
     pub shape: Shape,
+    pub quota: Option<crate::provider_quota::Gate>,
     /// 通用自定义 OAuth 上游的分布式凭据句柄（与静态 API Key 互斥）。
     pub oauth: Option<Arc<OAuthAccount>>,
     /// Names the upstream in error messages.
@@ -135,6 +136,7 @@ impl Upstream {
             base_url: base_url.trim_end_matches('/').to_string(),
             headers,
             shape,
+            quota: None,
             oauth: None,
             label: label.to_string(),
             forward_client_identity: false,
@@ -238,6 +240,9 @@ impl Upstream {
             None => vec![],
         };
         for attempt in 0..2 {
+            if let Some(gate) = &self.quota {
+                gate.check().await?;
+            }
             let sent = std::time::Instant::now();
             let response = match send(&self.client, &auth).await {
                 Err(e)
@@ -245,6 +250,9 @@ impl Upstream {
                         && self.on_proxy_fail == tw_config::OnProxyFail::Direct
                         && self.direct_client.is_some() =>
                 {
+                    if let Some(gate) = &self.quota {
+                        gate.check().await?;
+                    }
                     send(self.direct_client.as_ref().unwrap(), &auth).await
                 }
                 other => other,
@@ -263,7 +271,7 @@ impl Upstream {
             if websocket_key.is_some() {
                 return Ok(response);
             }
-            return inspect_status(response, &self.label)
+            return inspect_status(response, &self.label, self.quota.as_ref())
                 .await
                 .map_err(|e| e.error);
         }
@@ -313,6 +321,7 @@ impl Upstream {
         extra: &[(String, String)],
         ctx: &CallCtx,
     ) -> Result<reqwest::Response, Refusal> {
+        // Also covers protocol repairs, stream resends and console model probes.
         if let Shape::Chatgpt(account) = &self.shape {
             return self.send_chatgpt(account, body, path, dialect, ctx).await;
         }
@@ -359,13 +368,13 @@ impl Upstream {
                         .await?;
                 }
             }
-            return inspect_status(resp, &self.label).await;
+            return inspect_status(resp, &self.label, self.quota.as_ref()).await;
         }
 
         let resp = self
             .send_with_proxy_policy(payload, path, query, dialect, extra, ctx, false)
             .await?;
-        inspect_status(resp, &self.label).await
+        inspect_status(resp, &self.label, self.quota.as_ref()).await
     }
 
     /// 按 `on_proxy_fail` 策略发送 HTTP 请求：仅当代理建连阶段失败且配置了 `direct` 时切换直连重发一次。
@@ -477,6 +486,9 @@ impl Upstream {
             request.body(body.clone()).send()
         };
         let send = |headers: Vec<(String, String)>| async {
+            if let Some(gate) = &self.quota {
+                gate.check().await?;
+            }
             match send_on(&self.client, headers.clone()).await {
                 Ok(resp) => Ok(resp),
                 Err(error)
@@ -490,6 +502,9 @@ impl Upstream {
                         "ChatGPT 出站代理建连失败，按 on_proxy_fail=direct 策略改用直连发送"
                     );
                     metrics::counter!("gateway_proxy_fail_direct_total").increment(1);
+                    if let Some(gate) = &self.quota {
+                        gate.check().await?;
+                    }
                     send_on(direct, headers).await.map_err(transport_error)
                 }
                 Err(error) => Err(transport_error(error)),
@@ -507,7 +522,12 @@ impl Upstream {
                 response = send(fresh).await?;
             }
         }
-        inspect_status(response, &self.label).await
+        // Quota headers are also useful on throttled responses.
+        let exhausted = account
+            .observe_quota(response.headers(), self.quota.as_ref())
+            .await;
+        let gate = if exhausted { None } else { self.quota.as_ref() };
+        inspect_status(response, &self.label, gate).await
     }
 
     /// Core's negotiation keys use a resolved account identity. Pass only a
@@ -551,6 +571,9 @@ impl Upstream {
         ctx: &CallCtx,
         skip_static_auth: bool,
     ) -> Result<reqwest::RequestBuilder, GatewayError> {
+        if let Some(gate) = &self.quota {
+            gate.check().await?;
+        }
         let url = self.url(&body, path, query);
 
         let mut req = http.post(&url).header("content-type", "application/json");
@@ -757,7 +780,7 @@ async fn check_status(
     resp: reqwest::Response,
     label: &str,
 ) -> Result<reqwest::Response, GatewayError> {
-    inspect_status(resp, label)
+    inspect_status(resp, label, None)
         .await
         .map_err(|refusal| refusal.error)
 }
@@ -765,6 +788,7 @@ async fn check_status(
 async fn inspect_status(
     resp: reqwest::Response,
     label: &str,
+    gate: Option<&crate::provider_quota::Gate>,
 ) -> Result<reqwest::Response, Refusal> {
     let status = resp.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -774,12 +798,29 @@ async fn inspect_status(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(crate::error::parse_retry_after_seconds);
+        if let Some(gate) = gate {
+            let headers = resp.headers().clone();
+            if let Ok(Ok(body)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                think_watch_common::resources::read_response(resp, tw_gateway::failure::BODY_PEEK),
+            )
+            .await
+            {
+                gate.observe_rejection(status.as_u16(), &headers, &body)
+                    .await;
+            }
+        }
         return Err(GatewayError::UpstreamRateLimited { retry_after_secs }.into());
     }
     if !status.is_success() {
         let retry_after = retry_after(resp.headers());
-        let headers = matches!(status.as_u16(), 400 | 422 | 501).then(|| resp.headers().clone());
+        let headers = (gate.is_some() || matches!(status.as_u16(), 400 | 422 | 501))
+            .then(|| resp.headers().clone());
         let raw = think_watch_common::resources::read_response(resp, 64 * 1024).await;
+        if let (Some(gate), Some(headers), Ok(body)) = (gate, &headers, &raw) {
+            gate.observe_rejection(status.as_u16(), headers, body).await;
+        }
+        let headers = headers.filter(|_| matches!(status.as_u16(), 400 | 422 | 501));
         let body = match &raw {
             Ok(bytes) => String::from_utf8_lossy(bytes),
             Err(error) => std::borrow::Cow::Owned(error.to_string()),

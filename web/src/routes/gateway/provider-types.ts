@@ -49,6 +49,7 @@ export interface Provider {
 
 export interface ProviderStatusSummary {
   provider_id: string;
+  quota_exhausted?: boolean;
   name: string;
   display_name: string;
   provider_type: string;

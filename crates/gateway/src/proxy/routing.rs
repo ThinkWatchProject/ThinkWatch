@@ -13,6 +13,7 @@ use super::GatewayState;
 use crate::call_ctx::CallCtx;
 use crate::error::GatewayError;
 use crate::health::{CircuitBreakerConfig, RouteHealth};
+use crate::provider_quota;
 use crate::provider_slots::{self, Slot};
 use crate::provider_usage::{self, ActiveCharge, RequestCharge};
 use crate::route_caps::{self, Admission, CappedRoutes, RouteCaps};
@@ -510,6 +511,20 @@ async fn pick_admitted<'a>(
         let Some(entry) = pick_with_strategy(group, tried, capped.routes(), ctx).await else {
             return Ok(None);
         };
+        // Quota is shared across routes and models, even for Pin::Only.
+        // Exclude every sibling before reserving concurrency or usage.
+        match provider_quota::retry_after(&ctx.state.redis, entry.provider_id).await {
+            Ok(Some(wait)) => {
+                for route in group.iter().filter(|r| r.provider_id == entry.provider_id) {
+                    capped.add_limit(route.route_id, provider_quota::LABEL.into(), wait, true);
+                }
+                continue;
+            }
+            Err(_) if ctx.fail_closed => {
+                return Err(GatewayError::limiter_unavailable(provider_quota::LABEL));
+            }
+            _ => {}
+        }
         let slot = if let Some(max) = entry.upstream.max_concurrent {
             match provider_slots::try_take(&ctx.state.redis, entry.provider_id, max).await {
                 Ok(Some(slot)) => Some(slot),
@@ -750,6 +765,15 @@ pub(super) async fn select_route_with_failover<'a>(
                         },
                     ));
                 }
+                Err(GatewayError::LocalRateLimited {
+                    label,
+                    retry_after_secs,
+                    ..
+                }) if label == provider_quota::LABEL => {
+                    // A concurrent request depleted the provider after admission.
+                    capped.add_limit(entry.route_id, label, retry_after_secs.into(), true);
+                    continue;
+                }
                 Err(e) if is_upstream_failure(&e) => {
                     tracing::warn!(
                         provider = %entry.provider_name,
@@ -936,6 +960,10 @@ impl Resend {
         at
     }
 
+    pub(crate) async fn block_quota(&self, block: provider_quota::QuotaBlock) {
+        block.record(&self.state.redis, self.provider_id).await;
+    }
+
     pub(crate) async fn refund_provider_request(&self, active: &ActiveCharge) {
         let charge = active.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(charge) = charge {
@@ -957,6 +985,11 @@ impl Resend {
             .await;
         if health.state == tw_breaker::State::Open && !self.pinned_only {
             return false;
+        }
+        match provider_quota::retry_after(&self.state.redis, self.provider_id).await {
+            Ok(Some(_)) => return false,
+            Err(_) if self.fail_closed => return false,
+            _ => {}
         }
         // Assess the retry without the failed attempt's input estimate.
         // Its hold stays live if the retry cannot be sent.

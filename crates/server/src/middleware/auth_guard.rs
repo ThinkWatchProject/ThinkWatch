@@ -161,6 +161,14 @@ impl AuthUser {
         pool: &sqlx::PgPool,
         perm: &str,
     ) -> Result<(), AppError> {
+        Self::check_global_scope(pool, self.claims.sub, perm).await
+    }
+
+    pub(crate) async fn check_global_scope(
+        pool: &sqlx::PgPool,
+        user_id: uuid::Uuid,
+        perm: &str,
+    ) -> Result<(), AppError> {
         // Check direct global assignments + team-inherited roles
         // (team-inherited roles act as global scope).
         let has: bool = sqlx::query_scalar(
@@ -206,7 +214,7 @@ impl AuthUser {
                     )
              )",
         )
-        .bind(self.claims.sub)
+        .bind(user_id)
         .bind(perm)
         .fetch_one(pool)
         .await

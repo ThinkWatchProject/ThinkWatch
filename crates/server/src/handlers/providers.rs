@@ -213,7 +213,8 @@ fn encrypt_aws_secret_in_config(
 mod balance;
 pub(crate) use balance::{
     list_provider_status_summary, list_subscription_resets, read_balance, read_subscription_quota,
-    refresh_provider_status, spawn_provider_status_loop, use_subscription_reset,
+    refresh_provider_status, spawn_provider_status_loop, status_revision, use_subscription_reset,
+    watch_account_quota,
 };
 mod probe;
 pub(crate) use probe::{probe_l1, probe_l3, probe_l3_estimate};
@@ -1095,6 +1096,7 @@ pub async fn delete_provider(
         .await?;
     let name = repo::name_of(&state.db, id).await?;
     let routes_deleted = repo::soft_delete(&state.db, id).await?;
+    think_watch_gateway::provider_quota::forget_provider(&state.redis, id).await;
     think_watch_gateway::proxy::effort::forget_provider(&state.redis, id).await;
 
     state.audit.log(

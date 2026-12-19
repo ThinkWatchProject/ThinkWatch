@@ -1,8 +1,8 @@
 import { PROVIDER_PRESETS } from './provider-presets';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from '@tanstack/react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -32,6 +32,8 @@ import { DEMO_PROVIDERS, DEMO_STATUS, isDevDemoMode } from '@/lib/dev-demo';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
 import { PageHeader } from '@/components/layout/page-header';
+import { useNow } from '@/hooks/use-now';
+import { openLiveSocket } from '@/lib/live-socket';
 import { useClientPagination } from '@/hooks/use-client-pagination';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
@@ -42,9 +44,40 @@ import { EditProviderDialog } from './provider-dialogs';
 import { ProviderProbeDialog } from './provider-probe-dialog';
 import { ProviderProxies } from './provider-proxies';
 
-function formatQuotaRefreshIn(resetsAtMs: number | null): string | null {
+const liveStatusKey = ['admin', 'providers', 'status-summary', 'live'] as const;
+
+function RefreshStatus({ providerId, subscription }: { providerId: string; subscription: boolean }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const refresh = useMutation({
+    mutationFn: () => apiPost<ProviderStatusSummary>(`/api/admin/providers/${providerId}/refresh-status`, {}),
+    onSuccess: async (next) => {
+      const pending = client.isFetching({ queryKey: liveStatusKey });
+      if (pending) await client.cancelQueries({ queryKey: liveStatusKey });
+      client.setQueryData<ProviderStatusSummary[]>(liveStatusKey, (rows) =>
+        rows?.map((row) => row.provider_id === providerId
+          && (row.fetched_at_ms ?? 0) <= (next.fetched_at_ms ?? 0) ? next : row));
+      if (!next.balance && !next.subscription?.windows.length) {
+        toast.info(t(subscription ? 'providers.quotaUnavailable' : 'providers.balanceUnavailable'));
+      }
+      if (pending || !client.getQueryData(liveStatusKey)) {
+        await client.invalidateQueries({ queryKey: liveStatusKey });
+      }
+    },
+    onError: (error) => toast.error(error.message || t('common.operationFailed')),
+  });
+  const label = t('providers.accountStatus.refresh');
+  return (
+    <Button variant="ghost" size="icon-xs" title={label} aria-label={label}
+      disabled={refresh.isPending} onClick={() => refresh.mutate()}>
+      <RefreshCw className={refresh.isPending ? 'animate-spin' : undefined} />
+    </Button>
+  );
+}
+
+function formatQuotaRefreshIn(resetsAtMs: number | null | undefined, now: number): string | null {
   if (!resetsAtMs) return null;
-  const remainingMs = Math.max(0, resetsAtMs - Date.now());
+  const remainingMs = Math.max(0, resetsAtMs - now);
   const totalMinutes = Math.ceil(remainingMs / 60_000);
   if (totalMinutes < 60) return `${totalMinutes}m`;
   const hours = Math.floor(totalMinutes / 60);
@@ -60,15 +93,49 @@ export function ProvidersPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const demoMode = isDevDemoMode();
+  const now = useNow(5000);
+  const [tab, setTab] = useState('providers');
   const providersQuery = useQuery({
     queryKey: ['admin', 'providers', demoMode ? 'demo' : 'live'],
     queryFn: ({ signal }) => demoMode ? Promise.resolve(DEMO_PROVIDERS) : api<Provider[]>('/api/admin/providers', { signal }),
   });
   const statusQuery = useQuery({
-    queryKey: ['admin', 'providers', 'status-summary', demoMode ? 'demo' : 'live'],
+    queryKey: demoMode ? ['admin', 'providers', 'status-summary', 'demo'] : liveStatusKey,
     queryFn: ({ signal }) => demoMode ? Promise.resolve(DEMO_STATUS) : api<ProviderStatusSummary[]>('/api/admin/providers/status-summary', { signal }),
     refetchInterval: demoMode ? false : 30_000,
   });
+  useEffect(() => {
+    if (demoMode || tab !== 'providers') return;
+    // Coalesce bursts, but always read once more if an update arrived
+    // while the previous summary was in flight.
+    let reading = false;
+    let dirty = false;
+    let stopped = false;
+    async function readLatest() {
+      if (reading) {
+        dirty = true;
+        return;
+      }
+      reading = true;
+      do {
+        dirty = queryClient.isFetching({ queryKey: liveStatusKey }) > 0;
+        await queryClient.refetchQueries({ queryKey: liveStatusKey, type: 'active' }, { cancelRefetch: false });
+      } while (dirty && !stopped);
+      reading = false;
+    }
+    const close = openLiveSocket({
+      ticketPath: '/api/admin/providers/ws-ticket',
+      onMessage: (event) => {
+        if (event && typeof event === 'object' && 'type' in event && event.type === 'providers_changed') {
+          void readLatest();
+        }
+      },
+    });
+    return () => {
+      stopped = true;
+      close();
+    };
+  }, [demoMode, tab, queryClient]);
   const statusById = new Map((statusQuery.data ?? []).map((item) => [item.provider_id, item]));
   const providers = providersQuery.data ?? [];
   const loading = providersQuery.isPending;
@@ -82,7 +149,6 @@ export function ProvidersPage() {
   };
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [createProxyOpen, setCreateProxyOpen] = useState(false);
-  const [tab, setTab] = useState('providers');
 
   // Edit state
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -186,9 +252,9 @@ export function ProvidersPage() {
             <Table>
               <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b shadow-[inset_0_-1px_0_var(--border)]">
                 <TableRow>
-                  <TableHead className="text-xs">{t('common.name')}</TableHead>
-                  <TableHead className="text-xs">{t('providers.type')}</TableHead>
-                  <TableHead className="text-xs">{t('providers.accountStatus.column')}</TableHead>
+                  <TableHead className="w-1/4 text-xs">{t('common.name')}</TableHead>
+                  <TableHead className="w-[35%] text-xs">{t('providers.accountStatus.providerColumn')}</TableHead>
+                  <TableHead className="w-2/5 text-xs">{t('providers.accountStatus.quotaColumn')}</TableHead>
                   <TableHead className="text-xs">{t('common.status')}</TableHead>
                   <TableHead className="text-xs">{t('providers.created')}</TableHead>
                   <TableHead className="w-10" />
@@ -197,57 +263,73 @@ export function ProvidersPage() {
               <TableBody>
                 {pager.paginated.map((p) => {
                   const summary = statusById.get(p.id);
+                  const depleted = p.is_active && summary?.quota_exhausted;
                   const meta = summary?.account_meta ?? p.config_json?.account_meta;
                   const planName = chatgptPlanLabel(meta?.plan);
-                  const tightest = summary?.subscription?.windows.reduce<
-                    { window: string; used_percent: number; resets_at_ms: number | null } | null
-                  >((acc, cur) => (!acc || cur.used_percent > acc.used_percent ? cur : acc), null);
+                  const windows = summary?.subscription?.windows ?? [];
+                  const tightest = windows
+                    .filter((w) => w.resets_at_ms == null || w.resets_at_ms > now)
+                    .reduce<(typeof windows)[number] | undefined>(
+                      (acc, cur) => !acc || cur.used_percent > acc.used_percent ? cur : acc, undefined,
+                    );
+                  const resetIn = formatQuotaRefreshIn(tightest?.resets_at_ms, now);
+                  const updated = summary?.fetched_at_ms ? t('providers.accountStatus.updated', {
+                    time: new Date(summary.fetched_at_ms).toLocaleString(i18n.language),
+                  }) : undefined;
+                  const hasSubscription = p.provider_type === 'chatgpt' || p.config_json?.signed_in || p.config_json?.preset === 'zai';
+                  const canRefresh = p.is_active && !demoMode && p.provider_type !== 'bedrock'
+                    && (hasSubscription || p.config_json?.options?.balance !== 'off');
                   const numFmt = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 });
                   return (
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.display_name || p.name}</TableCell>
                     <TableCell>
-                      {p.provider_type === 'chatgpt' ? (
-                        <Badge
-                          variant="secondary"
-                          className="bg-violet-500/10 px-2 py-1 text-xs text-violet-600 dark:text-violet-400"
-                        >
-                          {t('providers.chatgptAccount')}
-                        </Badge>
-                      ) : (
-                        PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
-                          ? <Badge variant="secondary" className="text-xs">{PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label}</Badge>
-                          : <ProviderTypeBadge type={p.provider_type} />
-                      )}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      <div className="flex flex-col gap-1 max-w-56">
-                        {(meta?.needs_login || planName || meta?.email) && (
-                          <div className="flex flex-wrap items-center gap-1">
-                            {meta?.needs_login && (
-                              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-                                {t('providers.accountStatus.needsLogin')}
-                              </Badge>
-                            )}
-                            {planName && (
-                              <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                                {planName}
-                              </Badge>
-                            )}
-                            {meta?.email && (
-                              <span className="truncate text-muted-foreground" title={meta.email}>
-                                {meta.email}
-                              </span>
-                            )}
-                          </div>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          {p.provider_type === 'chatgpt' ? (
+                            <Badge
+                              variant="secondary"
+                              className="bg-violet-500/10 px-2 py-1 text-xs text-violet-600 dark:text-violet-400"
+                            >
+                              {t('providers.chatgptAccount')}
+                            </Badge>
+                          ) : (
+                            PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label
+                              ? <Badge variant="secondary" className="text-xs">{PROVIDER_PRESETS.find((preset) => preset.id === p.config_json?.preset)?.label}</Badge>
+                              : <ProviderTypeBadge type={p.provider_type} />
+                          )}
+                          {planName && (
+                            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                              {planName}
+                            </Badge>
+                          )}
+                          {meta?.needs_login && (
+                            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                              {t('providers.accountStatus.needsLogin')}
+                            </Badge>
+                          )}
+                        </div>
+                        {meta?.email && (
+                          <span className="w-0 min-w-full truncate text-xs text-muted-foreground" title={meta.email}>
+                            {meta.email}
+                          </span>
                         )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="relative pr-10 text-xs" title={updated}>
+                      {canRefresh && (
+                        <div className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground">
+                          <RefreshStatus providerId={p.id} subscription={Boolean(hasSubscription)} />
+                        </div>
+                      )}
+                      <div className="flex min-w-48 flex-col gap-1 whitespace-normal">
                         {tightest && (
                           <div className="flex flex-col gap-1">
-                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
                               <span>{tightest.window} · {Math.round(tightest.used_percent)}%</span>
-                              {formatQuotaRefreshIn(tightest.resets_at_ms) && (
+                              {resetIn && (
                                 <span className="text-muted-foreground">
-                                  {t('providers.quotaRefreshIn', { time: formatQuotaRefreshIn(tightest.resets_at_ms) })}
+                                  {t('providers.quotaRefreshIn', { time: resetIn })}
                                 </span>
                               )}
                               {(summary?.subscription?.reset_credits ?? 0) > 0 && (
@@ -305,10 +387,7 @@ export function ProvidersPage() {
                             {t('providers.accountStatus.balanceReadFailed')}
                           </Badge>
                         )}
-                        {!meta?.needs_login
-                          && !planName
-                          && !meta?.email
-                          && !tightest
+                        {!tightest
                           && !summary?.balance?.wallet
                           && !summary?.balance?.quota
                           && !(summary?.balance?.windows?.length)
@@ -320,8 +399,8 @@ export function ProvidersPage() {
                     </TableCell>
                     <TableCell>
                       <StatusIndicator
-                        status={p.is_active ? 'healthy' : 'inactive'}
-                        label={p.is_active ? t('common.active') : t('common.inactive')}
+                        status={depleted ? 'down' : p.is_active ? 'healthy' : 'inactive'}
+                        label={depleted ? t('providers.accountStatus.exhausted') : p.is_active ? t('common.active') : t('common.inactive')}
                         showLabel
                       />
                     </TableCell>

@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "Consultar cuota de suscripción",
     "quotaUnavailable": "No hay cuota de suscripción disponible.",
     "quotaResets": "Se restablece el {{date}}",
-    "quotaRefreshIn": "Se actualiza en {{time}}",
+    "quotaRefreshIn": "Se restablece en {{time}}",
     "resetCredits": {
       "title": "Créditos de restablecimiento de cuota",
       "available": "{{count}} disponibles",
@@ -712,7 +712,11 @@
       "verifyAndImport": "Verificar e importar"
     },
     "accountStatus": {
-      "column": "Cuenta y cuota",
+      "providerColumn": "Proveedor",
+      "quotaColumn": "Cuota",
+      "refresh": "Actualizar cuota",
+      "updated": "Última actualización {{time}}",
+      "exhausted": "Cuota agotada",
       "needsLogin": "Requiere inicio de sesión",
       "balanceReadFailed": "Error de saldo"
     },

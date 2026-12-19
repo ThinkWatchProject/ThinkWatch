@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "구독 할당량 조회",
     "quotaUnavailable": "사용 가능한 구독 할당량이 없습니다.",
     "quotaResets": "{{date}} 초기화",
-    "quotaRefreshIn": "{{time}} 후 새로고침",
+    "quotaRefreshIn": "{{time}} 후 초기화",
     "resetCredits": {
       "title": "할당량 초기화 크레딧",
       "available": "{{count}}개 사용 가능",
@@ -712,7 +712,11 @@
       "verifyAndImport": "검증 및 가져오기"
     },
     "accountStatus": {
-      "column": "계정 및 할당량",
+      "providerColumn": "공급자",
+      "quotaColumn": "할당량",
+      "refresh": "할당량 새로고침",
+      "updated": "마지막 업데이트 {{time}}",
+      "exhausted": "할당량 소진",
       "needsLogin": "로그인 필요",
       "balanceReadFailed": "잔액 조회 실패"
     },
