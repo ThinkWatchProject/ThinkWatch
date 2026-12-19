@@ -1,3 +1,4 @@
+pub mod statistics;
 use axum::Json;
 use axum::extract::{Query, State};
 use chrono::Datelike;
@@ -208,6 +209,7 @@ fn format_api_key_label(name: &str, key_prefix: &str) -> String {
 /// 供分析页筛选下拉框使用的 API 密钥摘要项。
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AnalyticsKeyOption {
+    pub user_id: Option<uuid::Uuid>,
     pub id: uuid::Uuid,
     pub lineage_id: uuid::Uuid,
     pub name: String,
@@ -252,6 +254,7 @@ pub async fn list_analytics_keys(
     let items = rows
         .into_iter()
         .map(|r| AnalyticsKeyOption {
+            user_id: r.user_id,
             id: r.id,
             lineage_id: r.lineage_id,
             name: r.name,
@@ -373,6 +376,8 @@ pub struct AnalyticsFilterOptions {
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct AnalyticsFiltersQuery {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
     /// 时间范围：`24h` | `7d` | `30d`（默认）| `mtd`。
     pub range: Option<String>,
     /// 可选团队范围过滤。
@@ -406,7 +411,11 @@ pub async fn list_analytics_filters(
 
     let now = chrono::Utc::now();
     let window_start = resolve_analytics_window_start(params.range.as_deref(), "30d", now);
-    let from = window_start.format("%Y-%m-%d %H:%M:%S").to_string();
+    let from = params.from.unwrap_or_else(|| window_start.timestamp());
+    let to = params.to.unwrap_or_else(|| now.timestamp() + 1);
+    if from < 86400 || to <= from || to - from > 90 * 86400 || to > 4_102_444_800 {
+        return Err(AppError::BadRequest("Invalid analytics period".into()));
+    }
     let ch = ch_client(&state)?;
     let scope = ScopeSql {
         user_ids: user_filter.as_deref(),
@@ -424,7 +433,7 @@ pub async fn list_analytics_filters(
     let models_sql = format!(
         "SELECT ifNull(model_id, '') AS val \
          FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         PREWHERE created_at >= fromUnixTimestamp64Second(toInt64(?)) AND created_at < fromUnixTimestamp64Second(toInt64(?)){scope_sql} \
          WHERE ifNull(model_id, '') != '' \
          GROUP BY val \
          ORDER BY count() DESC, val ASC \
@@ -433,7 +442,7 @@ pub async fn list_analytics_filters(
     let providers_sql = format!(
         "SELECT ifNull(provider, '') AS val \
          FROM gateway_logs \
-         PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
+         PREWHERE created_at >= fromUnixTimestamp64Second(toInt64(?)) AND created_at < fromUnixTimestamp64Second(toInt64(?)){scope_sql} \
          WHERE ifNull(provider, '') != '' \
          GROUP BY val \
          ORDER BY count() DESC, val ASC \
@@ -442,10 +451,10 @@ pub async fn list_analytics_filters(
 
     let (model_res, provider_res) = tokio::join!(
         scope
-            .bind(ch.query(&models_sql).bind(&from))
+            .bind(ch.query(&models_sql).bind(from).bind(to))
             .fetch_all::<DimVal>(),
         scope
-            .bind(ch.query(&providers_sql).bind(&from))
+            .bind(ch.query(&providers_sql).bind(from).bind(to))
             .fetch_all::<DimVal>(),
     );
 

@@ -11,7 +11,7 @@
  * rejected fetch and falls back to a terminal card variant.
  */
 
-import { Suspense, type ReactNode, use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, type ReactNode, use, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Area, AreaChart } from 'recharts';
 import { toast } from 'sonner';
@@ -314,6 +314,7 @@ function useCounter(target: number, duration = 1200) {
 export function StatCard({ label, value, format, delta, spark, loading, chartIndex, prev }: StatCardProps) {
   const { t } = useTranslation();
   const animated = useCounter(value);
+  const fillId = useId();
   const data = useMemo(() => spark.map((v, i) => ({ i, v })), [spark]);
   const config = {
     v: { label, color: `var(--chart-${chartIndex})` },
@@ -377,7 +378,7 @@ export function StatCard({ label, value, format, delta, spark, loading, chartInd
         <ChartContainer config={config} className="aspect-auto h-14 w-full">
           <AreaChart data={data} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
             <defs>
-              <linearGradient id={`stat-fill-${chartIndex}`} x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor="var(--color-v)" stopOpacity={0.4} />
                 <stop offset="100%" stopColor="var(--color-v)" stopOpacity={0} />
               </linearGradient>
@@ -392,7 +393,7 @@ export function StatCard({ label, value, format, delta, spark, loading, chartInd
               type="monotone"
               stroke="var(--color-v)"
               strokeWidth={1.6}
-              fill={`url(#stat-fill-${chartIndex})`}
+              fill={`url(#${fillId})`}
               isAnimationActive={false}
             />
           </AreaChart>

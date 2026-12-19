@@ -32,10 +32,14 @@ interface TraceResponse {
 /// chronological fan-out of a single request across the three log
 /// tables (gateway_logs, mcp_logs, audit_logs).
 export function TracePage() {
+  const params = useParams({ strict: false }) as { traceId?: string };
+  return <TraceLookup key={params.traceId} initialId={params.traceId} />;
+}
+
+export function TraceLookup({ initialId, embedded = false }: { initialId?: string; embedded?: boolean }) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const params = useParams({ strict: false }) as { traceId?: string };
-  const traceId = params.traceId;
+  const [traceId, setTraceId] = useState(initialId);
   const [traceInput, setTraceInput] = useState(traceId ?? '');
   // Auto-poll keeps the timeline fresh while a long-running request
   // is still emitting events. Defaults on so the operator doesn't
@@ -46,8 +50,7 @@ export function TracePage() {
   const traceQuery = useQuery({
     queryKey: ['admin', 'trace', traceId],
     queryFn: traceId
-      ? ({ signal }) =>
-          api<TraceResponse>(`/api/admin/trace/${encodeURIComponent(traceId)}`, { signal })
+      ? ({ signal }) => api<TraceResponse>(`/api/admin/trace/${encodeURIComponent(traceId)}`, { signal })
       : skipToken,
     refetchInterval: autoRefresh ? 5_000 : false,
   });
@@ -61,7 +64,8 @@ export function TracePage() {
     e.preventDefault();
     const id = traceInput.trim();
     if (!id) return;
-    void navigate({ to: '/admin/trace/$traceId', params: { traceId: id } });
+    if (embedded) setTraceId(id);
+    else void navigate({ to: '/admin/trace/$traceId', params: { traceId: id } });
   };
 
   // Render timestamps in the user's locale so a second of clock skew
@@ -72,32 +76,30 @@ export function TracePage() {
     return `${d.toLocaleTimeString(i18n.language, { hour12: false })}.${String(d.getMilliseconds()).padStart(3, '0')}`;
   };
 
-
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{t('trace.title')}</h1>
-        <p className="text-muted-foreground">{t('trace.subtitle')}</p>
-      </div>
+      {!embedded && (
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('trace.title')}</h1>
+          <p className="text-muted-foreground">{t('trace.subtitle')}</p>
+        </div>
+      )}
 
-      <form onSubmit={handleSubmit} className="flex items-center gap-2">
+      <form onSubmit={handleSubmit} className="flex flex-wrap items-center gap-2">
         <Input
           value={traceInput}
           onChange={(e) => setTraceInput(e.target.value)}
           placeholder={t('trace.inputPlaceholder')}
-          className="max-w-md font-mono text-xs"
+          className="min-w-44 flex-1 max-w-md font-mono text-xs"
           aria-label={t('trace.inputPlaceholder')}
         />
         <Button type="submit" disabled={!traceInput.trim()}>
           <Search className="mr-1.5 h-4 w-4" />
           {t('trace.lookup')}
         </Button>
-        {params.traceId && (
+        {traceId && (
           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <Checkbox
-              checked={autoRefresh}
-              onCheckedChange={(v) => setAutoRefresh(v === true)}
-            />
+            <Checkbox checked={autoRefresh} onCheckedChange={(v) => setAutoRefresh(v === true)} />
             {t('trace.autoRefresh')}
           </label>
         )}
@@ -115,10 +117,21 @@ export function TracePage() {
       {!loading && data && (
         <Card>
           <CardHeader>
-            <CardTitle className="font-mono text-sm">{data.trace_id}</CardTitle>
-            <CardDescription>
-              {t('trace.eventCount', { count: data.events.length })}
-            </CardDescription>
+            <CardTitle className="break-all font-mono text-sm">
+              {embedded ? (
+                <a
+                  className="underline"
+                  href={'/admin/trace/' + encodeURIComponent(data.trace_id)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {data.trace_id}
+                </a>
+              ) : (
+                data.trace_id
+              )}
+            </CardTitle>
+            <CardDescription>{t('trace.eventCount', { count: data.events.length })}</CardDescription>
           </CardHeader>
           <CardContent>
             {data.events.length === 0 ? (
@@ -130,7 +143,7 @@ export function TracePage() {
         </Card>
       )}
 
-      {!loading && !data && !params.traceId && (
+      {!loading && !data && !traceId && (
         <Alert>
           <AlertCircle className="h-4 w-4" />
           <AlertDescription>{t('trace.howToFind')}</AlertDescription>
@@ -196,10 +209,7 @@ function Waterfall({
       const code = parseInt(evt.status, 10);
       // gateway uses HTTP codes (>= 400 is error). mcp emits "ok" /
       // "error" string statuses; both flow through here.
-      return (
-        (Number.isFinite(code) && code >= 400) ||
-        evt.status === 'error'
-      );
+      return (Number.isFinite(code) && code >= 400) || evt.status === 'error';
     }
     return false;
   };
@@ -210,11 +220,11 @@ function Waterfall({
     }
     switch (evt.kind) {
       case 'gateway':
-        return 'var(--chart-1)';
+        return '#8b78f7';
       case 'mcp':
-        return 'var(--chart-2)';
+        return '#37c3ad';
       case 'audit':
-        return 'var(--chart-3)';
+        return '#61a1fa';
       case 'app':
         // App-log entries (best-effort substring match against
         // tracing event fields for the last 1h) — use a muted tone
@@ -235,11 +245,11 @@ function Waterfall({
   }));
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 overflow-x-auto">
       <svg
         viewBox={`0 0 ${TRACK_W} ${totalH}`}
         preserveAspectRatio="none"
-        className="h-auto w-full font-mono"
+        className="h-auto w-full min-w-[560px] font-mono"
         role="img"
         aria-label="Request trace waterfall"
       >
@@ -295,9 +305,7 @@ function Waterfall({
           // truncates at 120 chars for layout). SVG `<a>` renders as
           // a normal anchor that pointer events bubble through to.
           const appLogsHref =
-            evt.kind === 'app'
-              ? `/logs?category=app&q=${encodeURIComponent(traceId)}`
-              : null;
+            evt.kind === 'app' ? `/logs?category=app&q=${encodeURIComponent(traceId)}` : null;
           const rowContent = (
             <>
               <title>{tooltip}</title>
@@ -342,12 +350,7 @@ function Waterfall({
             </>
           );
           return appLogsHref ? (
-            <a
-              key={`${evt.kind}-${evt.id}-${i}`}
-              href={appLogsHref}
-              target="_blank"
-              rel="noreferrer"
-            >
+            <a key={`${evt.kind}-${evt.id}-${i}`} href={appLogsHref} target="_blank" rel="noreferrer">
               {rowContent}
             </a>
           ) : (
@@ -357,29 +360,17 @@ function Waterfall({
       </svg>
 
       {/* Legend */}
-      <div className="flex items-center gap-4 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
         <span className="flex items-center gap-1.5">
-          <span
-            className="inline-block h-2 w-3 rounded-sm"
-            style={{ background: 'var(--chart-1)' }}
-            aria-hidden
-          />
+          <span className="inline-block h-2 w-3 rounded-sm" style={{ background: '#8b78f7' }} aria-hidden />
           gateway
         </span>
         <span className="flex items-center gap-1.5">
-          <span
-            className="inline-block h-2 w-3 rounded-sm"
-            style={{ background: 'var(--chart-2)' }}
-            aria-hidden
-          />
+          <span className="inline-block h-2 w-3 rounded-sm" style={{ background: '#37c3ad' }} aria-hidden />
           mcp
         </span>
         <span className="flex items-center gap-1.5">
-          <span
-            className="inline-block h-2 w-3 rounded-sm"
-            style={{ background: 'var(--chart-3)' }}
-            aria-hidden
-          />
+          <span className="inline-block h-2 w-3 rounded-sm" style={{ background: '#61a1fa' }} aria-hidden />
           audit
         </span>
         <span className="flex items-center gap-1.5">

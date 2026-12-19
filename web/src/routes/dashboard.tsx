@@ -183,8 +183,8 @@ export function DashboardPage() {
     (provider: ProviderHealth) => {
       if (provider.kind !== 'ai' || !canViewAnalytics) return;
       void navigate({
-        to: '/analytics/costs',
-        search: { provider: provider.provider, range },
+        to: '/analytics/usage',
+        search: { provider: provider.provider, range, metric: 'cost' },
       });
     },
     [canViewAnalytics, navigate, range],
@@ -201,8 +201,8 @@ export function DashboardPage() {
       }
       if (canViewAnalytics) {
         void navigate({
-          to: '/analytics/costs',
-          search: { group_by: 'user', range },
+          to: '/analytics/usage',
+          search: { group_by: 'user', range, metric: 'cost' },
         });
       }
     },

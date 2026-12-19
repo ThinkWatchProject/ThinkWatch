@@ -62,11 +62,7 @@ describe('parseQuery', () => {
   it('re-quotes excluded values that contain whitespace, comma, or colon', () => {
     // The backend's exclude splitter treats commas as separators, so
     // anything that looks like a delimiter has to be wrapped to
-    // round-trip cleanly. (Embedded quotes / backslashes inside an
-    // already-quoted value are not currently supported by the
-    // top-level regex — its `[^"]*` alternative stops at the first
-    // inner quote — that's a parser limitation, not what this test
-    // is pinning.)
+    // round-trip cleanly.
     const out = parseQuery('-tag:"a,b" -path:"with space"');
     expect(out.excludes).toEqual(['tag:"a,b"', 'path:"with space"']);
   });

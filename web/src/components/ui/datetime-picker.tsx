@@ -1,5 +1,5 @@
 import { useState, useCallback, useMemo } from 'react';
-import { format, parse, isValid, subHours, subDays } from 'date-fns';
+import { format, parseISO, isValid, subHours, subDays } from 'date-fns';
 import type { Locale } from 'date-fns';
 import { zhCN } from 'date-fns/locale/zh-CN';
 import { zhTW } from 'date-fns/locale/zh-TW';
@@ -15,6 +15,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 
 const LOCALE_MAP: Record<string, Locale> = {
@@ -33,6 +34,7 @@ const LOCALE_MAP: Record<string, Locale> = {
 };
 
 interface DateTimeRangePickerProps {
+  onRangeChange?: (from: string, to: string) => void;
   from: string;
   to: string;
   onFromChange: (value: string) => void;
@@ -42,7 +44,7 @@ interface DateTimeRangePickerProps {
 
 function parseValue(v: string): Date | undefined {
   if (!v) return undefined;
-  const d = parse(v, "yyyy-MM-dd'T'HH:mm", new Date());
+  const d = parseISO(v);
   return isValid(d) ? d : undefined;
 }
 
@@ -69,27 +71,25 @@ const PRESETS: { key: PresetKey; getRange: () => [Date, Date] }[] = [
   { key: 'last30d', getRange: () => [subDays(new Date(), 30), new Date()] },
 ];
 
-export function DateTimeRangePicker({ from, to, onFromChange, onToChange, className }: DateTimeRangePickerProps) {
+export function DateTimeRangePicker({ from, to, onFromChange, onToChange, onRangeChange, className }: DateTimeRangePickerProps) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
   const locale = useMemo(() => LOCALE_MAP[i18n.language] ?? enUS, [i18n.language]);
 
+  const mobile = useIsMobile();
   const fromDate = parseValue(from);
   const toDate = parseValue(to);
   const fromTime = toTimeStr(fromDate, '00:00');
   const toTime = toTimeStr(toDate, '23:59');
 
+  const setRange = useCallback((start:string,end:string)=>{
+    if(onRangeChange)onRangeChange(start,end);
+    else {onFromChange(start);onToChange(end);}
+  },[onRangeChange,onFromChange,onToChange]);
+
   const handleRangeSelect = useCallback((range: DateRange | undefined) => {
-    if (!range) return;
-    if (range.from) {
-      onFromChange(combine(range.from, fromTime));
-    }
-    if (range.to) {
-      onToChange(combine(range.to, toTime));
-    } else if (range.from && !range.to) {
-      onToChange('');
-    }
-  }, [onFromChange, onToChange, fromTime, toTime]);
+    if(range?.from)setRange(combine(range.from,fromTime),range.to?combine(range.to,toTime):'');
+  }, [setRange,fromTime,toTime]);
 
   const handleFromTime = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const time = e.target.value;
@@ -106,16 +106,14 @@ export function DateTimeRangePicker({ from, to, onFromChange, onToChange, classN
   }, [onToChange, toDate]);
 
   const handleClear = useCallback(() => {
-    onFromChange('');
-    onToChange('');
-  }, [onFromChange, onToChange]);
+    setRange('','');
+  }, [setRange]);
 
   const applyPreset = useCallback((getRange: () => [Date, Date]) => {
     const [s, e] = getRange();
-    onFromChange(formatDt(s));
-    onToChange(formatDt(e));
+    setRange(formatDt(s),formatDt(e));
     setOpen(false);
-  }, [onFromChange, onToChange]);
+  }, [setRange]);
 
   const hasValue = fromDate || toDate;
 
@@ -168,9 +166,9 @@ export function DateTimeRangePicker({ from, to, onFromChange, onToChange, classN
           )}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-auto p-0" align="start">
-        <div className="flex">
-          <div className="border-r px-2 py-3 flex flex-col gap-1 min-w-[7rem]">
+      <PopoverContent className="w-auto max-w-[96vw] max-h-[85vh] overflow-auto p-0" align="start">
+        <div className="flex flex-col md:flex-row">
+          <div className="border-b md:border-b-0 md:border-r px-2 py-3 grid grid-cols-3 md:flex md:flex-col gap-1 min-w-[7rem]">
             {PRESETS.map(({ key, getRange }) => (
               <Button
                 key={key}
@@ -188,11 +186,11 @@ export function DateTimeRangePicker({ from, to, onFromChange, onToChange, classN
               mode="range"
               selected={{ from: fromDate, to: toDate }}
               onSelect={handleRangeSelect}
-              numberOfMonths={2}
+              numberOfMonths={mobile?1:2}
               locale={locale}
               autoFocus
             />
-            <div className="border-t px-3 py-2 flex items-center gap-4">
+            <div className="border-t px-3 py-2 flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1.5">
                 <Label className="text-xs text-muted-foreground whitespace-nowrap">{t('logs.dateFrom', 'From')}</Label>
                 <Input type="time" value={fromTime} onChange={handleFromTime} className="h-7 w-[6.5rem] text-xs" disabled={!fromDate} />

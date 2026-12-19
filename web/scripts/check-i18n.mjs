@@ -117,8 +117,11 @@ const DYNAMIC_ENUMS = {
   // Tier names come from crates/server/src/handlers/usage_license.rs::tiers()
   // lowercased client-side. Keep in sync with the backend array.
   'usageLicense.tier.${_}': ['starter', 'growth', 'scale', 'enterprise', 'custom'],
-  'analyticsCosts.range_${_}': ['24h', '7d', '30d', 'mtd'],
-  'analyticsCosts.group.${_}': ['model', 'api_key', 'user', 'cost_center', 'provider'],
+  'stats.metric.${_}': ['requests', 'tokens', 'cost', 'success', 'latency', 'cache'],
+  'stats.group.${_}': ['model', 'provider', 'api_key', 'user', 'team', 'cost_center'],
+  'stats.period.${_}': ['today', 'yesterday', '24h', '7d', '30d', 'mtd'],
+  'stats.chart.${_}': ['area', 'bar', 'line'],
+  'stats.${_}': ['hour', 'day'],
   'dashboard.range.${_}': ['24h', '7d', '30d'],
   'models.costPreview.${_}': ['input', 'output'],
   // Routing strategy / affinity / circuit-breaker enums — kept in

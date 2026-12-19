@@ -739,6 +739,10 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             "/api/analytics/filters",
             get(handlers::analytics::list_analytics_filters),
         )
+        .route(
+            "/api/analytics/statistics",
+            get(handlers::analytics::statistics::statistics),
+        )
         .route("/api/analytics/usage", get(handlers::analytics::get_usage))
         .route(
             "/api/analytics/usage/stats",

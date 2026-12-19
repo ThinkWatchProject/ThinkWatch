@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 
 export interface AnalyticsKeyOption {
+  user_id: string | null;
   id: string;
   lineage_id: string;
   name: string;

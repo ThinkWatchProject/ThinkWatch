@@ -22,7 +22,6 @@ import {
   Server,
   Wrench,
   BarChart3,
-  DollarSign,
   Users,
   UsersRound,
   Shield,
@@ -31,7 +30,7 @@ import {
   BookOpen,
   FileCode2,
   Gauge,
-  GitBranch,
+  TerminalSquare,
   Filter,
   Store,
 } from 'lucide-react';
@@ -45,6 +44,7 @@ interface NavItem {
   titleKey: string;
   icon: typeof LayoutDashboard;
   href: string;
+  category?: 'gateway' | 'audit';
 }
 interface NavGroup {
   labelKey: string;
@@ -86,15 +86,8 @@ const navGroups: NavGroup[] = [
     labelKey: 'nav.analytics',
     items: [
       { titleKey: 'nav.usage', icon: BarChart3, href: '/analytics/usage' },
-      { titleKey: 'nav.costs', icon: DollarSign, href: '/analytics/costs' },
-    ],
-  },
-  {
-    labelKey: 'nav.logs',
-    items: [
-      { titleKey: 'nav.logExplorer', icon: ScrollText, href: '/logs' },
-      { titleKey: 'nav.trace', icon: GitBranch, href: '/admin/trace' },
-      { titleKey: 'nav.logForwarders', icon: Forward, href: '/logs/forwarders' },
+      { titleKey: 'nav.logExplorer', icon: ScrollText, href: '/logs', category: 'gateway' },
+      { titleKey: 'nav.systemLogs', icon: TerminalSquare, href: '/logs', category: 'audit' },
     ],
   },
   {
@@ -105,6 +98,7 @@ const navGroups: NavGroup[] = [
       { titleKey: 'nav.roles', icon: Shield, href: '/admin/roles' },
       { titleKey: 'nav.settings', icon: Settings, href: '/admin/settings' },
       { titleKey: 'nav.apiDocs', icon: FileCode2, href: '/admin/api-docs' },
+      { titleKey: 'nav.logForwarders', icon: Forward, href: '/logs/forwarders' },
       { titleKey: 'nav.usageLicense', icon: Gauge, href: '/admin/usage-license' },
     ],
   },
@@ -115,6 +109,8 @@ export function AppSidebar() {
   const navigate = useNavigate();
   const location = useLocation();
   const currentPath = location.pathname;
+  const category = new URLSearchParams(location.searchStr).get('category');
+  const logSection = category === 'gateway' || category === 'mcp' ? 'gateway' : 'audit';
 
   return (
     <Sidebar collapsible="icon">
@@ -175,13 +171,15 @@ export function AppSidebar() {
                 {group.items.map((item) => {
                   // Exact match only. Sub-paths are not auto-highlighted to
                   // avoid sibling collisions like /logs vs /logs/forwarders.
-                  const isActive = currentPath === item.href;
+                  const isActive = currentPath === item.href && (!item.category || item.category === logSection);
                   return (
                     <SidebarMenuItem key={item.titleKey}>
                       <SidebarMenuButton
                         tooltip={t(item.titleKey)}
                         isActive={isActive}
-                        onClick={() => navigate({ to: item.href as '/' })}
+                        onClick={() => item.category
+                          ? navigate({ to: '/logs', search: { category: item.category } })
+                          : navigate({ to: item.href as '/' })}
                       >
                         <item.icon />
                         <span>{t(item.titleKey)}</span>

@@ -15,7 +15,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertCircle, Inbox, RefreshCw, Trash2 } from 'lucide-react';
-import { api, apiDelete, apiPost } from '@/lib/api';
+import { api, apiDelete, apiPost, hasPermission } from '@/lib/api';
 import { toast } from 'sonner';
 
 interface OutboxRow {
@@ -130,7 +130,7 @@ export function OutboxBacklogDialog({
 
   return (
     <Dialog open={!!forwarderId} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center justify-between gap-3">
             <span>
@@ -196,23 +196,23 @@ export function OutboxBacklogDialog({
             {data.items.map((r) => (
               <div
                 key={r.id}
-                className="grid grid-cols-[1fr_110px_90px_70px_auto] items-center gap-3 rounded border bg-muted/30 p-3 text-sm"
+                className="grid grid-cols-2 md:grid-cols-[1fr_110px_90px_70px_auto] items-center gap-3 rounded border bg-muted/30 p-3 text-sm"
               >
                 <div className="min-w-0 space-y-1">
                   {r.forwarder_url && (
                     <div
                       className="truncate font-mono text-[10px] text-muted-foreground"
-                      title={r.forwarder_url}
+                      title={r.forwarder_name??undefined}
                     >
-                      {r.forwarder_url}
+                      {r.forwarder_name??'Webhook'}
                     </div>
                   )}
                   {r.last_error && (
                     <div
                       className="truncate font-mono text-[10px] text-destructive"
-                      title={r.last_error}
+                      title={r.last_error.replace(/https?:\/\/\S+/g,'••••')}
                     >
-                      {r.last_error}
+                      {r.last_error.replace(/https?:\/\/\S+/g,'••••')}
                     </div>
                   )}
                 </div>
@@ -246,7 +246,7 @@ export function OutboxBacklogDialog({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7"
-                    disabled={busyId === r.id}
+                    disabled={busyId === r.id || !hasPermission('log_forwarders:write')}
                     onClick={() => handleRetry(r.id)}
                     aria-label={t('webhookOutbox.retry')}
                     title={t('webhookOutbox.retry')}
@@ -257,7 +257,7 @@ export function OutboxBacklogDialog({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-destructive"
-                    disabled={busyId === r.id}
+                    disabled={busyId === r.id || !hasPermission('log_forwarders:write')}
                     onClick={() => handleDelete(r.id)}
                     aria-label={t('webhookOutbox.delete')}
                     title={t('webhookOutbox.delete')}

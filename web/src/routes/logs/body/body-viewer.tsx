@@ -553,6 +553,8 @@ function RawBodyPanel({
 // ---------------------------------------------------------------------------
 
 export function BodyViewer({
+  side,
+  onTraceId,
   category,
   logId,
   totalBytes,
@@ -562,6 +564,8 @@ export function BodyViewer({
   logId: string;
   totalBytes: number | null;
   outputTokens?: number | null;
+  side?: 'request'|'response';
+  onTraceId?: (id:string)=>void;
 }) {
   const { t } = useTranslation();
   const [state, setState] = useState<BodyState>({ kind: 'idle' });
@@ -580,14 +584,17 @@ export function BodyViewer({
         ? `/api/admin/gateway/logs/${encodeURIComponent(logId)}/body`
         : `/api/admin/mcp/logs/${encodeURIComponent(logId)}/body`;
     api<GatewayBodyResponse | McpBodyResponse>(path)
-      .then((data) => setState({ kind: 'ok', data }))
+      .then((data) => {
+        if (data.trace_id) onTraceId?.(data.trace_id);
+        setState({ kind: 'ok', data });
+      })
       .catch((err: unknown) =>
         setState({
           kind: 'err',
           msg: err instanceof Error ? err.message : 'unknown',
         }),
       );
-  }, [category, logId, state.kind]);
+  }, [category, logId, state.kind, onTraceId]);
 
   const parsedGateway = useMemo(() => {
     if (state.kind !== 'ok' || category !== 'gateway') return null;
@@ -652,18 +659,18 @@ export function BodyViewer({
     return (
       <div className="space-y-3 rounded-md border bg-card p-3">
         {statusLabel && <div className="text-xs italic text-muted-foreground">{statusLabel}</div>}
-        <RawBodyPanel
+        {side!=='response'&&<RawBodyPanel
           label={t('logs.bodies.arguments')}
           body={d.tool_arguments}
           bytes={d.arguments_bytes}
           downloadName={`${logId}-arguments.json`}
-        />
-        <RawBodyPanel
+        />}
+        {side!=='request'&&<RawBodyPanel
           label={t('logs.bodies.result')}
           body={d.tool_result}
           bytes={d.result_bytes}
           downloadName={`${logId}-result.json`}
-        />
+        />}
       </div>
     );
   }
@@ -711,7 +718,7 @@ export function BodyViewer({
       {activeView === 'parsed' && parsedGateway ? (
         <div className="space-y-4">
           {/* 请求区 */}
-          <section className="space-y-2">
+          {side!=='response'&&<section className="space-y-2">
             <div className="flex items-baseline gap-2 border-b pb-1.5">
               <h4 className="text-xs font-semibold text-foreground">{t('logs.bodies.request')}</h4>
               {reqSizeLabel && (
@@ -727,10 +734,10 @@ export function BodyViewer({
             ) : (
               <div className="text-xs italic text-muted-foreground">{t('logs.bodies.noBody')}</div>
             )}
-          </section>
+          </section>}
 
           {/* 回答区 */}
-          <section className="space-y-2">
+          {side!=='request'&&<section className="space-y-2">
             <div className="flex flex-wrap items-baseline gap-2 border-b pb-1.5">
               <h4 className="text-xs font-semibold text-foreground">{t('logs.bodies.answer')}</h4>
               <span className="text-xs tabular-nums text-muted-foreground">
@@ -755,22 +762,22 @@ export function BodyViewer({
             ) : (
               <div className="text-xs italic text-muted-foreground">{t('logs.bodies.noBody')}</div>
             )}
-          </section>
+          </section>}
         </div>
       ) : (
         <div className="space-y-4">
-          <RawBodyPanel
+          {side!=='response'&&<RawBodyPanel
             label={t('logs.bodies.request')}
             body={d.request_body}
             bytes={d.request_body_bytes}
             downloadName={`${logId}-request.json`}
-          />
-          <RawBodyPanel
+          />}
+          {side!=='request'&&<RawBodyPanel
             label={t('logs.bodies.response')}
             body={d.response_body}
             bytes={d.response_body_bytes}
             downloadName={`${logId}-response.json`}
-          />
+          />}
         </div>
       )}
     </div>

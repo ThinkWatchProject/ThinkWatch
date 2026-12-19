@@ -30,6 +30,7 @@ export interface Provider {
    * 服务端会对敏感密文脱敏，仅返回 encrypted 标记与脱敏后的 account_meta。
    */
   config_json?: {
+    monthly_usd_cents?: number;
     preset?: string;
     options?: ProviderOptions;
     aws_access_key_id?: string;

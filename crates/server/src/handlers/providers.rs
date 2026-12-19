@@ -794,6 +794,13 @@ impl BedrockAuthUpdate {
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct UpdateProviderRequest {
+    /// Configured monthly subscription fee in USD cents. Null clears it.
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::serde_util::deserialize_some"
+    )]
+    #[schema(value_type = Option<i64>)]
+    pub monthly_usd_cents: Option<Option<i64>>,
     pub account_login_id: Option<Uuid>,
     pub(crate) options: Option<ProviderOptions>,
     bedrock_auth: Option<BedrockAuthUpdate>,
@@ -927,6 +934,18 @@ pub async fn update_provider(
     } else {
         serde_json::json!({})
     };
+    if let Some(amount) = req.monthly_usd_cents {
+        if !is_chatgpt || amount.is_some_and(|v| !(0..=100_000_000).contains(&v)) {
+            return Err(AppError::BadRequest(
+                "Invalid ChatGPT subscription amount".into(),
+            ));
+        }
+        if let Some(cents) = amount {
+            config_json["monthly_usd_cents"] = cents.into();
+        } else if let Some(fields) = config_json.as_object_mut() {
+            fields.remove("monthly_usd_cents");
+        }
+    }
     if let Some(options) = &req.options {
         options.validate(&existing.provider_type)?;
         state

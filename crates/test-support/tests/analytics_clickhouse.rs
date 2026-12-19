@@ -137,7 +137,7 @@ async fn analytics_costs_endpoint_returns_recorded_spend() {
 
     // Wait for the row to be visible to CH first.
     let ch = app.state.clickhouse.as_ref().unwrap();
-    let _ = wait_for_gateway_log(ch, user_id).await;
+    let (cost, input, output) = wait_for_gateway_log(ch, user_id).await;
 
     // Now ask the console analytics endpoint as a super_admin.
     let admin = fixtures::create_admin_user(&app.db).await.unwrap();
@@ -149,6 +149,31 @@ async fn analytics_costs_endpoint_returns_recorded_spend() {
     .await
     .unwrap()
     .assert_ok();
+
+    // The unified view must report the same spend and tokens as the original
+    // gateway row, including when the user and two dimensions are selected.
+    let now = chrono::Utc::now().timestamp();
+    let from = now - 3600;
+    let to = now + 2;
+    let response = con
+        .get(&format!(
+            "/api/analytics/statistics?from={from}&to={to}&interval=hour&group_by=model,provider&user_id={user_id}"
+        ))
+        .await
+        .unwrap();
+    response.assert_ok();
+    let rows: Vec<Value> = response.json().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["ids"][0], "gpt-test");
+    assert!(row["ids"][1].as_str().is_some_and(|v| !v.is_empty()));
+    assert_eq!(row["requests"], 1);
+    assert_eq!(row["input"], input);
+    assert_eq!(row["output"], output);
+    assert_eq!(
+        Decimal::from_str(row["cost"].as_str().unwrap()).unwrap(),
+        cost
+    );
 
     let resp = con.get("/api/analytics/costs/stats").await.unwrap();
     resp.assert_ok();
