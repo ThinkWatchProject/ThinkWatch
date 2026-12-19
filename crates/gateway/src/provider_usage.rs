@@ -234,7 +234,9 @@ pub(crate) async fn admit(
 pub(crate) fn should_refund(error: &GatewayError) -> bool {
     matches!(
         error,
-        GatewayError::UpstreamRateLimited { .. } | GatewayError::TransformError(_)
+        GatewayError::UpstreamRateLimited { .. }
+            | GatewayError::LocalRateLimited { .. }
+            | GatewayError::TransformError(_)
     )
 }
 

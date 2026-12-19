@@ -5,37 +5,27 @@ use axum::{
     Json,
     extract::{Path, State},
 };
+use fred::clients::Client;
 use fred::interfaces::{HashesInterface, KeysInterface};
 use fred::types::{Expiration, SetOptions};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use think_watch_common::errors::AppError;
 use think_watch_common::models::Provider;
 use think_watch_gateway::chatgpt_account::{ACCOUNT_META_FIELD, AccountMeta};
+use think_watch_gateway::provider_quota::{
+    CachedStatusSnapshot, QuotaBlock, ReadingSource, STATUS_SNAPSHOT_HASH, save_status_snapshot,
+};
 use tw_gateway::balances::{self, Detection, Plan, Step};
 use uuid::Uuid;
 
 use crate::{app::AppState, middleware::auth_guard::AuthUser};
 
-/// Redis Hash 键名：保存各提供商最近一次采集到的余额与订阅额度快照。
-const STATUS_SNAPSHOT_HASH: &str = "provider:status_snapshots";
-const STATUS_SNAPSHOT_TTL_SECS: i64 = 24 * 3600;
 const STATUS_POLL_LOCK_KEY: &str = "provider:status_poll_lock";
 const SETTING_POLL_ENABLED: &str = "gateway.provider_status_poll_enabled";
 const SETTING_POLL_INTERVAL_SECS: &str = "gateway.provider_status_poll_interval_secs";
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 900;
 const MIN_POLL_INTERVAL_SECS: u64 = 300;
-
-/// 缓存在 Redis 中的单个提供商余额/订阅额度快照。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct CachedStatusSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    balance: Option<tw_api::Balance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    subscription: Option<tw_api::ChatgptUsage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fetched_at_ms: Option<u64>,
-}
 
 /// 返回给管理端列表与总览页的提供商账号与额度/余额状态摘要。
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +35,7 @@ pub struct ProviderStatusSummary {
     pub display_name: String,
     pub provider_type: String,
     pub is_active: bool,
+    pub quota_exhausted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_meta: Option<AccountMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,45 +56,37 @@ fn extract_account_meta(config: &Value) -> Option<AccountMeta> {
         .and_then(|value| serde_json::from_value::<AccountMeta>(value.clone()).ok())
 }
 
-/// 将采集到的余额或订阅额度合并写入 Redis 缓存快照（best-effort）。
-async fn save_status_snapshot(
-    state: &AppState,
-    provider_id: Uuid,
-    balance: Option<Option<tw_api::Balance>>,
-    subscription: Option<Option<tw_api::ChatgptUsage>>,
+pub(crate) async fn status_revision(redis: &Client) -> Result<Option<String>, fred::error::Error> {
+    redis.hget(STATUS_SNAPSHOT_HASH, "_revision").await
+}
+
+pub(crate) fn watch_account_quota(
+    redis: Client,
+    id: Uuid,
+    account: &think_watch_gateway::chatgpt_account::Account,
 ) {
-    let field = provider_id.to_string();
-    let existing: Option<String> = state
-        .redis
-        .hget(STATUS_SNAPSHOT_HASH, &field)
-        .await
-        .ok()
-        .flatten();
-    let mut snapshot = existing
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<CachedStatusSnapshot>(raw).ok())
-        .unwrap_or_default();
-    if let Some(bal) = balance {
-        snapshot.balance = bal;
-    }
-    if let Some(sub) = subscription {
-        snapshot.subscription = sub;
-    }
-    snapshot.fetched_at_ms = Some(now_ms());
-    if let Ok(encoded) = serde_json::to_string(&snapshot) {
-        if let Err(error) = state
-            .redis
-            .hset::<i64, _, _>(STATUS_SNAPSHOT_HASH, (field, encoded))
-            .await
-        {
-            tracing::warn!(%provider_id, %error, "写入提供商状态缓存快照失败");
-            return;
+    let mut readings = account.subscribe_quota();
+    // Dropping the old router drops its senders and terminates these workers.
+    tokio::spawn(async move {
+        while readings.changed().await.is_ok() {
+            let reading = readings.borrow_and_update().clone();
+            if let Some(reading) = reading {
+                let usage = tw_api::ChatgptUsage {
+                    windows: reading.windows,
+                    reset_credits: None,
+                };
+                save_status_snapshot(
+                    &redis,
+                    id,
+                    None,
+                    Some(usage),
+                    reading.observed_at_ms,
+                    ReadingSource::Headers,
+                )
+                .await;
+            }
         }
-        let _ = state
-            .redis
-            .expire::<bool, _>(STATUS_SNAPSHOT_HASH, STATUS_SNAPSHOT_TTL_SECS, None)
-            .await;
-    }
+    });
 }
 
 /// 内部核心：读取单个提供商余额（不检查 HTTP 权限）。
@@ -151,6 +134,7 @@ async fn fetch_provider_balance(
         Plan::Detect => Step::Detect,
     };
     let client = super::outbound_client(state, options.proxy.as_deref())?;
+    let started = now_ms();
     let result = balances::run(&client, step, &provider.base_url, &authorization).await;
     if let Some(Detection::Undecided(error)) = result.detection {
         return Err(AppError::ServiceUnavailable(error.text));
@@ -158,8 +142,23 @@ async fn fetch_provider_balance(
     let fresh = result
         .read
         .map(|(source, reading)| balances::tracker::fresh(source, reading, now_ms()));
-    if fresh.is_some() {
-        save_status_snapshot(state, provider.id, Some(fresh.clone()), None).await;
+    if let Some(reading) = &fresh {
+        let source = if reading.error.is_none()
+            && (reading.wallet.is_some() || reading.quota.is_some() || !reading.windows.is_empty())
+        {
+            ReadingSource::Confirmed
+        } else {
+            ReadingSource::Inconclusive
+        };
+        save_status_snapshot(
+            &state.redis,
+            provider.id,
+            fresh.clone(),
+            None,
+            started,
+            source,
+        )
+        .await;
     }
     Ok(fresh)
 }
@@ -328,6 +327,7 @@ async fn fetch_provider_subscription_quota(
     provider: &Provider,
 ) -> Result<Option<tw_api::ChatgptUsage>, AppError> {
     use tw_gateway::{chatgpt, glm};
+    let started = now_ms();
     let options = super::ProviderOptions::from_config(&provider.config_json);
     let unavailable =
         || AppError::ServiceUnavailable("The subscription quota could not be read".into());
@@ -342,8 +342,16 @@ async fn fetch_provider_subscription_quota(
             "The subscription quota could not be read",
         )
         .await?;
-        let (usage, _) = chatgpt::account_api::usage(&value, now_ms());
-        save_status_snapshot(state, provider.id, None, Some(Some(usage.clone()))).await;
+        let (usage, available) = chatgpt::account_api::usage(&value, now_ms());
+        save_status_snapshot(
+            &state.redis,
+            provider.id,
+            None,
+            Some(usage.clone()),
+            started,
+            ReadingSource::chatgpt(&value, available),
+        )
+        .await;
         return Ok(Some(usage));
     }
     let client = super::outbound_client(state, options.proxy.as_deref())?;
@@ -369,7 +377,19 @@ async fn fetch_provider_subscription_quota(
                     .collect(),
                 reset_credits: None,
             };
-            save_status_snapshot(state, provider.id, None, Some(Some(usage.clone()))).await;
+            save_status_snapshot(
+                &state.redis,
+                provider.id,
+                None,
+                Some(usage.clone()),
+                started,
+                if usage.windows.is_empty() {
+                    ReadingSource::Inconclusive
+                } else {
+                    ReadingSource::Confirmed
+                },
+            )
+            .await;
             Ok(Some(usage))
         }
         glm::Answer::NoPlan => Ok(None),
@@ -420,6 +440,9 @@ pub async fn list_provider_status_summary(
                 display_name: provider.display_name,
                 provider_type: provider.provider_type,
                 is_active: provider.is_active,
+                quota_exhausted: cached
+                    .as_ref()
+                    .is_some_and(|c| c.block_at(now_ms()).is_some()),
                 account_meta: extract_account_meta(&provider.config_json),
                 balance: cached.as_ref().and_then(|c| c.balance.clone()),
                 subscription: cached.as_ref().and_then(|c| c.subscription.clone()),
@@ -443,19 +466,41 @@ pub async fn refresh_provider_status(
         .filter(|provider| provider.is_active)
         .ok_or_else(|| AppError::NotFound("Active provider not found".into()))?;
 
-    let is_subscription = provider.provider_type == super::CHATGPT
-        || provider.config_json.get("signed_in").is_some()
-        || provider.config_json.get("preset").and_then(Value::as_str) == Some("zai");
-
-    let (balance, subscription) = if is_subscription {
+    let started = now_ms();
+    let (balance, subscription) = if subscription_provider(&provider) {
         let sub = fetch_provider_subscription_quota(&state, &provider).await?;
-        save_status_snapshot(&state, provider.id, Some(None), Some(sub.clone())).await;
         (None, sub)
     } else {
         let bal = fetch_provider_balance(&state, &provider).await?;
-        save_status_snapshot(&state, provider.id, Some(bal.clone()), Some(None)).await;
         (bal, None)
     };
+    if balance.is_none() && subscription.is_none() {
+        save_status_snapshot(
+            &state.redis,
+            id,
+            None,
+            None,
+            started,
+            ReadingSource::Inconclusive,
+        )
+        .await;
+    }
+    // Honor a concurrent observation or a block retained on an incomplete read.
+    let cached: Option<String> = state
+        .redis
+        .hget(STATUS_SNAPSHOT_HASH, id.to_string())
+        .await
+        .ok()
+        .flatten();
+    let snapshot = cached
+        .and_then(|v| serde_json::from_str::<CachedStatusSnapshot>(&v).ok())
+        .unwrap_or(CachedStatusSnapshot {
+            balance,
+            subscription,
+            fetched_at_ms: Some(started),
+            blocked: None,
+        });
+    let quota_exhausted = snapshot.block_at(now_ms()).is_some();
     // 刷新可能触发令牌更新并改写 account_meta，因此重读数据库以反映最新账号元数据
     let latest_meta = super::repo::find_live(&state.db, id)
         .await?
@@ -467,16 +512,44 @@ pub async fn refresh_provider_status(
         display_name: provider.display_name,
         provider_type: provider.provider_type,
         is_active: provider.is_active,
+        quota_exhausted,
         account_meta: latest_meta,
-        balance,
-        subscription,
-        fetched_at_ms: Some(now_ms()),
+        balance: snapshot.balance,
+        subscription: snapshot.subscription,
+        fetched_at_ms: snapshot.fetched_at_ms,
     }))
 }
 
-/// 启动后台巡检循环：默认开启；在系统设置关闭 `gateway.provider_status_poll_enabled` 后，
-/// 多副本通过 Redis 分布式锁互斥，每隔 `gateway.provider_status_poll_interval_secs`（默认 15 分钟）
-/// 错峰限速刷新活跃提供商的余额与订阅额度缓存。
+fn subscription_provider(provider: &Provider) -> bool {
+    provider.provider_type == super::CHATGPT
+        || provider.config_json.get("signed_in").is_some()
+        || provider.config_json.get("preset").and_then(Value::as_str) == Some("zai")
+}
+
+/// Check reset deadlines every minute. Regular reads are only due after
+/// a full interval without an observation. A reset bypasses that interval.
+fn poll_reason(snapshot: &CachedStatusSnapshot, now: u64, interval_secs: u64) -> Option<u64> {
+    let reset = snapshot.subscription.as_ref().and_then(|usage| {
+        usage
+            .windows
+            .iter()
+            .filter_map(|w| w.resets_at_ms)
+            .filter(|&at| at <= now)
+            .max()
+    });
+    let reset = reset.max(snapshot.blocked.and_then(|block| match block {
+        QuotaBlock::Until(at) if at <= now => Some(at),
+        _ => None,
+    }));
+    if reset.is_some() {
+        return reset;
+    }
+    let stale = snapshot
+        .fetched_at_ms
+        .is_none_or(|at| now.saturating_sub(at) >= interval_secs * 1000);
+    stale.then_some(0)
+}
+
 pub fn spawn_provider_status_loop(state: AppState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -499,7 +572,7 @@ pub fn spawn_provider_status_loop(state: AppState) {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
                 .max(MIN_POLL_INTERVAL_SECS);
-            let lock_ttl = i64::try_from(interval_secs.saturating_sub(10).max(60)).unwrap_or(60);
+            let lock_ttl = 50;
             let acquired: Result<Option<String>, _> = state
                 .redis
                 .set(
@@ -520,11 +593,44 @@ pub fn spawn_provider_status_loop(state: AppState) {
                     continue;
                 }
             };
-            for provider in providers.into_iter().filter(|p| p.is_active) {
-                let is_subscription = provider.provider_type == super::CHATGPT
-                    || provider.config_json.get("signed_in").is_some()
-                    || provider.config_json.get("preset").and_then(Value::as_str) == Some("zai");
-                let res = if is_subscription {
+            let Ok(snapshots): Result<HashMap<String, String>, _> =
+                state.redis.hgetall(STATUS_SNAPSHOT_HASH).await
+            else {
+                continue;
+            };
+            let now = now_ms();
+            let mut due: Vec<_> = providers
+                .into_iter()
+                .filter(|p| p.is_active)
+                .filter_map(|provider| {
+                    let snapshot = snapshots
+                        .get(&provider.id.to_string())
+                        .and_then(|raw| serde_json::from_str::<CachedStatusSnapshot>(raw).ok())
+                        .unwrap_or_default();
+                    let reset = poll_reason(&snapshot, now, interval_secs)?;
+                    Some((provider, reset, snapshot.fetched_at_ms))
+                })
+                .collect();
+            // Resets first, then accounts with the oldest or missing readings.
+            due.sort_by_key(|(_, reset, at)| (*reset == 0, *at));
+            for (provider, reset, _) in due {
+                // Per-provider leases cover overlapping sweeps, failed reads
+                // and unsupported balance sources. A new reset has its own key.
+                let key = format!("provider:poll:{}:{}", provider.id, reset);
+                let lease: Result<Option<String>, _> = state
+                    .redis
+                    .set(
+                        key,
+                        "1",
+                        Some(Expiration::EX(interval_secs as i64)),
+                        Some(SetOptions::NX),
+                        false,
+                    )
+                    .await;
+                if !matches!(lease, Ok(Some(_))) {
+                    continue;
+                }
+                let res = if subscription_provider(&provider) {
                     fetch_provider_subscription_quota(&state, &provider)
                         .await
                         .map(|_| ())
@@ -617,6 +723,27 @@ pub async fn use_subscription_reset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_postpones_polling_but_resets_are_due_immediately() {
+        let mut snapshot = CachedStatusSnapshot::default();
+        assert_eq!(poll_reason(&snapshot, 1000, 900), Some(0));
+        snapshot.fetched_at_ms = Some(1000);
+        assert_eq!(poll_reason(&snapshot, 900_999, 900), None);
+        assert_eq!(poll_reason(&snapshot, 901_000, 900), Some(0));
+        snapshot.subscription = Some(
+            serde_json::from_value(serde_json::json!({
+                "windows": [
+                    {"window": "weekly", "used_percent": 5, "resets_at_ms": 3000},
+                    {"window": "5h", "used_percent": 100, "resets_at_ms": 2000}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(poll_reason(&snapshot, 1999, 900), None);
+        assert_eq!(poll_reason(&snapshot, 2000, 900), Some(2000));
+        assert_eq!(poll_reason(&snapshot, 3000, 900), Some(3000));
+    }
 
     #[test]
     fn validate_reset_request_accepts_valid_key_and_optional_credit_id() {

@@ -198,6 +198,68 @@ async fn a_refusal_is_not_sent_again() {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
+async fn explicit_quota_refusal_blocks_later_calls_but_transient_429_does_not() {
+    let app = with_retries(30).await;
+    let path = "/v1/chat/completions";
+    for code in [
+        "rate_limit_exceeded",
+        "usage_limit_reached",
+        "insufficient_quota",
+    ] {
+        let refusal = ResponseTemplate::new(429).set_body_json(json!({"error": {"code": code}}));
+        let server = upstream(path, refusal, 1, chat_ok(code)).await;
+        let key = seed(&app, &server.uri(), "openai", code).await;
+        let gw = app.gateway_client();
+        gw.set_bearer(&key);
+        gw.post(path, chat(code, false))
+            .await
+            .unwrap()
+            .assert_status(429);
+        let next = gw.post(path, chat(code, false)).await.unwrap();
+        if code == "rate_limit_exceeded" {
+            next.assert_ok();
+            assert_eq!(sent(&server).await, 2);
+        } else {
+            next.assert_status(429);
+            assert_eq!(next.headers["x-should-retry"], "false");
+            assert_eq!(sent(&server).await, 1);
+        }
+    }
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn an_in_stream_quota_error_blocks_the_next_request() {
+    let app = with_retries(30).await;
+    let model = "stream-quota";
+    let path = "/v1/chat/completions";
+    let refused = r#"data: {"error":{"code":"usage_limit_reached","message":"no more credits"}}
+
+data: [DONE]
+
+"#;
+    let server = upstream(
+        path,
+        ResponseTemplate::new(200).set_body_raw(refused, "text/event-stream"),
+        1,
+        chat_ok(model),
+    )
+    .await;
+    let key = seed(&app, &server.uri(), "openai", model).await;
+    let gw = app.gateway_client();
+    gw.set_bearer(&key);
+    let response = gw.post(path, chat(model, true)).await.unwrap();
+    response.assert_ok();
+    assert!(response.text().contains("usage_limit_reached"));
+    gw.post(path, chat(model, false))
+        .await
+        .unwrap()
+        .assert_status(429);
+    assert_eq!(sent(&server).await, 1);
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
 async fn a_zero_wait_never_sends_again() {
     let app = with_retries(0).await;
     let server = upstream(

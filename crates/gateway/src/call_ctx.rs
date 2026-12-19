@@ -21,6 +21,7 @@ pub struct CallCtx {
     pub(crate) client_headers: reqwest::header::HeaderMap,
     /// 客户端原始请求体中的 `prompt_cache_key`，供跨协议转换按上游配置恢复。
     pub client_prompt_cache_key: Option<String>,
+    pub(crate) replay: Option<std::sync::Arc<crate::proxy::sealed::Replay>>,
     pub(crate) persistent: bool,
     pub(crate) steering: Option<tokio::sync::broadcast::Sender<String>>,
 }
@@ -47,6 +48,7 @@ impl CallCtx {
             attrs,
             client_headers: Default::default(),
             client_prompt_cache_key: None,
+            replay: None,
             persistent: false,
             steering: None,
         }

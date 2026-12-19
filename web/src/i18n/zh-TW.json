@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "讀取訂閱額度",
     "quotaUnavailable": "此帳號沒有可讀取的訂閱額度。",
     "quotaResets": "重設時間 {{date}}",
-    "quotaRefreshIn": "{{time}} 後重新整理",
+    "quotaRefreshIn": "{{time}} 後重設",
     "resetCredits": {
       "title": "額度重設卡",
       "available": "可用 {{count}} 張",
@@ -712,7 +712,11 @@
       "verifyAndImport": "驗證並匯入"
     },
     "accountStatus": {
-      "column": "帳號與額度",
+      "providerColumn": "供應商",
+      "quotaColumn": "額度",
+      "refresh": "重新整理額度",
+      "updated": "上次更新 {{time}}",
+      "exhausted": "額度用盡",
       "needsLogin": "需重新登入",
       "balanceReadFailed": "餘額讀取失敗"
     },

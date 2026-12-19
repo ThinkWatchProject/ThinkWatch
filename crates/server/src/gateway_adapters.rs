@@ -180,7 +180,8 @@ impl ProviderMaterials {
 /// format a request goes out in is decided per route.
 pub(crate) fn build_upstream(
     m: &ProviderMaterials,
-    egress: &crate::provider_egress::ProviderEgress,
+    state: &crate::app::AppState,
+    id: uuid::Uuid,
 ) -> Result<Arc<Upstream>, think_watch_common::errors::AppError> {
     let shape = match m.provider_type.as_str() {
         chatgpt_account::PROVIDER_TYPE => Shape::Chatgpt(
@@ -200,6 +201,11 @@ pub(crate) fn build_upstream(
     };
     let mut upstream =
         Upstream::new(&m.base_url, m.headers.clone(), shape, &m.name).with_min_speed(m.min_speed);
+    let egress = &state.provider_egress;
+    upstream.quota = Some(think_watch_gateway::provider_quota::Gate {
+        redis: state.redis.clone(),
+        id,
+    });
     if let Some(proxy) = m.options.proxy.as_deref() {
         upstream.client = egress.client(proxy)?;
     }

@@ -538,3 +538,170 @@ async fn server_errors_open_the_breaker() {
         .len();
     assert_eq!(after, 2, "an open route was still called");
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn depleted_provider_never_receives_model_requests_and_recovers_after_refresh() {
+    use think_watch_gateway::provider_quota::{ReadingSource, save_status_snapshot};
+
+    let app = TestApp::spawn().await;
+    let model = "quota-routing";
+    let primary = MockProvider::openai_chat_ok(model).await;
+    let spare = MockProvider::openai_chat_ok(model).await;
+    let a = fixtures::create_provider(&app.db, "primary", "openai", &primary.uri(), None)
+        .await
+        .unwrap();
+    let b = fixtures::create_provider(&app.db, "spare", "openai", &spare.uri(), None)
+        .await
+        .unwrap();
+    for id in [a.id, b.id] {
+        fixtures::create_model_route(&app.db, id, model, 100)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE model_routes SET priority = 1 WHERE provider_id = $1")
+        .bind(a.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.rebuild_gateway_router().await;
+    let user = fixtures::create_random_user(&app.db).await.unwrap();
+    let key = fixtures::create_api_key(
+        &app.db,
+        user.user.id,
+        "quota-key",
+        &["ai_gateway"],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let gw = app.gateway_client();
+    gw.set_bearer(&key.plaintext);
+    let path = "/v1/chat/completions";
+    // Distinct prompts ensure no response-cache hit can mask an upstream attempt.
+    let request = |stream| {
+        json!({
+            "model": model, "stream": stream,
+            "messages": [{"role":"user","content":unique_name("hi")}]
+        })
+    };
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let usage = |used| {
+        serde_json::from_value(json!({
+            "windows":[
+                {"window":"weekly", "used_percent":5, "resets_at_ms":now+600_000},
+                {"window":"5h", "used_percent":used, "resets_at_ms":now+120_000}
+            ]
+        }))
+        .unwrap()
+    };
+    save_status_snapshot(
+        &app.state.redis,
+        a.id,
+        None,
+        Some(usage(100)),
+        now,
+        ReadingSource::Headers,
+    )
+    .await;
+    // A late response from a sibling request cannot reopen the gate.
+    save_status_snapshot(
+        &app.state.redis,
+        a.id,
+        None,
+        Some(usage(80)),
+        now + 1,
+        ReadingSource::Headers,
+    )
+    .await;
+    save_status_snapshot(
+        &app.state.redis,
+        a.id,
+        None,
+        None,
+        now + 2,
+        ReadingSource::Inconclusive,
+    )
+    .await;
+    gw.post(path, request(false)).await.unwrap().assert_ok();
+    assert_eq!(spare.received_requests().await.len(), 1);
+    let admin = admin_session(&app).await;
+    let summary: Value = admin
+        .get("/api/admin/providers/status-summary")
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        summary
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "primary")
+            .unwrap()["quota_exhausted"],
+        true
+    );
+    let live: Value = admin
+        .get("/api/dashboard/live")
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        live["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "primary")
+            .unwrap()["cb_state"],
+        "Open"
+    );
+    // Denied with no deadline, followed by a usage reading with a known reset.
+    save_status_snapshot(
+        &app.state.redis,
+        b.id,
+        None,
+        None,
+        now,
+        ReadingSource::Rejected,
+    )
+    .await;
+    save_status_snapshot(
+        &app.state.redis,
+        b.id,
+        None,
+        Some(usage(100)),
+        now + 1,
+        ReadingSource::Rejected,
+    )
+    .await;
+    let wait = think_watch_gateway::provider_quota::retry_after(&app.state.redis, b.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        wait > 60 && wait <= 120,
+        "did not learn the reset time: {wait}"
+    );
+    for stream in [false, true] {
+        let response = gw.post(path, request(stream)).await.unwrap();
+        response.assert_status(429);
+        assert_eq!(response.headers["x-should-retry"], "false");
+        assert!(response.headers.contains_key("retry-after"));
+    }
+    assert!(primary.received_requests().await.is_empty());
+    assert_eq!(spare.received_requests().await.len(), 1);
+    save_status_snapshot(
+        &app.state.redis,
+        a.id,
+        None,
+        Some(usage(0)),
+        now + 3,
+        ReadingSource::Confirmed,
+    )
+    .await;
+    gw.post(path, request(false)).await.unwrap().assert_ok();
+    assert_eq!(primary.received_requests().await.len(), 1);
+    assert_eq!(spare.received_requests().await.len(), 1);
+}
