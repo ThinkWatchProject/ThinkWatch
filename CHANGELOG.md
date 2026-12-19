@@ -11,6 +11,22 @@ target.
 
 ## [Unreleased]
 
+## [4.10.0] — 2026-12-19
+
+### Added
+
+- **Conversation continuity.** Responses requests prefer the last account that answered. If routing must switch accounts, the gateway uses Core 0.106.0 to omit incompatible encrypted reasoning while retaining messages, tool calls and ordinary tool results. A rejected reasoning item can be retried once before output starts. Redis shares reasoning fingerprints across replicas for up to 30 days after the last update.
+- **History protection.** Encrypted compacted history, encrypted tool results and upstream-stored state still require the original account. If its quota is exhausted, wait for a reset or start a new conversation.
+
+### Changed
+
+- **Quota-aware routing.** The gateway skips providers with exhausted quota across routes, retries and model probes. If all eligible accounts are depleted, it returns HTTP 429 without sending a model request. Routing resumes after reset or a confirmed refresh.
+- **Provider quotas.** The console groups account details under Provider, shows when quota data was last updated and offers a per-row refresh. ChatGPT response headers now update the shared quota cache. Connected consoles receive change notifications, and background checks prioritize reset windows and accounts without recent readings.
+
+### Upgrade
+
+- Update all gateway and console replicas together so they use the same quota and conversation state. No database migration is required for this release. Core includes the Wasmtime 50.0.5 security fixes.
+
 ## [4.9.0] — 2026-12-18
 
 ### Added
@@ -3121,7 +3137,9 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.1...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...HEAD
+[4.10.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.9.0...v4.10.0
+[4.9.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.1...v4.9.0
 [4.8.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.0...v4.8.1
 [4.8.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.6.4...v4.7.0

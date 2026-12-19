@@ -164,10 +164,12 @@ pub async fn count_api_keys_used_between(
 // ---------------------------------------------------------------------------
 
 /// Every route of an active provider, with that provider's name.
-pub async fn active_provider_routes(pool: &PgPool) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+pub async fn active_provider_routes(
+    pool: &PgPool,
+) -> Result<Vec<(Uuid, Uuid, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT mr.id, p.name FROM model_routes mr \
-           JOIN providers p ON p.id = mr.provider_id \
+        "SELECT COALESCE(mr.id, p.id), p.id, p.name FROM providers p \
+           LEFT JOIN model_routes mr ON p.id = mr.provider_id \
           WHERE p.is_active = true AND p.deleted_at IS NULL",
     )
     .fetch_all(pool)

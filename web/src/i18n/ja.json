@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "サブスクリプションクォータを取得",
     "quotaUnavailable": "利用可能なサブスクリプションクォータはありません。",
     "quotaResets": "リセット：{{date}}",
-    "quotaRefreshIn": "{{time}}後に更新",
+    "quotaRefreshIn": "{{time}}後にリセット",
     "resetCredits": {
       "title": "クォータリセットクレジット",
       "available": "{{count}} 件利用可能",
@@ -712,7 +712,11 @@
       "verifyAndImport": "検証してインポート"
     },
     "accountStatus": {
-      "column": "アカウントとクォータ",
+      "providerColumn": "プロバイダー",
+      "quotaColumn": "クォータ",
+      "refresh": "クォータを更新",
+      "updated": "最終更新 {{time}}",
+      "exhausted": "クォータ超過",
       "needsLogin": "再サインインが必要",
       "balanceReadFailed": "残高取得失敗"
     },

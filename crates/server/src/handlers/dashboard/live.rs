@@ -170,7 +170,11 @@ async fn ai_breaker_states(
         State::Open => 2,
     };
     let mut out = std::collections::HashMap::new();
-    for (route_id, provider) in rows {
+    for (route_id, provider_id, provider) in rows {
+        if !out.contains_key(&provider) && tracker.quota_exhausted(provider_id).await {
+            out.insert(provider, State::Open);
+            continue;
+        }
         let s = tracker.state(route_id, cfg).await;
         let worst = out.entry(provider).or_insert(State::Closed);
         if severity(s) > severity(*worst) {

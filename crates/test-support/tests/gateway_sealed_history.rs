@@ -381,6 +381,174 @@ async fn encrypted_reasoning_prefers_its_provider_and_fails_over_without_it() {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
+async fn quota_switch_removes_only_the_old_accounts_reasoning_and_sticks_to_the_new_one() {
+    use think_watch_gateway::provider_quota::{ReadingSource, save_status_snapshot};
+    let s = setup().await;
+    let gw = s.client(Some("quota-switch"));
+    let path = "/v1/responses";
+    gw.post(path, first_turn(false)).await.unwrap().assert_ok();
+    s.add_b().await;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    save_status_snapshot(
+        &s.app.state.redis,
+        s.a_id,
+        None,
+        None,
+        now,
+        ReadingSource::Rejected,
+    )
+    .await;
+    gw.post(path, content_turn())
+        .await
+        .unwrap()
+        .assert_status(429);
+    let mut stored = reasoning_turn();
+    stored["previous_response_id"] = json!("resp_a");
+    gw.post(path, stored).await.unwrap().assert_status(429);
+    assert_eq!(hits(&s.b).await, 0);
+    let mut turn = reasoning_turn();
+    let input = turn["input"].as_array_mut().unwrap();
+    input.push(json!({"type":"function_call","call_id":"call1","name":"list","arguments":"{}"}));
+    input.push(json!({"type":"function_call_output","call_id":"call1","output":"hello"}));
+    gw.post(path, turn.clone()).await.unwrap().assert_ok();
+    let mut expected = turn["input"].clone();
+    expected.as_array_mut().unwrap().remove(1);
+    let sent: Json = s.b.received_requests().await[0].body_json().unwrap();
+    assert_eq!(sent["input"], expected);
+    assert_eq!(hits(&s.a).await, 1);
+    save_status_snapshot(
+        &s.app.state.redis,
+        s.a_id,
+        None,
+        Some(
+            serde_json::from_value(json!({"windows":[{"window":"5h","used_percent":0}]})).unwrap(),
+        ),
+        now + 1,
+        ReadingSource::Confirmed,
+    )
+    .await;
+    let new_note = json!({"type":"reasoning","summary":[],"encrypted_content":"from-B"});
+    turn["input"].as_array_mut().unwrap().push(new_note.clone());
+    expected.as_array_mut().unwrap().push(new_note);
+    turn["stream"] = json!(true);
+    let answer = gw.post(path, turn).await.unwrap();
+    assert!(answer.text().contains("response.completed"));
+    let sent: Json = s.b.received_requests().await[1].body_json().unwrap();
+    assert_eq!(sent["input"], expected);
+    assert_eq!(hits(&s.a).await, 1);
+    assert_eq!(hits(&s.b).await, 2);
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn an_unknown_reasoning_refusal_is_repaired_once_before_output() {
+    for stream in [false, true] {
+        let s = setup().await;
+        let gw = s.client(Some("recover"));
+        let error = json!({"type":"error","error":{"code":"invalid_encrypted_content","message":"cannot read"}});
+        let template = if stream {
+            ResponseTemplate::new(200).set_body_raw(
+                format!("event: error\ndata: {error}\n\n"),
+                "text/event-stream",
+            )
+        } else {
+            ResponseTemplate::new(400).set_body_json(error)
+        };
+        s.a.mount(
+            Mock::given(method("POST"))
+                .respond_with(template)
+                .with_priority(1)
+                .up_to_n_times(1),
+        )
+        .await;
+        let mut turn = reasoning_turn();
+        turn["stream"] = json!(stream);
+        for n in 0..2 {
+            turn["input"][3]["content"] = json!(format!("turn {n}"));
+            let res = gw.post("/v1/responses", turn.clone()).await.unwrap();
+            res.assert_ok();
+            let text = res.text();
+            assert!(
+                text.contains(if stream {
+                    "response.completed"
+                } else {
+                    "from-a"
+                }),
+                "stream={stream}, n={n}, body={text}, hits={}",
+                hits(&s.a).await
+            );
+        }
+        let requests = s.a.received_requests().await;
+        assert_eq!(requests.len(), 3);
+        for (i, r) in requests.iter().enumerate() {
+            let body: Json = r.body_json().unwrap();
+            assert_eq!(
+                body["input"].as_array().unwrap().len(),
+                if i == 0 { 4 } else { 3 }
+            );
+        }
+    }
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn repairing_mixed_history_preserves_the_providers_own_output() {
+    let s = setup().await;
+    let gw = s.client(Some("mixed"));
+    let note = json!({"type":"reasoning","summary":[],"encrypted_content":"known-good"});
+    s.a.mount(Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"resp_mixed","object":"response","status":"completed","model":MODEL,
+            "output":[note,{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"x"}]}]
+        }))).with_priority(1).up_to_n_times(1)).await;
+    gw.post("/v1/responses", first_turn(false))
+        .await
+        .unwrap()
+        .assert_ok();
+    s.a.mount(
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error":{"code":"invalid_encrypted_content","message":"cannot read"}
+            })))
+            .with_priority(2)
+            .up_to_n_times(1),
+    )
+    .await;
+    let mut turn = reasoning_turn();
+    turn["input"]
+        .as_array_mut()
+        .unwrap()
+        .insert(2, note.clone());
+    gw.post("/v1/responses", turn.clone())
+        .await
+        .unwrap()
+        .assert_ok();
+    let requests = s.a.received_requests().await;
+    assert_eq!(requests.len(), 3);
+    let sent: Json = requests[2].body_json().unwrap();
+    turn["input"].as_array_mut().unwrap().remove(1);
+    assert_eq!(sent["input"], turn["input"]);
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn a_refusal_after_output_never_replays_the_request() {
+    let s = setup().await;
+    let gw = s.client(Some("after-output"));
+    let delta = json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"});
+    let error = json!({"type":"error","error":{"code":"invalid_encrypted_content","message":"cannot read"}});
+    s.a.mount(Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_raw(
+        format!("event: response.output_text.delta\ndata: {delta}\n\nevent: error\ndata: {error}\n\n"), "text/event-stream"
+    )).with_priority(1)).await;
+    let mut turn = reasoning_turn();
+    turn["stream"] = json!(true);
+    let answer = gw.post("/v1/responses", turn).await.unwrap();
+    assert!(answer.text().contains("hello"));
+    assert_eq!(hits(&s.a).await, 1);
+}
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
 async fn a_provider_that_cannot_read_the_history_is_said_to_plainly() {
     let s = setup().await;
     // Nobody remembers this conversation, and `a` cannot read it.

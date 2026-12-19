@@ -377,7 +377,9 @@ impl HostedRequest<'_> {
         if !budget.grow(bytes.len().saturating_mul(resources::BODY_HEADROOM)) {
             return Err(GatewayError::rate_limited("gateway_memory", 1).into());
         }
-        run(
+        // A hosted fallback can nest an entire gateway round inside the
+        // tool loop and its timeout. Keep that future off the worker stack.
+        Box::pin(run(
             self.state.clone(),
             headers,
             self.identity.clone(),
@@ -389,7 +391,7 @@ impl HostedRequest<'_> {
             self.path,
             self.query,
             round,
-        )
+        ))
         .await
     }
 

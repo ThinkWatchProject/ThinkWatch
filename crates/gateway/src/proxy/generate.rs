@@ -238,6 +238,7 @@ fn gemini_target(path: &str) -> Option<(String, bool)> {
 
 /// The caller's request after inspection, ready to be addressed to any
 /// route.
+#[derive(Clone)]
 pub(crate) struct Outbound {
     pub surface: ClientSurface,
     /// The path the caller called. A Gemini request's model and action
@@ -747,6 +748,64 @@ pub(crate) async fn send(
     redis: &fred::clients::Client,
     model: &str,
 ) -> Result<(UpstreamReply, Wire), GatewayError> {
+    // Each send can include protocol negotiation and a streaming adapter.
+    // Avoid embedding that entire future in every caller's retry loop.
+    let Some(replay) = &call_ctx.replay else {
+        return Box::pin(send_once(entry, outbound, call_ctx, db, redis, model)).await;
+    };
+    let mut retry = false;
+    loop {
+        let filtered = resources::cpu(usize::MAX, || {
+            let cleaned = replay.filter(entry.provider_id, &outbound.body, retry)?;
+            let mut request = outbound.clone();
+            request.body = cleaned;
+            Some(request)
+        })
+        .await;
+        let request = filtered.as_ref().unwrap_or(outbound);
+        let result = match Box::pin(send_once(entry, request, call_ctx, db, redis, model)).await {
+            Ok((UpstreamReply::Http(resp), wire))
+                if !retry
+                    && wire.dialect == Dialect::Responses
+                    && (request.stream || call_ctx.steering.is_some()) =>
+            {
+                super::sealed::opening(resp, &entry.provider_name)
+                    .await
+                    .map(|r| (UpstreamReply::Http(r), wire))
+            }
+            other => other,
+        };
+        if !retry
+            && result.as_ref().is_err_and(is_sealed_refusal)
+            && replay.repair(redis, entry.provider_id).await
+        {
+            retry = true;
+            continue;
+        }
+        return result;
+    }
+}
+
+fn is_sealed_refusal(error: &GatewayError) -> bool {
+    match error {
+        GatewayError::SealedHistoryRefused { status: 400, .. } => true,
+        GatewayError::ProviderHttpError {
+            status: 400,
+            message,
+            ..
+        } => super::sealed::refused(Dialect::Responses, message),
+        _ => false,
+    }
+}
+
+async fn send_once(
+    entry: &RouteEntry,
+    outbound: &Outbound,
+    call_ctx: &CallCtx,
+    db: &sqlx::PgPool,
+    redis: &fred::clients::Client,
+    model: &str,
+) -> Result<(UpstreamReply, Wire), GatewayError> {
     use tw_gateway::{history_memory, stream_mode};
     let upstream = &entry.upstream;
     let official = upstream.is_official();
@@ -816,11 +875,14 @@ pub(crate) async fn send(
     let learned = mode_key
         .as_ref()
         .and_then(|key| upstream.response_modes.lookup(key, now));
-    if let Some(mode) = learned.filter(|mode| *mode != outbound.stream)
-        && let Ok(Some(adapted)) =
-            send_alternate_mode(&first, outbound, upstream, call_ctx, mode).await
-    {
-        return Ok(adapted);
+    if let Some(mode) = learned.filter(|mode| *mode != outbound.stream) {
+        match send_alternate_mode(&first, outbound, upstream, call_ctx, mode).await {
+            Ok(Some(adapted)) => return Ok(adapted),
+            Err(e) if first.dialect == Dialect::Responses && is_sealed_refusal(&e) => {
+                return Err(e);
+            }
+            _ => {}
+        }
     }
     if let Some(channel) = &call_ctx.steering
         && let Some(stream) =
@@ -836,6 +898,16 @@ pub(crate) async fn send(
     let mut evidence = refusal.repair;
     let mut wire = first;
 
+    // A sealed-history error says nothing about stream support. Let the
+    // caller repair the history before any alternate-mode probe.
+    if wire_dialect == Dialect::Responses && is_sealed_refusal(&last) {
+        return Err(super::sealed::explain_refusal(
+            wire_dialect,
+            &entry.provider_name,
+            &upstream.label,
+            last,
+        ));
+    }
     if wire.auto_cache
         && super::cache_marks::is_refusal(&last, &upstream.label)
         && wire.drop_added_marks()
@@ -1003,6 +1075,11 @@ async fn send_alternate_mode(
     };
     wire.body = body;
     let resp = wire.send_to(upstream, call_ctx).await?;
+    let resp = if stream && wire.dialect == Dialect::Responses && call_ctx.replay.is_some() {
+        super::sealed::opening(resp, &upstream.label).await?
+    } else {
+        resp
+    };
     let mut sniffer = tw_dialect::usage::Sniffer::new();
     let (body, memory) = if stream {
         let mut raw = resp.bytes_stream();
@@ -1010,7 +1087,19 @@ async fn send_alternate_mode(
         let mut bytes = Vec::new();
         let mut unframe =
             (wire.dialect == Dialect::Bedrock).then(tw_bedrock::eventstream::Transcoder::new);
-        while let Some(chunk) = raw.next().await {
+        let mut watch = crate::lifecycle::ErrorWatch::new(wire.dialect);
+        loop {
+            let Some(chunk) = raw.next().await else {
+                if let Some(gate) = &upstream.quota
+                    && let Some(block) = watch.quota_error(None)
+                {
+                    block.record(&gate.redis, gate.id).await;
+                    return Err(GatewayError::UpstreamRateLimited {
+                        retry_after_secs: None,
+                    });
+                }
+                break;
+            };
             let chunk = chunk.map_err(super::transport::transport_error)?;
             let chunk = if let Some(unframe) = &mut unframe {
                 Bytes::from(
@@ -1026,6 +1115,14 @@ async fn send_alternate_mode(
                 || !lease.grow(size.saturating_mul(resources::BODY_HEADROOM))
             {
                 return Ok(None);
+            }
+            if let Some(gate) = &upstream.quota
+                && let Some(block) = watch.quota_error(Some(&chunk))
+            {
+                block.record(&gate.redis, gate.id).await;
+                return Err(GatewayError::UpstreamRateLimited {
+                    retry_after_secs: None,
+                });
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1701,9 +1798,33 @@ pub(super) async fn run(
             )
         })
         .flatten();
-    let pin = match (&conversation, tw_dialect::sealed::sealed(&outbound_body)) {
-        (Some(c), Some(sealed)) => {
-            let holder = c.holder(&state.redis).await;
+    let holder = match &conversation {
+        Some(c) => c.holder(&state.redis).await,
+        None => None,
+    };
+    use tw_gateway::seal::{ResponsesHistory, responses_history};
+    let sealed = if surface.dialect == Dialect::Responses {
+        match responses_history(&outbound_body) {
+            ResponsesHistory::Reasoning(ids) => {
+                call_ctx.replay = Some(
+                    super::sealed::Replay::prepare(
+                        &state.redis,
+                        conversation.as_ref(),
+                        holder.as_ref(),
+                        ids,
+                    )
+                    .await,
+                );
+                Some(tw_dialect::sealed::Sealed::Reasoning)
+            }
+            ResponsesHistory::Bound => Some(tw_dialect::sealed::Sealed::Content),
+            ResponsesHistory::Independent => None,
+        }
+    } else {
+        None
+    };
+    let pin = match (&conversation, sealed) {
+        (Some(_), Some(sealed)) => {
             let pin = super::sealed::decide(
                 Some(sealed),
                 holder.as_ref(),
@@ -1722,7 +1843,9 @@ pub(super) async fn run(
             }
             pin
         }
-        _ => None,
+        _ => holder
+            .as_ref()
+            .map(|h| super::sealed::Pin::First(h.provider_id)),
     };
     let collect_persistent = persistent && !background && !is_stream;
     let mut outbound_body = outbound_body;

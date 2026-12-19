@@ -571,7 +571,7 @@
     "readSubscriptionQuota": "Read subscription quota",
     "quotaUnavailable": "No subscription quota is available.",
     "quotaResets": "Resets {{date}}",
-    "quotaRefreshIn": "Refreshes in {{time}}",
+    "quotaRefreshIn": "Resets in {{time}}",
     "resetCredits": {
       "title": "Quota reset credits",
       "available": "{{count}} available",
@@ -712,7 +712,11 @@
       "verifyAndImport": "Verify & import"
     },
     "accountStatus": {
-      "column": "Account & quota",
+      "providerColumn": "Provider",
+      "quotaColumn": "Quota",
+      "refresh": "Refresh quota",
+      "updated": "Last updated {{time}}",
+      "exhausted": "Quota exhausted",
       "needsLogin": "Sign-in required",
       "balanceReadFailed": "Balance unavailable"
     },
