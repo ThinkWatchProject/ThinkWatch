@@ -32,6 +32,7 @@ pub struct McpLogsQuery {
 #[derive(Debug, Serialize, Deserialize, clickhouse::Row, utoipa::ToSchema)]
 pub struct McpLogEntry {
     pub id: String,
+    pub trace_id: Option<String>,
     pub user_id: Option<String>,
     pub user_email: Option<String>,
     pub server_id: Option<String>,
@@ -184,7 +185,7 @@ pub async fn list_mcp_logs(
     // toInt64 because the underlying columns are UInt32 but the wire
     // contract is Option<i64> for consistency with input_tokens etc.
     let data_sql = format!(
-        "SELECT id, user_id, user_email, server_id, server_name, tool_name, duration_ms, status, error_message, ip_address, toString(created_at) as created_at, \
+        "SELECT id, trace_id, user_id, user_email, server_id, server_name, tool_name, duration_ms, status, error_message, ip_address, toString(created_at) as created_at, \
          toNullable(toInt64(arguments_bytes)) AS arguments_bytes, \
          toNullable(toInt64(result_bytes)) AS result_bytes, \
          body_capture_status \

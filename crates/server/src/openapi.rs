@@ -187,6 +187,7 @@ use crate::services::team_repository::Team;
         crate::handlers::analytics::list_analytics_keys,
         crate::handlers::analytics::list_key_usage_summary,
         crate::handlers::analytics::list_analytics_filters,
+        crate::handlers::analytics::statistics::statistics,
         crate::handlers::analytics::get_usage_stats,
         crate::handlers::analytics::get_usage,
         crate::handlers::analytics::get_cost_stats,
@@ -260,6 +261,7 @@ use crate::services::team_repository::Team;
             LimitsDashboard, EffectiveRule, EffectiveCap, UsageDay, LimitsAuditEvent,
             ResetCounterRequest, ResetCounterResponse,
             // Analytics
+            crate::handlers::analytics::statistics::StatisticsRow,
             AnalyticsKeyOption, ApiKeyUsageSummary, AnalyticsFilterOptions, UsageStats, UsageRow, CostStats, CostBreakdown, CostItem, CostTotals,
             // Dashboard
             DashboardStats, ProviderKind, ProviderHealth, RpmBucket, LiveLogRow,

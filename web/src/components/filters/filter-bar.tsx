@@ -55,6 +55,7 @@ export interface FilterBarProps {
   leading?: ReactNode;
   /** 声明式动态筛选字段。 */
   fields?: FilterField[];
+  onClearAll?: () => void;
   /** 贴右展示的辅助信息或快捷联动按钮。 */
   trailing?: ReactNode;
   className?: string;
@@ -236,6 +237,7 @@ export function FilterBar({
   search,
   leading,
   fields = [],
+  onClearAll,
   trailing,
   className,
 }: FilterBarProps) {
@@ -372,7 +374,7 @@ export function FilterBar({
         <Button
           variant="ghost"
           size="sm"
-          onClick={clearAll}
+          onClick={onClearAll ?? clearAll}
           className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
         >
           {t('filters.clearAll')}

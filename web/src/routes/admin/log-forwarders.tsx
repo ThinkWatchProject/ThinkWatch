@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Separator } from '@/components/ui/separator';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { DataTablePagination } from '@/components/data-table-pagination';
 import { PageHeader } from '@/components/layout/page-header';
@@ -23,14 +23,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import {
   Plus,
   Pause,
@@ -38,6 +31,7 @@ import {
   Trash2,
   TestTube,
   RotateCcw,
+  ChevronRight,
   Send,
   AlertCircle,
   Pencil,
@@ -95,6 +89,21 @@ function formatTime(ts: string | null): string {
   return new Date(ts).toLocaleString();
 }
 
+function targetName(f: LogForwarder) {
+  const target = String(f.config.url ?? f.config.broker_url ?? f.config.address ?? '');
+  if (!target) return '—';
+  try {
+    return new URL(target.includes('://') ? target : 'tcp://' + target).host || '••••';
+  } catch {
+    return '••••';
+  }
+}
+
+function deliveryRate(f: LogForwarder) {
+  const n = f.sent_count + f.error_count;
+  return n ? ((100 * f.sent_count) / n).toFixed(2) + '%' : '—';
+}
+
 const NO_BACKLOG_COUNTS: Record<string, number> = {};
 
 function countsByForwarder(rows: Array<{ forwarder_id: string; count: number }>) {
@@ -108,13 +117,13 @@ export function LogForwardersPage() {
   const queryClient = useQueryClient();
   const forwardersQuery = useQuery({
     queryKey: ['admin', 'log-forwarders'],
+    refetchInterval: 10000,
     queryFn: ({ signal }) => api<LogForwarder[]>('/api/admin/log-forwarders', { signal }),
   });
   const forwarders = forwardersQuery.data ?? [];
   const loading = forwardersQuery.isPending;
   const pager = useClientPagination(forwarders, 20);
-  const invalidateForwarders = () =>
-    queryClient.invalidateQueries({ queryKey: ['admin', 'log-forwarders'] });
+  const invalidateForwarders = () => queryClient.invalidateQueries({ queryKey: ['admin', 'log-forwarders'] });
 
   // One dismissable banner for load and action failures alike. Each load
   // outcome writes to it once: a failure shows its message, a success
@@ -127,6 +136,9 @@ export function LogForwardersPage() {
     setError(forwardersQuery.error?.message ?? '');
   }
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = forwarders.find((f) => f.id === selectedId);
+  const [scopeStep, setScopeStep] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
@@ -141,7 +153,9 @@ export function LogForwardersPage() {
   const [formWebhookUrl, setFormWebhookUrl] = useState('');
   const [formHeaders, setFormHeaders] = useState<[string, string][]>([]);
   const [formSigningSecret, setFormSigningSecret] = useState('');
-  const [formLogTypes, setFormLogTypes] = useState<Set<string>>(new Set(['access', 'app', 'audit', 'gateway', 'mcp']));
+  const [formLogTypes, setFormLogTypes] = useState<Set<string>>(
+    new Set(['access', 'app', 'audit', 'gateway', 'mcp']),
+  );
   const [creating, setCreating] = useState(false);
 
   // Edit state
@@ -179,6 +193,7 @@ export function LogForwardersPage() {
   const [backlogForwarderId, setBacklogForwarderId] = useState<string | null>(null);
 
   const resetForm = () => {
+    setScopeStep(false);
     setFormName('');
     setFormType('syslog');
     setFormSyslogProto('udp');
@@ -291,6 +306,7 @@ export function LogForwardersPage() {
     typeof cfg[key] === 'string' ? (cfg[key] as string) : '';
 
   const openEditDialog = (f: LogForwarder) => {
+    setScopeStep(false);
     setEditForwarder(f);
     setEditName(f.name);
     setEditAddress(cfgStr(f.config, 'address'));
@@ -301,8 +317,7 @@ export function LogForwardersPage() {
     const rawHeaders = f.config.custom_headers;
     if (rawHeaders) {
       try {
-        const parsed =
-          typeof rawHeaders === 'string' ? JSON.parse(rawHeaders) : rawHeaders;
+        const parsed = typeof rawHeaders === 'string' ? JSON.parse(rawHeaders) : rawHeaders;
         const entries = Object.entries(parsed as Record<string, string>).map(
           ([k, v]) => [k, v] as [string, string],
         );
@@ -367,7 +382,7 @@ export function LogForwardersPage() {
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 gap-4">
+    <div className="flex flex-col gap-4 sm:px-2 sm:pt-1">
       <PageHeader
         title={t('logForwarders.title')}
         description={t('logForwarders.subtitle')}
@@ -375,7 +390,10 @@ export function LogForwardersPage() {
           <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
             <DialogTrigger asChild>
               <Button
-                onClick={() => { resetForm(); setDialogOpen(true); }}
+                onClick={() => {
+                  resetForm();
+                  setDialogOpen(true);
+                }}
                 disabled={!hasPermission('log_forwarders:write')}
               >
                 <Plus className="h-4 w-4" />
@@ -383,124 +401,224 @@ export function LogForwardersPage() {
               </Button>
             </DialogTrigger>
             <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle>{t('logForwarders.addForwarder')}</DialogTitle>
-              <DialogDescription>{t('logForwarders.dialogDescription')}</DialogDescription>
-            </DialogHeader>
-            <div className="space-y-4">
-              <div>
-                <Label>{t('common.name')}</Label>
-                <Input value={formName} onChange={(e) => setFormName(e.target.value)} placeholder="Production SIEM" />
+              <DialogHeader>
+                <DialogTitle>{t('logForwarders.addForwarder')}</DialogTitle>
+                <DialogDescription>{t('logForwarders.dialogDescription')}</DialogDescription>
+              </DialogHeader>
+              <div className="flex items-center gap-3 text-xs">
+                <span className={scopeStep ? 'text-muted-foreground' : 'font-semibold'}>
+                  1 · {t('logForwarders.destination')}
+                </span>
+                <ChevronRight size={14} />
+                <span className={scopeStep ? 'font-semibold' : 'text-muted-foreground'}>
+                  2 · {t('logForwarders.logTypes')}
+                </span>
               </div>
-              <div>
-                <Label>{t('logForwarders.type')}</Label>
-                <Select value={formType} onValueChange={(v) => setFormType(v ?? 'syslog')}>
-                  <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {FORWARDER_TYPES.map((ft) => (
-                      <SelectItem key={ft.value} value={ft.value}>{ft.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {formType === 'syslog' && (
-                <>
-                  <div>
-                    <Label>{t('logForwarders.transportProtocol')}</Label>
-                    <RadioGroup value={formSyslogProto} onValueChange={(v) => setFormSyslogProto(v as 'udp' | 'tcp')} className="flex gap-4 mt-1">
-                      {(['udp', 'tcp'] as const).map((proto) => (
-                        <label key={proto} className="flex items-center gap-1.5 text-sm cursor-pointer">
-                          <RadioGroupItem value={proto} />
-                          {proto.toUpperCase()}
-                        </label>
-                      ))}
-                    </RadioGroup>
-                  </div>
-                  <div>
-                    <Label>{t('logForwarders.address')}</Label>
-                    <Input value={formAddress} onChange={(e) => setFormAddress(e.target.value)} placeholder="127.0.0.1:514" />
-                  </div>
-                  <div>
-                    <Label>{t('logForwarders.facility')}</Label>
-                    <Input type="number" value={formFacility} onChange={(e) => setFormFacility(e.target.value)} placeholder="16" />
-                  </div>
-                </>
-              )}
-
-              {formType === 'kafka' && (
-                <>
-                  <div>
-                    <Label>{t('logForwarders.brokerUrl')}</Label>
-                    <Input value={formBrokerUrl} onChange={(e) => setFormBrokerUrl(e.target.value)} placeholder="http://kafka-rest:8082" />
-                  </div>
-                  <div>
-                    <Label>{t('logForwarders.topic')}</Label>
-                    <Input value={formTopic} onChange={(e) => setFormTopic(e.target.value)} placeholder="audit-logs" />
-                  </div>
-                </>
-              )}
-
-              {formType === 'webhook' && (
-                <>
-                  <div>
-                    <Label>{t('logForwarders.webhookUrl')}</Label>
-                    <Input value={formWebhookUrl} onChange={(e) => setFormWebhookUrl(e.target.value)} placeholder="https://siem.example.com/ingest" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>{t('logForwarders.customHeaders')}</Label>
-                    <HeaderEditor
-                      headers={formHeaders}
-                      onChange={setFormHeaders}
-                      keyPlaceholder={t('logForwarders.headerName')}
-                      valuePlaceholder={t('logForwarders.headerValue')}
-                    />
-                  </div>
-                  <div>
-                    <Label>{t('logForwarders.signingSecret')}</Label>
-                    <Input
-                      type="password"
-                      value={formSigningSecret}
-                      onChange={(e) => setFormSigningSecret(e.target.value)}
-                      placeholder={t('logForwarders.signingSecretPlaceholder')}
-                      autoComplete="new-password"
-                    />
-                    <p className="text-xs text-muted-foreground mt-1">
-                      {t('logForwarders.signingSecretHint')}
-                    </p>
-                  </div>
-                </>
-              )}
-
-              <div>
-                <Label>{t('logForwarders.logTypes')}</Label>
-                <div className="flex flex-wrap gap-3 mt-1">
-                  {['access', 'app', 'audit', 'gateway', 'mcp'].map((lt) => (
-                    <label key={lt} className="flex items-center gap-1.5 text-sm cursor-pointer">
-                      <Checkbox
-                        checked={formLogTypes.has(lt)}
-                        onCheckedChange={() => {
-                          const next = new Set(formLogTypes);
-                          if (next.has(lt)) next.delete(lt); else next.add(lt);
-                          setFormLogTypes(next);
-                        }}
+              <div className="space-y-4">
+                {!scopeStep ? (
+                  <>
+                    <div>
+                      <Label>{t('common.name')}</Label>
+                      <Input
+                        value={formName}
+                        onChange={(e) => setFormName(e.target.value)}
+                        placeholder="Production SIEM"
                       />
-                      {lt}
-                    </label>
-                  ))}
-                </div>
+                    </div>
+                    <div>
+                      <Label>{t('logForwarders.type')}</Label>
+                      <Select value={formType} onValueChange={(v) => setFormType(v ?? 'syslog')}>
+                        <SelectTrigger className="mt-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {FORWARDER_TYPES.map((ft) => (
+                            <SelectItem key={ft.value} value={ft.value}>
+                              {ft.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {formType === 'syslog' && (
+                      <>
+                        <div>
+                          <Label>{t('logForwarders.transportProtocol')}</Label>
+                          <RadioGroup
+                            value={formSyslogProto}
+                            onValueChange={(v) => setFormSyslogProto(v as 'udp' | 'tcp')}
+                            className="flex gap-4 mt-1"
+                          >
+                            {(['udp', 'tcp'] as const).map((proto) => (
+                              <label key={proto} className="flex items-center gap-1.5 text-sm cursor-pointer">
+                                <RadioGroupItem value={proto} />
+                                {proto.toUpperCase()}
+                              </label>
+                            ))}
+                          </RadioGroup>
+                        </div>
+                        <div>
+                          <Label>{t('logForwarders.address')}</Label>
+                          <Input
+                            value={formAddress}
+                            onChange={(e) => setFormAddress(e.target.value)}
+                            placeholder="127.0.0.1:514"
+                          />
+                        </div>
+                        <div>
+                          <Label>{t('logForwarders.facility')}</Label>
+                          <Input
+                            type="number"
+                            value={formFacility}
+                            onChange={(e) => setFormFacility(e.target.value)}
+                            placeholder="16"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {formType === 'kafka' && (
+                      <>
+                        <div>
+                          <Label>{t('logForwarders.brokerUrl')}</Label>
+                          <Input
+                            type="password"
+                            autoComplete="new-password"
+                            value={formBrokerUrl}
+                            onChange={(e) => setFormBrokerUrl(e.target.value)}
+                            placeholder="http://kafka-rest:8082"
+                          />
+                        </div>
+                        <div>
+                          <Label>{t('logForwarders.topic')}</Label>
+                          <Input
+                            value={formTopic}
+                            onChange={(e) => setFormTopic(e.target.value)}
+                            placeholder="audit-logs"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {formType === 'webhook' && (
+                      <>
+                        <div>
+                          <Label>{t('logForwarders.webhookUrl')}</Label>
+                          <Input
+                            type="password"
+                            autoComplete="new-password"
+                            value={formWebhookUrl}
+                            onChange={(e) => setFormWebhookUrl(e.target.value)}
+                            placeholder="https://siem.example.com/ingest"
+                          />
+                        </div>
+                        <div className="space-y-2">
+                          <Label>{t('logForwarders.customHeaders')}</Label>
+                          <HeaderEditor
+                            maskValues
+                            headers={formHeaders}
+                            onChange={setFormHeaders}
+                            keyPlaceholder={t('logForwarders.headerName')}
+                            valuePlaceholder={t('logForwarders.headerValue')}
+                          />
+                        </div>
+                        <div>
+                          <Label>{t('logForwarders.signingSecret')}</Label>
+                          <Input
+                            type="password"
+                            value={formSigningSecret}
+                            onChange={(e) => setFormSigningSecret(e.target.value)}
+                            placeholder={t('logForwarders.signingSecretPlaceholder')}
+                            autoComplete="new-password"
+                          />
+                          <p className="text-xs text-muted-foreground mt-1">
+                            {t('logForwarders.signingSecretHint')}
+                          </p>
+                        </div>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <Label>{t('logForwarders.logTypes')}</Label>
+                      <div className="flex flex-wrap gap-3 mt-1">
+                        {['access', 'app', 'audit', 'gateway', 'mcp'].map((lt) => (
+                          <label key={lt} className="flex items-center gap-1.5 text-sm cursor-pointer">
+                            <Checkbox
+                              checked={formLogTypes.has(lt)}
+                              onCheckedChange={() => {
+                                const next = new Set(formLogTypes);
+                                if (next.has(lt)) next.delete(lt);
+                                else next.add(lt);
+                                setFormLogTypes(next);
+                              }}
+                            />
+                            {t(`unifiedLogs.${lt}`)}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
-            </div>
-            <DialogFooter>
-              <Button variant="outline" onClick={() => setDialogOpen(false)}>{t('common.cancel')}</Button>
-              <Button onClick={handleCreate} disabled={creating || !formName}>
-                {creating ? t('common.loading') : t('common.create')}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  onClick={() => (scopeStep ? setScopeStep(false) : setDialogOpen(false))}
+                >
+                  {scopeStep ? t('common.previous') : t('common.cancel')}
+                </Button>
+                {!scopeStep ? (
+                  <Button
+                    disabled={
+                      !formName.trim() ||
+                      !(formType === 'webhook'
+                        ? formWebhookUrl.trim()
+                        : formType === 'kafka'
+                          ? formBrokerUrl.trim() && formTopic.trim()
+                          : formAddress.trim())
+                    }
+                    onClick={() => setScopeStep(true)}
+                  >
+                    {t('common.next')}
+                  </Button>
+                ) : (
+                  <Button disabled={creating || !formLogTypes.size} onClick={handleCreate}>
+                    {creating ? t('common.loading') : t('common.create')}
+                  </Button>
+                )}
+              </DialogFooter>
+            </DialogContent>
           </Dialog>
         }
       />
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {(
+          [
+            [t('monitor.targets'), forwarders.length, 'text-violet-500'],
+            [t('logForwarders.running'), forwarders.filter((f) => f.enabled).length, 'text-emerald-500'],
+            [t('monitor.issues'), forwarders.reduce((n, f) => n + f.error_count, 0), 'text-rose-500'],
+            [
+              t('monitor.pending'),
+              backlogCountsQuery.data ? forwarders.reduce((n, f) => n + (backlogCounts[f.id] ?? 0), 0) : null,
+              'text-amber-500',
+            ],
+          ] as const
+        ).map(([label, n, color]) => (
+          <div key={label} className="rounded-xl border bg-card p-4">
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span className={`size-2 rounded-full bg-current ${color}`} />
+              {label}
+            </p>
+            <div className="mt-2 text-2xl font-semibold tabular-nums">
+              {loading || !forwardersQuery.data || n == null ? '—' : formatNumber(n)}
+            </div>
+          </div>
+        ))}
+      </div>
 
       {/* Error banner */}
       {error && (
@@ -517,7 +635,11 @@ export function LogForwardersPage() {
 
       {/* Test result toast */}
       {testResult && (
-        <Card className={testResult.success ? 'border-green-500/50 bg-green-500/5' : 'border-red-500/50 bg-red-500/5'}>
+        <Card
+          className={
+            testResult.success ? 'border-green-500/50 bg-green-500/5' : 'border-red-500/50 bg-red-500/5'
+          }
+        >
           <CardContent className="flex items-center gap-3 py-3">
             {testResult.success ? (
               <Send className="h-4 w-4 text-green-600" />
@@ -532,7 +654,7 @@ export function LogForwardersPage() {
         </Card>
       )}
 
-      <Card className="flex flex-col min-h-0 flex-1 py-0 gap-0">
+      <Card className="flex flex-col py-0 gap-0 overflow-hidden">
         <CardContent className="p-0 overflow-auto flex-1 [&>[data-slot=table-container]]:overflow-visible">
           {loading ? (
             <div className="space-y-3 p-4">
@@ -548,143 +670,111 @@ export function LogForwardersPage() {
               ))}
             </div>
           ) : forwarders.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center text-center">
+            <div className="flex min-h-48 flex-col items-center justify-center text-center">
               <Send className="h-10 w-10 text-muted-foreground mb-3" />
               <p className="text-sm text-muted-foreground">{t('logForwarders.noForwarders')}</p>
               <p className="mt-1 text-xs text-muted-foreground">{t('logForwarders.noForwardersHint')}</p>
             </div>
           ) : (
-            <Table>
-              <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b shadow-[inset_0_-1px_0_var(--border)]">
-                <TableRow>
-                  <TableHead>{t('common.name')}</TableHead>
-                  <TableHead>{t('logForwarders.type')}</TableHead>
-                  <TableHead>{t('logForwarders.destination')}</TableHead>
-                  <TableHead>{t('common.status')}</TableHead>
-                  <TableHead className="text-right">{t('logForwarders.sent')}</TableHead>
-                  <TableHead className="text-right">{t('logForwarders.errors')}</TableHead>
-                  <TableHead className="text-right">{t('logForwarders.backlog')}</TableHead>
-                  <TableHead>{t('logForwarders.lastSent')}</TableHead>
-                  <TableHead>{t('common.actions')}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+            <>
+              <div className="divide-y md:hidden">
                 {pager.paginated.map((f) => (
-                  <TableRow key={f.id}>
-                    <TableCell className="font-medium">{f.name}</TableCell>
-                    <TableCell>
-                      <Badge variant="outline">{typeLabel(f.forwarder_type)}</Badge>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground max-w-48 truncate">
-                      {cfgStr(f.config, 'address') ||
-                        cfgStr(f.config, 'broker_url') ||
-                        cfgStr(f.config, 'url') ||
-                        '—'}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={f.enabled ? 'default' : 'secondary'}>
-                        {f.enabled ? t('logForwarders.running') : t('logForwarders.paused')}
+                  <button
+                    key={f.id}
+                    className="w-full p-4 space-y-2 text-left"
+                    onClick={() => setSelectedId(f.id)}
+                  >
+                    <span className="flex items-center gap-2">
+                      <strong className="truncate text-sm">{f.name}</strong>
+                      <Badge variant="outline" className="ml-auto">
+                        {typeLabel(f.forwarder_type)}
                       </Badge>
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">{formatNumber(f.sent_count)}</TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {f.error_count > 0 ? (
-                        <span className="text-red-600" title={f.last_error ?? undefined}>
-                          {formatNumber(f.error_count)}
-                        </span>
-                      ) : (
-                        '0'
-                      )}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {(() => {
-                        const count = backlogCounts[f.id] ?? 0;
-                        if (count === 0) {
-                          return <span className="text-muted-foreground">0</span>;
-                        }
-                        return (
-                          <button
-                            type="button"
-                            className="inline-flex items-center gap-1 rounded hover:underline"
-                            onClick={() => setBacklogForwarderId(f.id)}
-                            title={t('logForwarders.viewBacklog')}
-                          >
-                            <Badge variant={count >= 100 ? 'destructive' : 'default'} className="font-mono">
-                              {formatNumber(count)}
-                            </Badge>
-                          </button>
-                        );
-                      })()}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{formatTime(f.last_sent_at)}</TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={t('common.edit')}
-                          onClick={() => openEditDialog(f)}
-                          disabled={!hasPermission('log_forwarders:write')}
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={f.enabled ? t('logForwarders.pause') : t('logForwarders.resume')}
-                          onClick={() => handleToggle(f.id, f.enabled)}
-                          disabled={!hasPermission('log_forwarders:write')}
-                        >
-                          {f.enabled ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={t('logForwarders.test')}
-                          disabled={
-                            testing === f.id || !hasPermission('log_forwarders:write')
-                          }
-                          onClick={() => handleTest(f.id)}
-                        >
-                          <TestTube className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={t('logForwarders.resetStats')}
-                          onClick={() => handleResetStats(f.id)}
-                          disabled={!hasPermission('log_forwarders:write')}
-                        >
-                          <RotateCcw className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={t('logForwarders.viewBacklog')}
-                          onClick={() => setBacklogForwarderId(f.id)}
-                        >
-                          <Inbox className="h-4 w-4" />
-                        </Button>
-                        <Separator orientation="vertical" className="mx-1 h-4" />
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="text-destructive hover:text-destructive"
-                          title={t('common.delete')}
-                          onClick={() => { setDeleteTargetId(f.id); setDeleteDialogOpen(true); }}
-                          disabled={!hasPermission('log_forwarders:write')}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
+                    </span>
+                    <span className="flex gap-3 text-xs text-muted-foreground">
+                      <span className={f.enabled ? 'text-emerald-500' : ''}>
+                        {f.enabled ? t('logForwarders.running') : t('logForwarders.paused')}
+                      </span>
+                      {t('monitor.success')} {deliveryRate(f)} <ChevronRight className="ml-auto size-4" />
+                    </span>
+                  </button>
                 ))}
-              </TableBody>
-            </Table>
+              </div>
+              <div className="hidden md:block">
+                <Table>
+                  <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b shadow-[inset_0_-1px_0_var(--border)]">
+                    <TableRow>
+                      <TableHead>{t('common.name')}</TableHead>
+                      <TableHead>{t('logForwarders.type')}</TableHead>
+                      <TableHead>{t('logForwarders.destination')}</TableHead>
+                      <TableHead>{t('common.status')}</TableHead>
+                      <TableHead className="text-right">{t('monitor.success')}</TableHead>
+                      <TableHead className="text-right">{t('logForwarders.backlog')}</TableHead>
+                      <TableHead>{t('logForwarders.lastSent')}</TableHead>
+                      <TableHead>{t('common.actions')}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {pager.paginated.map((f) => (
+                      <TableRow key={f.id} className="cursor-pointer" onClick={() => setSelectedId(f.id)}>
+                        <TableCell className="font-medium">{f.name}</TableCell>
+                        <TableCell>
+                          <Badge variant="outline">{typeLabel(f.forwarder_type)}</Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground max-w-48 truncate">
+                          {targetName(f)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant="secondary"
+                            className={
+                              f.enabled ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : ''
+                            }
+                          >
+                            {f.enabled ? t('logForwarders.running') : t('logForwarders.paused')}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">{deliveryRate(f)}</TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {f.forwarder_type !== 'webhook' || !backlogCountsQuery.data ? (
+                            '—'
+                          ) : (backlogCounts[f.id] ?? 0) > 0 ? (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBacklogForwarderId(f.id);
+                              }}
+                              className="rounded-md px-2 py-1 text-amber-600 bg-amber-500/10 dark:text-amber-400"
+                            >
+                              {formatNumber(backlogCounts[f.id])}
+                            </button>
+                          ) : (
+                            '0'
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {formatTime(f.last_sent_at)}
+                        </TableCell>
+                        <TableCell>
+                          <Button
+                            size="icon-sm"
+                            aria-label={t('monitor.details') + ' ' + f.name}
+                            variant="ghost"
+                          >
+                            <ChevronRight />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
           )}
         </CardContent>
-        <div data-slot="card-footer" className="border-t">
+        <div
+          data-slot="card-footer"
+          className="border-t [&>div]:flex-wrap [&>div]:gap-2 [&>div>div]:flex-wrap [&>div>div]:gap-2 [&>div>div]:sm:gap-6"
+        >
           <DataTablePagination
             total={pager.total}
             page={pager.page}
@@ -695,6 +785,128 @@ export function LogForwardersPage() {
         </div>
       </Card>
 
+      {selected && (
+        <Sheet
+          open
+          onOpenChange={(open) => {
+            if (!open) setSelectedId(null);
+          }}
+        >
+          <SheetContent className="w-full sm:max-w-md overflow-y-auto p-6 gap-5">
+            <SheetHeader className="p-0 pr-5">
+              <SheetTitle className="break-all">{selected.name}</SheetTitle>
+              <SheetDescription>
+                {typeLabel(selected.forwarder_type)} · {targetName(selected)}
+              </SheetDescription>
+            </SheetHeader>
+            <div className="divide-y rounded-xl border px-4">
+              {[
+                [
+                  t('common.status'),
+                  selected.enabled ? t('logForwarders.running') : t('logForwarders.paused'),
+                ],
+                [t('monitor.success'), deliveryRate(selected)],
+                [t('logForwarders.sent'), formatNumber(selected.sent_count)],
+                [t('logForwarders.errors'), formatNumber(selected.error_count)],
+                [t('logForwarders.lastSent'), formatTime(selected.last_sent_at)],
+              ].map(([k, v]) => (
+                <div key={k} className="flex justify-between gap-2 py-3 text-sm">
+                  <span className="text-muted-foreground">{k}</span>
+                  <strong className="font-medium tabular-nums">{v}</strong>
+                </div>
+              ))}
+            </div>
+            <div>
+              <h3 className="mb-2 text-sm font-medium">{t('logForwarders.logTypes')}</h3>
+              <div className="flex flex-wrap gap-1">
+                {selected.log_types.map((lt) => (
+                  <Badge variant="outline" key={lt}>
+                    {t(`unifiedLogs.${lt}`)}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+            {selected.last_error && (
+              <div className="rounded-xl bg-destructive/5 p-3 text-sm">
+                <strong className="text-destructive">{t('monitor.latest')}</strong>
+                <p className="mt-1 break-all text-xs">
+                  {selected.last_error.replace(/https?:\/\/\S+/g, '••••')}
+                </p>
+              </div>
+            )}
+            {selected.forwarder_type === 'webhook' && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setSelectedId(null);
+                  setBacklogForwarderId(selected.id);
+                }}
+              >
+                <Inbox />
+                {t('logForwarders.viewBacklog')} ·{' '}
+                {backlogCountsQuery.data ? (backlogCounts[selected.id] ?? 0) : '—'}
+              </Button>
+            )}
+            {hasPermission('log_forwarders:write') && (
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setSelectedId(null);
+                    openEditDialog(selected);
+                  }}
+                >
+                  <Pencil />
+                  {t('common.edit')}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setSelectedId(null);
+                    void handleToggle(selected.id, selected.enabled);
+                  }}
+                >
+                  {selected.enabled ? <Pause /> : <Play />}
+                  {selected.enabled ? t('logForwarders.pause') : t('logForwarders.resume')}
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={!!testing}
+                  onClick={() => {
+                    setSelectedId(null);
+                    void handleTest(selected.id);
+                  }}
+                >
+                  <TestTube />
+                  {t('logForwarders.test')}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setSelectedId(null);
+                    void handleResetStats(selected.id);
+                  }}
+                >
+                  <RotateCcw />
+                  {t('logForwarders.resetStats')}
+                </Button>
+                <Button
+                  className="col-span-2 text-destructive"
+                  variant="ghost"
+                  onClick={() => {
+                    setSelectedId(null);
+                    setDeleteTargetId(selected.id);
+                    setDeleteDialogOpen(true);
+                  }}
+                >
+                  <Trash2 />
+                  {t('common.delete')}
+                </Button>
+              </div>
+            )}
+          </SheetContent>
+        </Sheet>
+      )}
       {/* Edit Dialog */}
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
         <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
@@ -702,117 +914,180 @@ export function LogForwardersPage() {
             <DialogTitle>{t('logForwarders.editForwarder')}</DialogTitle>
             <DialogDescription>{t('logForwarders.editDescription')}</DialogDescription>
           </DialogHeader>
+          <div className="flex items-center gap-3 text-xs">
+            <span className={scopeStep ? 'text-muted-foreground' : 'font-semibold'}>
+              1 · {t('logForwarders.destination')}
+            </span>
+            <ChevronRight size={14} />
+            <span className={scopeStep ? 'font-semibold' : 'text-muted-foreground'}>
+              2 · {t('logForwarders.logTypes')}
+            </span>
+          </div>
           <div className="space-y-4">
-            <div>
-              <Label>{t('common.name')}</Label>
-              <Input value={editName} onChange={(e) => setEditName(e.target.value)} />
-            </div>
-
-            {editForwarder && (editForwarder.forwarder_type === 'udp_syslog' || editForwarder.forwarder_type === 'tcp_syslog') && (
+            {!scopeStep ? (
               <>
                 <div>
-                  <Label>{t('logForwarders.transportProtocol')}</Label>
-                  <p className="text-sm text-muted-foreground mt-1">{editForwarder.forwarder_type === 'udp_syslog' ? 'UDP' : 'TCP'}</p>
+                  <Label>{t('common.name')}</Label>
+                  <Input value={editName} onChange={(e) => setEditName(e.target.value)} />
                 </div>
+
+                {editForwarder &&
+                  (editForwarder.forwarder_type === 'udp_syslog' ||
+                    editForwarder.forwarder_type === 'tcp_syslog') && (
+                    <>
+                      <div>
+                        <Label>{t('logForwarders.transportProtocol')}</Label>
+                        <p className="text-sm text-muted-foreground mt-1">
+                          {editForwarder.forwarder_type === 'udp_syslog' ? 'UDP' : 'TCP'}
+                        </p>
+                      </div>
+                      <div>
+                        <Label>{t('logForwarders.address')}</Label>
+                        <Input
+                          value={editAddress}
+                          onChange={(e) => setEditAddress(e.target.value)}
+                          placeholder="127.0.0.1:514"
+                        />
+                      </div>
+                      <div>
+                        <Label>{t('logForwarders.facility')}</Label>
+                        <Input
+                          type="number"
+                          value={editFacility}
+                          onChange={(e) => setEditFacility(e.target.value)}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                {editForwarder?.forwarder_type === 'kafka' && (
+                  <>
+                    <div>
+                      <Label>{t('logForwarders.brokerUrl')}</Label>
+                      <Input
+                        type="password"
+                        autoComplete="new-password"
+                        value={editBrokerUrl}
+                        onChange={(e) => setEditBrokerUrl(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <Label>{t('logForwarders.topic')}</Label>
+                      <Input value={editTopic} onChange={(e) => setEditTopic(e.target.value)} />
+                    </div>
+                  </>
+                )}
+
+                {editForwarder?.forwarder_type === 'webhook' && (
+                  <>
+                    <div>
+                      <Label>{t('logForwarders.webhookUrl')}</Label>
+                      <Input
+                        type="password"
+                        autoComplete="new-password"
+                        value={editWebhookUrl}
+                        onChange={(e) => setEditWebhookUrl(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t('logForwarders.customHeaders')}</Label>
+                      <HeaderEditor
+                        maskValues
+                        headers={editHeaders}
+                        onChange={setEditHeaders}
+                        keyPlaceholder={t('logForwarders.headerName')}
+                        valuePlaceholder={t('logForwarders.headerValue')}
+                      />
+                    </div>
+                    <div>
+                      <Label>{t('logForwarders.signingSecret')}</Label>
+                      <Input
+                        type="password"
+                        value={editSigningSecret}
+                        onChange={(e) => setEditSigningSecret(e.target.value)}
+                        placeholder={t('logForwarders.signingSecretPlaceholder')}
+                        autoComplete="new-password"
+                      />
+                      <p className="text-xs text-muted-foreground mt-1">
+                        {t('logForwarders.signingSecretHint')}
+                      </p>
+                    </div>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
                 <div>
-                  <Label>{t('logForwarders.address')}</Label>
-                  <Input value={editAddress} onChange={(e) => setEditAddress(e.target.value)} placeholder="127.0.0.1:514" />
-                </div>
-                <div>
-                  <Label>{t('logForwarders.facility')}</Label>
-                  <Input type="number" value={editFacility} onChange={(e) => setEditFacility(e.target.value)} />
+                  <Label>{t('logForwarders.logTypes')}</Label>
+                  <div className="flex flex-wrap gap-3 mt-1">
+                    {['access', 'app', 'audit', 'gateway', 'mcp'].map((lt) => (
+                      <label key={lt} className="flex items-center gap-1.5 text-sm cursor-pointer">
+                        <Checkbox
+                          checked={editLogTypes.has(lt)}
+                          onCheckedChange={() => {
+                            const next = new Set(editLogTypes);
+                            if (next.has(lt)) next.delete(lt);
+                            else next.add(lt);
+                            setEditLogTypes(next);
+                          }}
+                        />
+                        {t(`unifiedLogs.${lt}`)}
+                      </label>
+                    ))}
+                  </div>
                 </div>
               </>
             )}
-
-            {editForwarder?.forwarder_type === 'kafka' && (
-              <>
-                <div>
-                  <Label>{t('logForwarders.brokerUrl')}</Label>
-                  <Input value={editBrokerUrl} onChange={(e) => setEditBrokerUrl(e.target.value)} />
-                </div>
-                <div>
-                  <Label>{t('logForwarders.topic')}</Label>
-                  <Input value={editTopic} onChange={(e) => setEditTopic(e.target.value)} />
-                </div>
-              </>
-            )}
-
-            {editForwarder?.forwarder_type === 'webhook' && (
-              <>
-                <div>
-                  <Label>{t('logForwarders.webhookUrl')}</Label>
-                  <Input value={editWebhookUrl} onChange={(e) => setEditWebhookUrl(e.target.value)} />
-                </div>
-                <div className="space-y-2">
-                  <Label>{t('logForwarders.customHeaders')}</Label>
-                  <HeaderEditor
-                    headers={editHeaders}
-                    onChange={setEditHeaders}
-                    keyPlaceholder={t('logForwarders.headerName')}
-                    valuePlaceholder={t('logForwarders.headerValue')}
-                  />
-                </div>
-                <div>
-                  <Label>{t('logForwarders.signingSecret')}</Label>
-                  <Input
-                    type="password"
-                    value={editSigningSecret}
-                    onChange={(e) => setEditSigningSecret(e.target.value)}
-                    placeholder={t('logForwarders.signingSecretPlaceholder')}
-                    autoComplete="new-password"
-                  />
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {t('logForwarders.signingSecretHint')}
-                  </p>
-                </div>
-              </>
-            )}
-
-            <div>
-              <Label>{t('logForwarders.logTypes')}</Label>
-              <div className="flex flex-wrap gap-3 mt-1">
-                {['access', 'app', 'audit', 'gateway', 'mcp'].map((lt) => (
-                  <label key={lt} className="flex items-center gap-1.5 text-sm cursor-pointer">
-                    <Checkbox
-                      checked={editLogTypes.has(lt)}
-                      onCheckedChange={() => {
-                        const next = new Set(editLogTypes);
-                        if (next.has(lt)) next.delete(lt); else next.add(lt);
-                        setEditLogTypes(next);
-                      }}
-                    />
-                    {lt}
-                  </label>
-                ))}
-              </div>
-            </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditDialogOpen(false)}>{t('common.cancel')}</Button>
-            <Button onClick={handleEdit} disabled={saving || !editName}>
-              {saving ? t('common.loading') : t('common.save')}
+            <Button
+              variant="outline"
+              onClick={() => (scopeStep ? setScopeStep(false) : setEditDialogOpen(false))}
+            >
+              {scopeStep ? t('common.previous') : t('common.cancel')}
             </Button>
+            {!scopeStep ? (
+              <Button
+                disabled={
+                  !editName.trim() ||
+                  !(editForwarder?.forwarder_type === 'webhook'
+                    ? editWebhookUrl.trim()
+                    : editForwarder?.forwarder_type === 'kafka'
+                      ? editBrokerUrl.trim() && editTopic.trim()
+                      : editAddress.trim())
+                }
+                onClick={() => setScopeStep(true)}
+              >
+                {t('common.next')}
+              </Button>
+            ) : (
+              <Button disabled={saving || !editLogTypes.size} onClick={handleEdit}>
+                {saving ? t('common.loading') : t('common.save')}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       <ConfirmDialog
         open={deleteDialogOpen}
-        onOpenChange={(open) => { setDeleteDialogOpen(open); if (!open) setDeleteTargetId(null); }}
+        onOpenChange={(open) => {
+          setDeleteDialogOpen(open);
+          if (!open) setDeleteTargetId(null);
+        }}
         title={t('common.delete')}
         description={t('logForwarders.deleteConfirm')}
         variant="destructive"
         confirmLabel={t('common.delete')}
-        onConfirm={() => { if (deleteTargetId) handleDelete(deleteTargetId); }}
+        onConfirm={() => {
+          if (deleteTargetId) handleDelete(deleteTargetId);
+        }}
       />
 
       <OutboxBacklogDialog
         forwarderId={backlogForwarderId}
         forwarderName={
-          backlogForwarderId
-            ? forwarders.find((x) => x.id === backlogForwarderId)?.name
-            : undefined
+          backlogForwarderId ? forwarders.find((x) => x.id === backlogForwarderId)?.name : undefined
         }
         onOpenChange={(open) => {
           if (!open) setBacklogForwarderId(null);

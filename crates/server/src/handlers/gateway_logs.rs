@@ -16,6 +16,7 @@ use super::clickhouse_util::*;
 pub struct GatewayLogsQuery {
     /// Free-text search — substring match against model_id.
     pub q: Option<String>,
+    pub team_id: Option<uuid::Uuid>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub upstream_model: Option<String>,
@@ -54,6 +55,7 @@ pub struct GatewayLogsQuery {
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GatewayLogEntry {
     pub id: String,
+    pub trace_id: Option<String>,
     pub user_id: Option<String>,
     pub api_key_id: Option<String>,
     pub model_id: Option<String>,
@@ -86,6 +88,7 @@ pub struct GatewayLogEntry {
 #[derive(Debug, Deserialize, clickhouse::Row)]
 struct GatewayLogRow {
     id: String,
+    trace_id: Option<String>,
     user_id: Option<String>,
     api_key_id: Option<String>,
     model_id: Option<String>,
@@ -268,11 +271,34 @@ pub async fn list_gateway_logs(
         _ => "created_at DESC",
     };
 
+    let members = if let Some(team) = params.team_id {
+        auth_user.require_permission("teams:read")?;
+        auth_user
+            .assert_scope_for_team(&state.db, "teams:read", team)
+            .await?;
+        Some(
+            analytics_repository::members_of_team(&state.db, team)
+                .await?
+                .into_iter()
+                .map(|(id,)| id)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let where_clause = if members.is_some() {
+        format!("{where_clause} AND has(?, user_id)")
+    } else {
+        where_clause
+    };
     // Count query
     let count_sql = format!("SELECT count() FROM gateway_logs {where_clause}");
     let mut count_query = ch.query(&count_sql);
     for v in &bind_values {
         count_query = count_query.bind(v.as_str());
+    }
+    if let Some(ids) = &members {
+        count_query = count_query.bind(ids);
     }
     let total: u64 = count_query
         .fetch_one()
@@ -284,7 +310,7 @@ pub async fn list_gateway_logs(
     // View bodies button. The actual prompts / completions stay
     // behind the dedicated `/body` endpoint + `logs:read_bodies`.
     let data_sql = format!(
-        "SELECT id, user_id, api_key_id, model_id, provider, upstream_model, \
+        "SELECT id, trace_id, user_id, api_key_id, model_id, provider, upstream_model, \
          input_tokens, output_tokens, \
          cost_usd, latency_ms, status_code, ip_address, \
          toString(created_at) as created_at, \
@@ -295,6 +321,9 @@ pub async fn list_gateway_logs(
     for v in &bind_values {
         data_query = data_query.bind(v.as_str());
     }
+    if let Some(ids) = &members {
+        data_query = data_query.bind(ids);
+    }
     let rows: Vec<GatewayLogRow> = data_query
         .fetch_all()
         .await
@@ -304,6 +333,7 @@ pub async fn list_gateway_logs(
         .into_iter()
         .map(|r| GatewayLogEntry {
             id: r.id,
+            trace_id: r.trace_id,
             user_id: r.user_id,
             api_key_id: r.api_key_id,
             model_id: r.model_id,

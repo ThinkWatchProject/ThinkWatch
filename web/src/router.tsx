@@ -1,9 +1,12 @@
+import { lazy } from 'react';
 import {
   createRouter,
+  redirect,
   createRootRoute,
   createRoute,
   lazyRouteComponent,
 } from '@tanstack/react-router';
+import { validateSearch as analyticsSearch } from '@/routes/analytics/statistics';
 import { RequirePermission } from '@/components/require-permission';
 import { permissionForRoute } from '@/lib/route-permissions';
 
@@ -39,7 +42,6 @@ const ProvidersPage = lazyRouteComponent(() => import('@/routes/gateway/provider
 const ModelsPage = lazyRouteComponent(() => import('@/routes/gateway/models'), 'ModelsPage');
 const GatewaySecurityPage = lazyRouteComponent(() => import('@/routes/gateway/security'), 'GatewaySecurityPage');
 const ApiKeysPage = lazyRouteComponent(() => import('@/routes/api-keys'), 'ApiKeysPage');
-const UnifiedLogsPage = lazyRouteComponent(() => import('@/routes/logs'), 'UnifiedLogsPage');
 const GuidePage = lazyRouteComponent(() => import('@/routes/guide'), 'GuidePage');
 const McpServersPage = lazyRouteComponent(() => import('@/routes/mcp/servers'), 'McpServersPage');
 const McpServerWizardPage = lazyRouteComponent(
@@ -49,20 +51,12 @@ const McpServerWizardPage = lazyRouteComponent(
 const McpToolsPage = lazyRouteComponent(() => import('@/routes/mcp/tools'), 'McpToolsPage');
 const McpStorePage = lazyRouteComponent(() => import('@/routes/mcp/store'), 'McpStorePage');
 const ConnectionsPage = lazyRouteComponent(() => import('@/routes/connections'), 'ConnectionsPage');
-const UsagePage = lazyRouteComponent(() => import('@/routes/analytics/usage'), 'UsagePage');
-const CostsPage = lazyRouteComponent(() => import('@/routes/analytics/costs'), 'CostsPage');
 const UsersPage = lazyRouteComponent(() => import('@/routes/admin/users'), 'UsersPage');
 const TeamsPage = lazyRouteComponent(() => import('@/routes/admin/teams'), 'TeamsPage');
 const TeamDetailPage = lazyRouteComponent(() => import('@/routes/admin/team-detail'), 'TeamDetailPage');
 const RolesPage = lazyRouteComponent(() => import('@/routes/admin/roles'), 'RolesPage');
 const SettingsPage = lazyRouteComponent(() => import('@/routes/admin/settings'), 'SettingsPage');
-const LogForwardersPage = lazyRouteComponent(() => import('@/routes/admin/log-forwarders'), 'LogForwardersPage');
 const ApiDocsPage = lazyRouteComponent(() => import('@/routes/admin/api-docs'), 'ApiDocsPage');
-const UsageLicensePage = lazyRouteComponent(
-  () => import('@/routes/admin/usage-license'),
-  'UsageLicensePage',
-);
-const TracePage = lazyRouteComponent(() => import('@/routes/admin/trace'), 'TracePage');
 const ProfilePage = lazyRouteComponent(() => import('@/routes/profile'), 'ProfilePage');
 
 export { invalidateSetupStatusCache } from '@/lib/setup-status';
@@ -118,7 +112,10 @@ const apiKeysRoute = createRoute({
 const logsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/logs',
-  component: gate(UnifiedLogsPage as unknown as React.ComponentType, '/logs'),
+  component: gate(
+    lazy(() => import('@/routes/logs').then(({ UnifiedLogsPage }) => ({ default: UnifiedLogsPage }))),
+    '/logs',
+  ),
   validateSearch: (
     search: Record<string, unknown>,
   ): {
@@ -187,74 +184,24 @@ const connectionsRoute = createRoute({
   component: gate(ConnectionsPage as unknown as React.ComponentType, '/connections'),
 });
 
-const ANALYTICS_RANGES = ['24h', '7d', '30d', 'mtd'] as const;
-type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
-
 const usageRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/analytics/usage',
-  component: gate(UsagePage as unknown as React.ComponentType, '/analytics/usage'),
-  validateSearch: (
-    s: Record<string, unknown>,
-  ): {
-    api_key_id?: string;
-    team_id?: string;
-    model?: string;
-    provider?: string;
-    range?: AnalyticsRange;
-  } => {
-    const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
-    const teamId = typeof s.team_id === 'string' && s.team_id.trim() ? s.team_id.trim() : undefined;
-    const model = typeof s.model === 'string' && s.model.trim() ? s.model.trim() : undefined;
-    const provider = typeof s.provider === 'string' && s.provider.trim() ? s.provider.trim() : undefined;
-    const range =
-      typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
-        ? (s.range as AnalyticsRange)
-        : undefined;
-    return {
-      ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
-      ...(teamId ? { team_id: teamId } : {}),
-      ...(model ? { model } : {}),
-      ...(provider ? { provider } : {}),
-      ...(range ? { range } : {}),
-    };
-  },
+  component: gate(
+    lazy(() => import('@/routes/analytics').then(({ UsagePage }) => ({ default: UsagePage }))),
+    '/analytics/usage',
+  ),
+  validateSearch: analyticsSearch,
 });
 
 const costsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/analytics/costs',
-  component: gate(CostsPage as unknown as React.ComponentType, '/analytics/costs'),
-  validateSearch: (
-    s: Record<string, unknown>,
-  ): {
-    api_key_id?: string;
-    team_id?: string;
-    model?: string;
-    provider?: string;
-    range?: AnalyticsRange;
-    group_by?: string;
-  } => {
-    const apiKeyId = typeof s.api_key_id === 'string' && s.api_key_id.trim() ? s.api_key_id.trim() : undefined;
-    const teamId = typeof s.team_id === 'string' && s.team_id.trim() ? s.team_id.trim() : undefined;
-    const model = typeof s.model === 'string' && s.model.trim() ? s.model.trim() : undefined;
-    const provider = typeof s.provider === 'string' && s.provider.trim() ? s.provider.trim() : undefined;
-    const range =
-      typeof s.range === 'string' && (ANALYTICS_RANGES as readonly string[]).includes(s.range)
-        ? (s.range as AnalyticsRange)
-        : undefined;
-    const groupBy = typeof s.group_by === 'string' && s.group_by.trim() ? s.group_by.trim() : undefined;
-    return {
-      ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
-      ...(teamId ? { team_id: teamId } : {}),
-      ...(model ? { model } : {}),
-      ...(provider ? { provider } : {}),
-      ...(range ? { range } : {}),
-      ...(groupBy ? { group_by: groupBy } : {}),
-    };
+  validateSearch: analyticsSearch,
+  beforeLoad: ({ search }) => {
+    throw redirect({ to: '/analytics/usage', search: { ...search, metric: 'cost' }, replace: true });
   },
 });
-
 
 const usersRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -309,7 +256,7 @@ const logForwardersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/logs/forwarders',
   component: gate(
-    LogForwardersPage as unknown as React.ComponentType,
+    lazy(() => import('@/routes/admin/log-forwarders').then(({ LogForwardersPage }) => ({ default: LogForwardersPage }))),
     '/logs/forwarders',
   ),
 });
@@ -328,7 +275,7 @@ const usageLicenseRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/admin/usage-license',
   component: gate(
-    UsageLicensePage as unknown as React.ComponentType,
+    lazy(() => import('@/routes/admin/usage-license').then(({ UsageLicensePage }) => ({ default: UsageLicensePage }))),
     '/admin/usage-license',
   ),
 });
@@ -336,14 +283,14 @@ const usageLicenseRoute = createRoute({
 const traceIndexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/admin/trace',
-  component: gate(TracePage as unknown as React.ComponentType, '/admin/trace'),
+  component: gate(lazy(() => import('@/routes/admin/trace').then(({ TracePage }) => ({ default: TracePage }))), '/admin/trace'),
 });
 
 const traceDetailRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/admin/trace/$traceId',
   component: gate(
-    TracePage as unknown as React.ComponentType,
+    lazy(() => import('@/routes/admin/trace').then(({ TracePage }) => ({ default: TracePage }))),
     '/admin/trace/$traceId',
   ),
 });

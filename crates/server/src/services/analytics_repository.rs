@@ -10,6 +10,7 @@ use uuid::Uuid;
 /// 供分析页下拉筛选器展示的 API 密钥摘要行（按 lineage_id 去重保留最新一代）。
 #[derive(Debug, sqlx::FromRow)]
 pub struct AnalyticsKeyRow {
+    pub user_id: Option<Uuid>,
     pub id: Uuid,
     pub lineage_id: Uuid,
     pub name: String,
@@ -91,11 +92,11 @@ pub async fn list_analytics_keys(
     let rows = match user_ids {
         None => {
             sqlx::query_as::<_, AnalyticsKeyRow>(
-                "SELECT id, lineage_id, name, key_prefix, user_email, cost_center, \
+                "SELECT id, lineage_id, user_id, name, key_prefix, user_email, cost_center, \
                         is_active, disabled_reason, archived \
                  FROM ( \
                      SELECT DISTINCT ON (k.lineage_id) \
-                         k.id, k.lineage_id, k.name, k.key_prefix, \
+                         k.id, k.lineage_id, k.user_id, k.name, k.key_prefix, \
                          u.email AS user_email, k.cost_center, \
                          k.is_active, k.disabled_reason, \
                          (k.deleted_at IS NOT NULL) AS archived, \
@@ -112,11 +113,11 @@ pub async fn list_analytics_keys(
         }
         Some(ids) => {
             sqlx::query_as::<_, AnalyticsKeyRow>(
-                "SELECT id, lineage_id, name, key_prefix, user_email, cost_center, \
+                "SELECT id, lineage_id, user_id, name, key_prefix, user_email, cost_center, \
                         is_active, disabled_reason, archived \
                  FROM ( \
                      SELECT DISTINCT ON (k.lineage_id) \
-                         k.id, k.lineage_id, k.name, k.key_prefix, \
+                         k.id, k.lineage_id, k.user_id, k.name, k.key_prefix, \
                          u.email AS user_email, k.cost_center, \
                          k.is_active, k.disabled_reason, \
                          (k.deleted_at IS NOT NULL) AS archived, \
@@ -189,4 +190,29 @@ pub async fn monthly_budget_caps_for_lineage(
             created_by: None,
         })
         .collect())
+}
+
+/// Group multiple visible memberships together so each request counts once.
+pub async fn statistics_teams(
+    pool: &PgPool,
+    ids: &[Uuid],
+    caller: Uuid,
+    allowed: Option<&[Uuid]>,
+    team: Option<Uuid>,
+) -> Result<Vec<(String, String, String)>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT m.user_id::text, string_agg(t.id::text, ',' ORDER BY t.name),
+            string_agg(t.name, ' + ' ORDER BY t.name)
+         FROM team_members m JOIN teams t ON t.id=m.team_id
+         WHERE m.user_id=ANY($1) AND ($4::uuid IS NULL OR t.id=$4)
+           AND ($2::uuid[] IS NULL OR t.id=ANY($2) OR EXISTS (
+             SELECT 1 FROM team_members own WHERE own.team_id=t.id AND own.user_id=$3))
+         GROUP BY m.user_id",
+    )
+    .bind(ids)
+    .bind(allowed)
+    .bind(caller)
+    .bind(team)
+    .fetch_all(pool)
+    .await?)
 }
