@@ -481,6 +481,21 @@ impl Wire {
 }
 
 impl Outbound {
+    /// 替换请求体并同步维护 `raw_body` 字节快照，确保 `sealed_history` 等清理逻辑
+    /// 生效的同时仍保留未变动顶层字段（如 `instructions` / `tools`）的原始键序。
+    fn with_body(&self, cleaned: Value) -> Self {
+        let mut request = self.clone();
+        request.raw_body = request.raw_body.as_deref().and_then(|raw| {
+            match tw_gateway::splice::rewrite(raw, &self.body, &cleaned) {
+                tw_gateway::splice::Rewrite::Changed(updated) => Some(Bytes::from(updated)),
+                tw_gateway::splice::Rewrite::Same => Some(Bytes::copy_from_slice(raw)),
+                _ => None,
+            }
+        });
+        request.body = cleaned;
+        request
+    }
+
     /// A Chat stream whose caller did not ask for the usage chunk. The
     /// request goes out asking for it anyway — without it the upstream
     /// reports no usage and the request is billed as zero — and the
@@ -837,9 +852,7 @@ pub(crate) async fn send(
     loop {
         let filtered = resources::cpu(usize::MAX, || {
             let cleaned = replay.filter(entry.provider_id, &outbound.body, retry)?;
-            let mut request = outbound.clone();
-            request.body = cleaned;
-            Some(request)
+            Some(outbound.with_body(cleaned))
         })
         .await;
         let request = filtered.as_ref().unwrap_or(outbound);
@@ -3169,5 +3182,34 @@ data: [DONE]
         assert!(!wire2.auto_cache_key);
         let v2: Value = serde_json::from_slice(&wire2.body).unwrap();
         assert!(v2.get("prompt_cache_key").is_none(), "{v2}");
+    }
+
+    #[test]
+    fn with_body_syncs_raw_body_for_sealed_history_stripping() {
+        let raw = br#"{"instructions":"keep","tools":[{"name":"T","parameters":{"z":1,"a":2}}],"model":"gpt-5.4","input":[{"role":"user","content":"hi"},{"type":"reasoning","encrypted_content":"gAAAAABold","summary":[]},{"role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+        let parsed: Value = serde_json::from_slice(raw).unwrap();
+        let mut out = outbound(RESPONSES, "/v1/responses", parsed.clone(), None);
+        out.raw_body = Some(Bytes::from_static(raw));
+
+        let mut cleaned = parsed;
+        cleaned["input"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+
+        let filtered = out.with_body(cleaned);
+        let wire = filtered
+            .address(UpstreamProtocol::OpenAiResponses, "gpt-5.4-upstream", true)
+            .unwrap();
+        let text = String::from_utf8(wire.body).unwrap();
+        assert!(!text.contains("gAAAAABold"), "{text}");
+        // 未改动的静态前缀（tools 参数 z 在 a 之前）仍保持客户端原序
+        assert!(
+            text.contains(r#""parameters":{"z":1,"a":2}"#),
+            "静态前缀键序应零变动: {text}"
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["model"], "gpt-5.4-upstream");
+        assert_eq!(v["input"].as_array().unwrap().len(), 2);
     }
 }
