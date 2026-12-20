@@ -39,26 +39,34 @@ const CLIENT_SESSION_HEADERS: &[&str] = &[
     "x-opencode-session",
 ];
 
-/// The conversation a request belongs to, for remembering which provider
-/// holds its encrypted history (`super::sealed`): `x-session-id` when the
-/// caller sent one, else the id the client names its conversation with on
-/// its own — Codex sends `session_id` and no `x-session-id`. Validated as
-/// `x-session-id` is. Only for routing; the log row keeps
-/// [`resolve_session_id`].
-pub(super) fn resolve_conversation_id(headers: &HeaderMap) -> Option<String> {
-    resolve_session_id(headers).or_else(|| {
-        CLIENT_SESSION_HEADERS
-            .iter()
-            .find_map(|name| header_id(headers, name))
-    })
+/// 识别请求所属会话，用于记住哪家上游持有其加密历史（`super::sealed`）：
+/// 依次取 `x-session-id`、客户端自有会话头（如 Codex 的 `session_id` / `session-id`），
+/// 最后在无会话头时取 Responses 请求体中的 `prompt_cache_key`（经与 `x-session-id`
+/// 相同的合法性校验）。仅用于路由绑定，日志行仍保留 [`resolve_session_id`]。
+pub(super) fn resolve_conversation_id(
+    headers: &HeaderMap,
+    prompt_cache_key: Option<&str>,
+) -> Option<String> {
+    resolve_session_id(headers)
+        .or_else(|| {
+            CLIENT_SESSION_HEADERS
+                .iter()
+                .find_map(|name| header_id(headers, name))
+        })
+        .or_else(|| prompt_cache_key.and_then(sanitize_id))
 }
 
 fn header_id(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.len() <= 128 && s.chars().all(|c| !c.is_control()))
+        .and_then(sanitize_id)
+}
+
+fn sanitize_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 128 && trimmed.chars().all(|c| !c.is_control()))
+        .then(|| trimmed.to_string())
 }
 
 /// Build a `HeaderValue` from a request id, falling back to a placeholder if
@@ -117,16 +125,32 @@ mod tests {
     #[test]
     fn a_conversation_is_named_by_x_session_id_or_by_the_client_itself() {
         let mut h = HeaderMap::new();
-        assert_eq!(resolve_conversation_id(&h), None);
+        assert_eq!(resolve_conversation_id(&h, None), None);
+        // 请求头缺省时使用合法的 prompt_cache_key 绑定会话，便于无会话头中转也能防串号
+        assert_eq!(
+            resolve_conversation_id(&h, Some("  cache-key-1  ")).as_deref(),
+            Some("cache-key-1")
+        );
+        assert_eq!(resolve_conversation_id(&h, Some("bad\nkey")), None);
         h.insert("session_id", "codex-1".parse().unwrap());
-        assert_eq!(resolve_conversation_id(&h).as_deref(), Some("codex-1"));
+        assert_eq!(
+            resolve_conversation_id(&h, Some("cache-key-1")).as_deref(),
+            Some("codex-1")
+        );
         // Not a session id for the log row.
         assert_eq!(resolve_session_id(&h), None);
         h.insert("x-session-id", "mine".parse().unwrap());
-        assert_eq!(resolve_conversation_id(&h).as_deref(), Some("mine"));
+        assert_eq!(
+            resolve_conversation_id(&h, Some("cache-key-1")).as_deref(),
+            Some("mine")
+        );
         let mut blank = HeaderMap::new();
         blank.insert("session_id", "  ".parse().unwrap());
-        assert_eq!(resolve_conversation_id(&blank), None);
+        assert_eq!(resolve_conversation_id(&blank, None), None);
+        assert_eq!(
+            resolve_conversation_id(&blank, Some("cache-key-2")).as_deref(),
+            Some("cache-key-2")
+        );
     }
 
     /// 128-char boundary: exactly 128 should pass, 129 should reject.

@@ -11,6 +11,18 @@ target.
 
 ## [Unreleased]
 
+## [4.11.2] — 2026-12-20
+
+### Fixed
+
+- **ChatGPT prompt-cache stickiness across relays.** `send_chatgpt` now passes the effective `prompt_cache_key` into `tw_gateway::chatgpt::identity_headers`, keeping the outbound `session-id` header stable across turns even when an upstream client or relay did not forward `session-id` / `session_id` headers.
+- **Responses conversation pinning and header forwarding.** Encrypted-history conversation binding (`resolve_conversation_id`) now falls back to a validated Responses `prompt_cache_key` when session headers are absent, and outbound non-ChatGPT Responses hops preserve `session-id`, `session_id` and Codex protocol headers (`x-codex-turn-state`, `x-openai-internal-codex-responses-lite`, `x-codex-beta-features`) without leaking client fingerprint headers.
+- **Core 0.106.2 update.** Updates the shared Core crates to `v0.106.2`.
+
+### Upgrade
+
+- Update the gateway server image to `4.11.2`. No database migration or configuration change is required.
+
 ## [4.11.1] — 2026-12-20
 
 ### Fixed
