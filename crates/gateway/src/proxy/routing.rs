@@ -30,14 +30,32 @@ enum AffinityHit {
     Route(Uuid),
 }
 
-/// Read the affinity key for `(model, mode, user)` and translate it
-/// to whichever id the mode pins on. `None` mode short-circuits.
-/// We include the mode in the cache key so flipping the mode at
-/// runtime invalidates stale entries automatically.
+/// 构造会话级隔离的路由亲和 Redis Key：
+/// - 若存在会话标识/内容指纹 `scope`，对 `scope` 做 SHA-256 取前 16 位十六进制后缀，
+///   确保同一用户的并发多会话、多子代理在多账号池之间互不覆盖亲和、避免缓存乒乓；
+/// - 仅在无会话特征的单轮请求上退化为用户+模型粒度。
+pub(crate) fn affinity_key(
+    mode: AffinityMode,
+    uid: &str,
+    model: &str,
+    scope: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let digest = hex::encode(Sha256::digest(s.as_bytes()));
+            format!("affinity:{}:{uid}:{model}:{}", mode.as_str(), &digest[..16])
+        }
+        None => format!("affinity:{}:{uid}:{model}", mode.as_str()),
+    }
+}
+
+/// 读取 `(mode, user, model, session_scope)` 对应的路由亲和。
 async fn check_affinity(
     redis: &fred::clients::Client,
     user_id: Option<&str>,
     model: &str,
+    scope: Option<&str>,
     mode: AffinityMode,
     entries: &[&RouteEntry],
 ) -> Option<AffinityHit> {
@@ -46,7 +64,7 @@ async fn check_affinity(
         return None;
     }
     let uid = user_id?;
-    let key = format!("affinity:{}:{uid}:{model}", mode.as_str());
+    let key = affinity_key(mode, uid, model, scope);
     let val: Option<String> = redis.get(&key).await.ok().flatten();
     let id = val.and_then(|s| Uuid::parse_str(&s).ok())?;
     match mode {
@@ -62,13 +80,12 @@ async fn check_affinity(
     }
 }
 
-/// Stamp a successful completion's affinity. TTL 0 disables affinity
-/// entirely (a runtime kill switch via `gateway.default_affinity_ttl_secs`
-/// or the per-model override).
+/// 记录本次会话在 `(mode, user, model, session_scope)` 下选中的路由亲和。TTL 为 0 时停用。
 pub(super) async fn set_affinity(
     redis: &fred::clients::Client,
     user_id: Option<&str>,
     model: &str,
+    scope: Option<&str>,
     mode: AffinityMode,
     entry: &RouteEntry,
     ttl_secs: u32,
@@ -83,7 +100,7 @@ pub(super) async fn set_affinity(
         AffinityMode::Route => entry.route_id,
         AffinityMode::None => return,
     };
-    let key = format!("affinity:{}:{uid}:{model}", mode.as_str());
+    let key = affinity_key(mode, uid, model, scope);
     let _: Result<(), _> = redis
         .set::<(), _, _>(
             &key,
@@ -95,15 +112,12 @@ pub(super) async fn set_affinity(
         .await;
 }
 
-/// Drop a session's affinity to the route a stream was just cut on for
-/// generating too slowly (see `super::min_speed`): the client's retry goes
-/// where the strategy sends it, not back to the same upstream. Only an
-/// affinity that still points at this route or its provider is dropped —
-/// another request of the session may have moved it since.
+/// 当某条流因生成过慢被切断时，精准清除该会话维度指向该路由/提供商的亲和，不影响同一用户的其他并发会话。
 pub(crate) async fn forget_affinity(
     redis: &fred::clients::Client,
     user_id: Option<&str>,
     model: &str,
+    scope: Option<&str>,
     provider_id: Uuid,
     route_id: Uuid,
 ) {
@@ -113,7 +127,7 @@ pub(crate) async fn forget_affinity(
         (AffinityMode::Provider, provider_id),
         (AffinityMode::Route, route_id),
     ] {
-        let key = format!("affinity:{}:{uid}:{model}", mode.as_str());
+        let key = affinity_key(mode, uid, model, scope);
         let held: Option<String> = redis.get(&key).await.ok().flatten();
         if held.as_deref() == Some(id.to_string().as_str()) {
             let _: Result<i64, _> = redis.del(&key).await;
@@ -153,6 +167,8 @@ pub(super) async fn resolve_breaker_config(state: &GatewayState) -> CircuitBreak
 pub(super) struct SelectionCtx<'a> {
     pub(super) model_id: &'a str,
     pub(super) user_id: Option<&'a str>,
+    /// 会话级亲和隔离键（来自会话头、`prompt_cache_key` 或内容指纹哈希），避免同用户多会话踩踏
+    pub(super) affinity_scope: Option<&'a str>,
     pub(super) strategy: RoutingStrategy,
     pub(super) affinity_mode: AffinityMode,
     pub(super) affinity_ttl_secs: u32,
@@ -175,6 +191,7 @@ pub(super) async fn build_selection_ctx<'a>(
     state: &'a GatewayState,
     model_id: &'a str,
     user_id: Option<&'a str>,
+    affinity_scope: Option<&'a str>,
     pin: Option<Pin>,
     prefer_providers: Vec<String>,
     exclude_providers: Vec<String>,
@@ -187,6 +204,7 @@ pub(super) async fn build_selection_ctx<'a>(
     SelectionCtx {
         model_id,
         user_id,
+        affinity_scope,
         strategy,
         affinity_mode,
         affinity_ttl_secs,
@@ -226,6 +244,7 @@ async fn pick_with_strategy<'a>(
         &ctx.state.redis,
         ctx.user_id,
         ctx.model_id,
+        ctx.affinity_scope,
         ctx.affinity_mode,
         group,
     )
@@ -745,6 +764,7 @@ pub(super) async fn select_route_with_failover<'a>(
                         &ctx.state.redis,
                         ctx.user_id,
                         ctx.model_id,
+                        ctx.affinity_scope,
                         ctx.affinity_mode,
                         entry,
                         ctx.affinity_ttl_secs,
@@ -1097,6 +1117,25 @@ mod tests {
         assert!(!fails("SealedHistoryUnavailable", 409));
         assert!(!fails("Aborted", 499));
         assert!(fails("ProviderHttpError", 500));
+    }
+
+    #[test]
+    fn affinity_key_isolates_concurrent_sessions_of_same_user() {
+        let s1 = affinity_key(AffinityMode::Provider, "u1", "gpt-5.4", Some("tws-sess-a"));
+        let s2 = affinity_key(AffinityMode::Provider, "u1", "gpt-5.4", Some("tws-sess-b"));
+        let s1_again = affinity_key(
+            AffinityMode::Provider,
+            "u1",
+            "gpt-5.4",
+            Some("  tws-sess-a  "),
+        );
+        let unscoped = affinity_key(AffinityMode::Provider, "u1", "gpt-5.4", None);
+
+        assert_eq!(s1, s1_again, "同一会话必须映射到同一亲和 Key");
+        assert_ne!(s1, s2, "同用户并发多会话必须相互隔离，避免缓存乒乓");
+        assert_ne!(s1, unscoped);
+        assert!(s1.starts_with("affinity:provider:u1:gpt-5.4:"));
+        assert_eq!(unscoped, "affinity:provider:u1:gpt-5.4");
     }
 
     #[test]

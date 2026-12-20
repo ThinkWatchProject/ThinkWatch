@@ -248,6 +248,10 @@ pub(crate) struct Outbound {
     /// mode, with redacted values swapped for placeholders — otherwise
     /// exactly as sent.
     pub body: Value,
+    /// 与 `body` 语义一致的原始 JSON 字节（经过内容过滤/脱敏后未重排对象键序），
+    /// 供同格式直通路径通过 `tw_gateway::splice::rewrite` 局部修改顶层字段，
+    /// 避免整包重序列化导致 `tools`/`system`/`messages` 键序变化破坏前缀缓存。
+    pub raw_body: Option<Bytes>,
     pub stream: bool,
     /// The caller's headers that belong to its format — `anthropic-beta`
     /// and `anthropic-version`. They travel with a request forwarded as
@@ -298,6 +302,9 @@ pub(crate) struct Wire {
     /// the caller marked none. An upstream that refuses them gets the
     /// request again without them (see `proxy::cache_marks`).
     pub auto_cache: bool,
+    /// 跨协议转换后请求体里带有自动注入或保留的 `prompt_cache_key` / `prompt_cache_retention`：
+    /// 第三方兼容中转拒收时自动剥离原地重试并记入 6 小时冷却表（见 `proxy::cache_marks`）。
+    pub auto_cache_key: bool,
     /// This hop sends another reasoning effort than it would have, and why
     /// (see `super::effort`).
     pub effort: Option<EffortChange>,
@@ -316,6 +323,20 @@ impl Wire {
             return false;
         }
         match tw_dialect::cache::strip_marks(self.dialect, &self.body) {
+            Some(body) => {
+                self.body = body;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 剥离跨协议转换自动注入或保留的 `prompt_cache_key` / `prompt_cache_retention` 字段。
+    fn drop_added_cache_key(&mut self) -> bool {
+        if !std::mem::take(&mut self.auto_cache_key) {
+            return false;
+        }
+        match tw_gateway::cache_marks::strip_prompt_cache_fields(&self.body) {
             Some(body) => {
                 self.body = body;
                 true
@@ -408,17 +429,73 @@ impl Wire {
         true
     }
 
-    /// This hop as `upstream` takes it: without the added breakpoints
-    /// when it refused them for `model` before.
-    fn for_upstream(mut self, upstream: &super::transport::Upstream, model: &str) -> Wire {
+    /// 结合目标上游的缓存能力记忆与会话缓存键，调整这一跳真正发出的字节：
+    /// - 跳过冷却期内拒收自动缓存断点的上游断点；
+    /// - 跨协议发往 ChatGPT / OpenAI Responses / 官方 OpenAI Chat（或显式开启
+    ///   `use_client_prompt_cache_key`）时默认注入统一推导的匿名稳定 `prompt_cache_key`；
+    /// - 处于 `prompt_cache_key` 拒收冷却期的上游提前剥离该字段避免白挨 400。
+    fn for_upstream(
+        mut self,
+        upstream: &super::transport::Upstream,
+        model: &str,
+        call_ctx: &CallCtx,
+    ) -> Wire {
         if self.auto_cache && upstream.cache_marks.refused(model) {
             self.drop_added_marks();
+        }
+        if self.convert.is_some() && matches!(self.dialect, Dialect::Responses | Dialect::Chat) {
+            let key_refused = upstream.cache_marks.cache_key_refused(model);
+            if key_refused {
+                if let Some(stripped) =
+                    tw_gateway::cache_marks::strip_prompt_cache_fields(&self.body)
+                {
+                    tracing::debug!(
+                        provider = %upstream.label,
+                        model,
+                        "跳过该上游冷却期内的 prompt_cache_key/prompt_cache_retention 字段"
+                    );
+                    self.body = stripped;
+                }
+                self.auto_cache_key = false;
+            } else {
+                let default_target = upstream.is_chatgpt()
+                    || self.dialect == Dialect::Responses
+                    || (self.dialect == Dialect::Chat && upstream.is_official());
+                if (default_target || upstream.use_client_prompt_cache_key)
+                    && let Some(cache_key) = call_ctx.client_prompt_cache_key.as_deref()
+                {
+                    let bytes = Bytes::from(std::mem::take(&mut self.body));
+                    let updated = tw_gateway::forward::apply_extra_body_fields(
+                        &bytes,
+                        Some(cache_key),
+                        &serde_json::Map::new(),
+                    );
+                    self.body = updated.into();
+                }
+                self.auto_cache_key = memchr_contains(&self.body, b"prompt_cache_key")
+                    || memchr_contains(&self.body, b"prompt_cache_retention");
+            }
         }
         self
     }
 }
 
 impl Outbound {
+    /// 替换请求体并同步维护 `raw_body` 字节快照，确保 `sealed_history` 等清理逻辑
+    /// 生效的同时仍保留未变动顶层字段（如 `instructions` / `tools`）的原始键序。
+    fn with_body(&self, cleaned: Value) -> Self {
+        let mut request = self.clone();
+        request.raw_body = request.raw_body.as_deref().and_then(|raw| {
+            match tw_gateway::splice::rewrite(raw, &self.body, &cleaned) {
+                tw_gateway::splice::Rewrite::Changed(updated) => Some(Bytes::from(updated)),
+                tw_gateway::splice::Rewrite::Same => Some(Bytes::copy_from_slice(raw)),
+                _ => None,
+            }
+        });
+        request.body = cleaned;
+        request
+    }
+
     /// A Chat stream whose caller did not ask for the usage chunk. The
     /// request goes out asking for it anyway — without it the upstream
     /// reports no usage and the request is billed as zero — and the
@@ -598,7 +675,19 @@ impl Outbound {
             }
             self.cap_output(client, &mut body, model, official);
             let collect = self.forwarded_session(&body, model, &target(client));
-            let mut bytes = serde_json::to_vec(&body).unwrap_or_default();
+            // 优先使用字节级 splice 仅替换变动的顶层字段（如 model / stream_options / max_tokens），
+            // 保持客户端原始 tools / system / messages / input 对象键序零重排，守住前缀缓存
+            let mut bytes = match self
+                .raw_body
+                .as_deref()
+                .map(|raw| tw_gateway::splice::rewrite(raw, &self.body, &body))
+            {
+                Some(tw_gateway::splice::Rewrite::Changed(out)) => out,
+                Some(tw_gateway::splice::Rewrite::Same) => {
+                    self.raw_body.as_deref().unwrap_or_default().to_vec()
+                }
+                _ => serde_json::to_vec(&body).unwrap_or_default(),
+            };
             if client == Dialect::Chat && history.format != HistoryFormat::Auto {
                 if let Ok(decoded) = decode(&body)
                     && tw_dialect::history::incompatible(&decoded.request, history, true)
@@ -631,6 +720,7 @@ impl Outbound {
                 collect,
                 ledger,
                 auto_cache: false,
+                auto_cache_key: false,
                 effort: setting_change,
                 pre: None,
                 remembered: false,
@@ -701,11 +791,16 @@ impl Outbound {
             collect: prepared.session,
             ledger,
             auto_cache,
+            auto_cache_key: false,
             effort: setting_change,
             pre: None,
             remembered: false,
         })
     }
+}
+
+fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn incompatible_history() -> GatewayError {
@@ -757,9 +852,7 @@ pub(crate) async fn send(
     loop {
         let filtered = resources::cpu(usize::MAX, || {
             let cleaned = replay.filter(entry.provider_id, &outbound.body, retry)?;
-            let mut request = outbound.clone();
-            request.body = cleaned;
-            Some(request)
+            Some(outbound.with_body(cleaned))
         })
         .await;
         let request = filtered.as_ref().unwrap_or(outbound);
@@ -820,7 +913,7 @@ async fn send_once(
     let first = resources::cpu(usize::MAX, || {
         outbound
             .address_with_context(entry.protocol, model, official, &history, Some(&provider))
-            .map(|wire| wire.for_upstream(upstream, model))
+            .map(|wire| wire.for_upstream(upstream, model, call_ctx))
     })
     .await?;
     // Only a request that can carry an effort asks the memory.
@@ -924,6 +1017,22 @@ async fn send_once(
             Err(e) => last = e,
         }
     }
+    if wire.auto_cache_key
+        && super::cache_marks::is_cache_key_refusal(&last, &upstream.label)
+        && wire.drop_added_cache_key()
+    {
+        evidence = None;
+        upstream.cache_marks.note_cache_key(model);
+        tracing::info!(
+            provider = %entry.provider_name,
+            model,
+            "上游拒绝了自动注入的 prompt_cache_key/prompt_cache_retention，剥离后原地重试"
+        );
+        match wire.send_to(upstream, call_ctx).await {
+            Ok(resp) => return Ok((UpstreamReply::Http(resp), wire)),
+            Err(e) => last = e,
+        }
+    }
 
     // Read only off a 400: the body is parsed for it. A budget is no
     // written effort, and never refused as one.
@@ -984,7 +1093,7 @@ async fn send_once(
             let wire = resources::cpu(usize::MAX, || {
                 outbound
                     .address_with_context(*protocol, model, official, &history, Some(&provider))
-                    .map(|wire| wire.for_upstream(upstream, model))
+                    .map(|wire| wire.for_upstream(upstream, model, call_ctx))
             })
             .await?;
             let wire = if outbound.reasoning.any {
@@ -1544,18 +1653,19 @@ pub(super) async fn run(
         resources::cpu(body.len(), || guards.redaction.look(&body, shape)).await;
     crate::redaction::record(&state.audit, &caller, &guards.redaction, &findings);
     let request_for_audit = resources::retain(body.clone(), original_body);
-    let outbound_body = resources::cpu(body.len(), || {
+    let (outbound_body, outbound_raw) = resources::cpu(body.len(), || {
         if ledger.is_empty() {
-            Ok::<_, GatewayErrorResponse>(raw)
+            Ok::<_, GatewayErrorResponse>((raw, body.clone()))
         } else {
             let (replaced, _) = guards.redaction.replace(body.to_vec(), &ledger, shape);
-            serde_json::from_slice(&replaced)
+            let parsed = serde_json::from_slice(&replaced)
                 .map_err(|_| {
                     ctx.emit(GatewayError::TransformError(
                         "The request could not be read after redaction.".into(),
                     ))
                 })
-                .map_err(Into::into)
+                .map_err(GatewayErrorResponse::from)?;
+            Ok((parsed, Bytes::from(replaced)))
         }
     })
     .await?;
@@ -1593,12 +1703,11 @@ pub(super) async fn run(
     );
     call_ctx.persistent = persistent;
     call_ctx.client_headers = headers.clone();
-    call_ctx.client_prompt_cache_key = outbound_body
-        .get("prompt_cache_key")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    // 统一按会话头、请求体 prompt_cache_key、私有会话头单向哈希与内容指纹派生稳定缓存键：
+    // 同步服务于 ChatGPT session-id、跨协议 prompt_cache_key 注入以及会话级路由亲和隔离
+    call_ctx.client_prompt_cache_key =
+        tw_gateway::session::outbound_cache_key(&headers, Some(&outbound_body));
+    let affinity_scope = call_ctx.client_prompt_cache_key.clone();
 
     // 7. Cache. A hit counts its tokens toward the token limits and
     //    budgets like a real call would — the caller received them, and
@@ -1866,13 +1975,24 @@ pub(super) async fn run(
     };
     let collect_persistent = persistent && !background && !is_stream;
     let mut outbound_body = outbound_body;
+    let mut outbound_raw = Some(outbound_raw);
     if collect_persistent {
+        let before = outbound_body.clone();
         outbound_body["stream"] = Value::Bool(true);
+        if let Some(raw_bytes) = outbound_raw.as_deref()
+            && let tw_gateway::splice::Rewrite::Changed(updated) =
+                tw_gateway::splice::rewrite(raw_bytes, &before, &outbound_body)
+        {
+            outbound_raw = Some(Bytes::from(updated));
+        } else {
+            outbound_raw = None;
+        }
     }
     let outbound = Outbound {
         surface,
         path: path.to_string(),
         body: outbound_body,
+        raw_body: outbound_raw,
         stream: is_stream || collect_persistent,
         dialect_headers: dialect_headers(&headers),
         input_estimate,
@@ -1896,6 +2016,7 @@ pub(super) async fn run(
             cache_fingerprint: cache_fingerprint.clone(),
             request_started_at,
             input_estimate,
+            affinity_scope: affinity_scope.clone(),
             conversation: conversation.clone(),
         },
         preflight: crate::lifecycle::ChatPreflightLists {
@@ -1939,6 +2060,7 @@ pub(super) async fn run(
             &state,
             &mapped_model,
             identity.user_id.as_deref(),
+            affinity_scope.as_deref(),
             pin,
             rule_prefer_providers,
             rule_exclude_providers,
@@ -1965,6 +2087,7 @@ pub(super) async fn run(
             &state.redis,
             identity.user_id.as_deref(),
             &mapped_model,
+            affinity_scope.as_deref(),
             sel_ctx.affinity_mode,
             entry,
             sel_ctx.affinity_ttl_secs,
@@ -2082,6 +2205,7 @@ pub(super) async fn run(
         &state,
         &mapped_model,
         identity.user_id.as_deref(),
+        affinity_scope.as_deref(),
         pin,
         rule_prefer_providers,
         rule_exclude_providers,
@@ -2347,6 +2471,7 @@ mod tests {
             path: path.into(),
             stream: body["stream"] == true,
             body,
+            raw_body: None,
             dialect_headers: Vec::new(),
             input_estimate: 0,
             redaction,
@@ -2992,5 +3117,99 @@ data: [DONE]
             assert!(!no_cache_wire.auto_cache);
             assert!(!no_cache_body.contains("cache_control"), "{no_cache_body}");
         });
+    }
+
+    #[test]
+    fn passthrough_splice_preserves_client_key_order_on_model_rewrite() {
+        let raw = br#"{"zeta":1,"model":"claude-sonnet","tools":[{"name":"Read","input_schema":{"type":"object","properties":{"z_path":{"type":"string"},"a_line":{"type":"number"}}}}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed: Value = serde_json::from_slice(raw).unwrap();
+        let mut out = outbound(MESSAGES, "/v1/messages", parsed, None);
+        out.raw_body = Some(Bytes::from_static(raw));
+        let wire = out
+            .address(
+                UpstreamProtocol::AnthropicMessages,
+                "claude-sonnet-4-6",
+                true,
+            )
+            .unwrap();
+        let text = String::from_utf8(wire.body).unwrap();
+        assert_eq!(
+            text,
+            r#"{"zeta":1,"model":"claude-sonnet-4-6","tools":[{"name":"Read","input_schema":{"type":"object","properties":{"z_path":{"type":"string"},"a_line":{"type":"number"}}}}],"messages":[{"role":"user","content":"hi"}]}"#
+        );
+    }
+
+    #[test]
+    fn converted_responses_injects_stable_prompt_cache_key_and_respects_refusal_cooldown() {
+        let out = outbound(
+            MESSAGES,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "gpt-5.4",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            None,
+        );
+        let upstream = super::super::transport::Upstream::new(
+            "https://relay.example.com/v1",
+            Vec::new(),
+            super::super::transport::Shape::Standard,
+            "relay",
+        );
+        let call_ctx = CallCtx {
+            client_prompt_cache_key: Some("tws-0123456789abcdef0123456789abcdef".into()),
+            ..Default::default()
+        };
+
+        let wire = out
+            .address(UpstreamProtocol::OpenAiResponses, "gpt-5.4", false)
+            .unwrap()
+            .for_upstream(&upstream, "gpt-5.4", &call_ctx);
+        assert!(wire.auto_cache_key);
+        let v: Value = serde_json::from_slice(&wire.body).unwrap();
+        assert_eq!(
+            v["prompt_cache_key"],
+            "tws-0123456789abcdef0123456789abcdef"
+        );
+
+        // 模拟上游拒收后记入冷却期：下一轮提前剥离 prompt_cache_key
+        upstream.cache_marks.note_cache_key("gpt-5.4");
+        let wire2 = out
+            .address(UpstreamProtocol::OpenAiResponses, "gpt-5.4", false)
+            .unwrap()
+            .for_upstream(&upstream, "gpt-5.4", &call_ctx);
+        assert!(!wire2.auto_cache_key);
+        let v2: Value = serde_json::from_slice(&wire2.body).unwrap();
+        assert!(v2.get("prompt_cache_key").is_none(), "{v2}");
+    }
+
+    #[test]
+    fn with_body_syncs_raw_body_for_sealed_history_stripping() {
+        let raw = br#"{"instructions":"keep","tools":[{"name":"T","parameters":{"z":1,"a":2}}],"model":"gpt-5.4","input":[{"role":"user","content":"hi"},{"type":"reasoning","encrypted_content":"gAAAAABold","summary":[]},{"role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+        let parsed: Value = serde_json::from_slice(raw).unwrap();
+        let mut out = outbound(RESPONSES, "/v1/responses", parsed.clone(), None);
+        out.raw_body = Some(Bytes::from_static(raw));
+
+        let mut cleaned = parsed;
+        cleaned["input"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+
+        let filtered = out.with_body(cleaned);
+        let wire = filtered
+            .address(UpstreamProtocol::OpenAiResponses, "gpt-5.4-upstream", true)
+            .unwrap();
+        let text = String::from_utf8(wire.body).unwrap();
+        assert!(!text.contains("gAAAAABold"), "{text}");
+        // 未改动的静态前缀（tools 参数 z 在 a 之前）仍保持客户端原序
+        assert!(
+            text.contains(r#""parameters":{"z":1,"a":2}"#),
+            "静态前缀键序应零变动: {text}"
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["model"], "gpt-5.4-upstream");
+        assert_eq!(v["input"].as_array().unwrap().len(), 2);
     }
 }

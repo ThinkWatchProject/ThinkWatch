@@ -167,9 +167,16 @@ impl Setup {
         gw
     }
 
-    /// The provider-mode affinity of this user for the model points at `b`.
-    async fn affinity_to_b(&self) {
-        let key = format!("affinity:provider:{}:{MODEL}", self.user_id);
+    /// 将该用户（及指定会话隔离维度）在 provider 模式下的路由亲和指向 `b`。
+    async fn affinity_to_b(&self, scope: Option<&str>) {
+        use sha2::{Digest, Sha256};
+        let key = match scope.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let h = hex::encode(Sha256::digest(s.as_bytes()));
+                format!("affinity:provider:{}:{MODEL}:{}", self.user_id, &h[..16])
+            }
+            None => format!("affinity:provider:{}:{MODEL}", self.user_id),
+        };
         let _: () = self
             .app
             .state
@@ -246,7 +253,7 @@ async fn encrypted_content_stays_with_its_provider_whatever_the_routing_prefers(
     // `b` is preferred by weight and by the affinity; the conversation's
     // history is `a`'s.
     s.add_b().await;
-    s.affinity_to_b().await;
+    s.affinity_to_b(Some("conv-1")).await;
     for _ in 0..3 {
         gw.post("/v1/responses", content_turn())
             .await
@@ -258,9 +265,12 @@ async fn encrypted_content_stays_with_its_provider_whatever_the_routing_prefers(
 
     // A conversation without a session id, or one nobody remembers, is
     // routed as before: the affinity sends it to `b`.
-    s.affinity_to_b().await;
+    let turn = content_turn();
+    let content_scope =
+        tw_gateway::session::outbound_cache_key(&axum::http::HeaderMap::new(), Some(&turn));
+    s.affinity_to_b(content_scope.as_deref()).await;
     s.client(None)
-        .post("/v1/responses", content_turn())
+        .post("/v1/responses", turn)
         .await
         .unwrap()
         .assert_ok();
@@ -271,7 +281,7 @@ async fn encrypted_content_stays_with_its_provider_whatever_the_routing_prefers(
         .del(s.binding_key("conv-1"))
         .await
         .unwrap();
-    s.affinity_to_b().await;
+    s.affinity_to_b(Some("conv-1")).await;
     gw.post("/v1/responses", content_turn())
         .await
         .unwrap()
@@ -359,7 +369,7 @@ async fn encrypted_reasoning_prefers_its_provider_and_fails_over_without_it() {
         .unwrap()
         .assert_ok();
     s.add_b().await;
-    s.affinity_to_b().await;
+    s.affinity_to_b(Some("conv-4")).await;
     for _ in 0..3 {
         gw.post("/v1/responses", reasoning_turn())
             .await

@@ -222,6 +222,47 @@ impl Upstream {
                 req = req.header("x-trace-id", trace);
             }
             if let Some(key) = websocket_key {
+                // 持久 Responses WebSocket 升级握手：按 egress 白名单透传会话头、Codex 协议头与
+                // OpenAI-Beta 协议头，保持粘性路由与提示缓存命中，同时剔除逐跳头与客户端指纹头
+                let configured = |name: &str| {
+                    self.headers
+                        .iter()
+                        .chain(auth.iter())
+                        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+                };
+                let hop = tw_gateway::egress::Hop {
+                    protocol: Some(tw_config::Protocol::OpenaiResponses),
+                    translated: false,
+                    client_identity: self.forward_client_identity,
+                    harness_to_deepseek: false,
+                    harness_elsewhere: false,
+                    thinkwatch_upstream: false,
+                };
+                let mut sent_session = false;
+                for (name, value) in &ctx.client_headers {
+                    let lower = name.as_str().to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "connection" | "upgrade" | "host" | "content-type" | "accept"
+                    ) || lower.starts_with("sec-websocket-")
+                    {
+                        continue;
+                    }
+                    let allowed = tw_gateway::egress::takes_from_client(&hop, name.as_str())
+                        || lower == "openai-beta";
+                    if allowed && !configured(name.as_str()) {
+                        if matches!(lower.as_str(), "session-id" | "session_id") {
+                            sent_session = true;
+                        }
+                        req = req.header(name, value);
+                    }
+                }
+                if !sent_session
+                    && !configured("session-id")
+                    && let Some(sid) = ctx.client_prompt_cache_key.as_deref()
+                {
+                    req = req.header("session-id", sid);
+                }
                 req = req
                     .version(reqwest::Version::HTTP_11)
                     .header("connection", "Upgrade")
@@ -451,13 +492,16 @@ impl Upstream {
             )
             .into());
         }
-        let cache_key = self
-            .use_client_prompt_cache_key
-            .then_some(ctx.client_prompt_cache_key.as_deref())
-            .flatten();
+        let effective_cache_key = self
+            .extra_body
+            .get("prompt_cache_key")
+            .and_then(serde_json::Value::as_str)
+            .or(ctx.client_prompt_cache_key.as_deref());
+        // ChatGPT Codex 后端默认补齐稳定的 prompt_cache_key（优先 extra_body，其次统一推导的
+        // 客户端/匿名会话缓存键），确保 Claude Code 等跨协议客户端也能稳定命中后端缓存
         let body = tw_gateway::forward::apply_extra_body_fields(
             &bytes::Bytes::from(body),
-            cache_key,
+            effective_cache_key,
             &self.extra_body,
         );
         let (body, _) = chatgpt::shape_passthrough(&body);
@@ -468,12 +512,8 @@ impl Upstream {
             client_identity: false,
             harness_to_deepseek: false,
             harness_elsewhere: false,
+            thinkwatch_upstream: false,
         };
-        let effective_cache_key = self
-            .extra_body
-            .get("prompt_cache_key")
-            .and_then(serde_json::Value::as_str)
-            .or(ctx.client_prompt_cache_key.as_deref());
         let send_on = |client: &reqwest::Client, headers: Vec<(String, String)>| {
             let identity =
                 chatgpt::identity_headers(&ctx.client_headers, &headers, effective_cache_key);
@@ -611,6 +651,7 @@ impl Upstream {
                 client_identity: self.forward_client_identity,
                 harness_to_deepseek: false,
                 harness_elsewhere: false,
+                thinkwatch_upstream: false,
             };
             if self.forward_client_identity {
                 for (name, value) in egress::gateway_headers(&hop, &ctx.client_headers) {

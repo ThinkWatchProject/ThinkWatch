@@ -120,6 +120,8 @@ pub(crate) struct ChatRequestSnapshot {
     /// The request's input in tokens, estimated — billed only when the
     /// upstream reports no usage.
     pub input_estimate: u64,
+    /// 会话级亲和隔离键（供慢速断流时按同一会话维度清除亲和，不影响同用户其他并发会话）
+    pub affinity_scope: Option<String>,
     /// The conversation a Responses request with a session id belongs to.
     /// The provider that answers it is remembered for it (see
     /// `proxy::sealed`).

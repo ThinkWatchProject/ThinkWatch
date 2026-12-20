@@ -11,6 +11,20 @@ target.
 
 ## [Unreleased]
 
+## [4.11.3] — 2026-12-20
+
+### Fixed
+
+- **End-to-end cross-protocol prompt caching & automatic `prompt_cache_key`.** Unifies anonymous session key derivation via `tw_gateway::session::outbound_cache_key` so clients without native `session-id` (including Claude Code via `x-claude-code-session-id` / `metadata.user_id`, OpenCode, ThinkWatch Lite cascade `x-session-id`, and headless SDKs) receive stable, privacy-preserving BLAKE3-hashed `prompt_cache_key` and ChatGPT `session-id` values across turns, with prefix-fingerprinted subagent isolation and automatic 400 strip/retry + 6-hour self-healing cooldown for third-party OpenAI-compatible upstreams.
+- **Session-scoped routing affinity.** Extends upstream provider affinity (`affinity_key`) with the per-session scope so concurrent conversations sharing one API key and model stay pinned to their own upstream account instead of evicting each other's prompt caches.
+- **Byte-preserving passthrough & WebSocket framing.** Same-format HTTP passthrough and Responses WebSocket `response.create` frames now patch only modified fields via `tw_gateway::splice::rewrite`, preserving static JSON key order; WebSocket resource upgrades align with HTTP egress allowlists (forwarding `openai-beta`, `session-id`, and Codex turn headers while blocking client fingerprints).
+- **Cache-mark refusal self-healing.** Adopts Core's tightened cache-mark refusal matching and 6-hour TTL expiry so transient 400 errors no longer disable prompt caching permanently until restart.
+- **Core 0.106.3 update.** Updates the shared Core crates to `v0.106.3` (including semantic-order zero-drift redaction numbering and dialect cache-prefix edge fixes).
+
+### Upgrade
+
+- Update the gateway server image to `4.11.3`. No database migration or configuration change is required.
+
 ## [4.11.2] — 2026-12-20
 
 ### Fixed

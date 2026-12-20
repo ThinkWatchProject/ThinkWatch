@@ -189,6 +189,7 @@ pub(super) fn launch_stream_pump(
                 &deps.state.redis,
                 deps.request.identity.user_id.as_deref(),
                 &deps.request.mapped_model,
+                deps.request.affinity_scope.as_deref(),
                 deps.route.provider_id,
                 deps.route.sel_record.picked_route_id,
             )
