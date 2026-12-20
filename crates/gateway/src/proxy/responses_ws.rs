@@ -95,16 +95,31 @@ async fn serve(
                 _ => break,
             },
         };
-        let body = match message {
+        let parsed_frame = match message {
             Message::Text(t) => request_of(t.as_str()),
             Message::Binary(_) => Err("Send response.create as a text frame.".to_string()),
             Message::Close(_) => break,
             // axum answers pings itself.
             Message::Ping(_) | Message::Pong(_) => continue,
         };
-        let turn = match body {
-            Ok(mut body) => {
+        let turn = match parsed_frame {
+            Ok(ParsedFrame {
+                raw_source,
+                before,
+                mut body,
+            }) => {
                 let mut history = continue_from(&mut body, last.as_ref());
+                // 若顶层 frame 直接承载请求字段，使用字节级 splice 仅改动变动字段（type/stream/input），
+                // 保持 tools/instructions 等前缀对象键序零重排
+                let after = Value::Object(body);
+                let payload = match raw_source
+                    .as_deref()
+                    .map(|raw| tw_gateway::splice::rewrite(raw, &before, &after))
+                {
+                    Some(tw_gateway::splice::Rewrite::Changed(bytes)) => Bytes::from(bytes),
+                    Some(tw_gateway::splice::Rewrite::Same) => Bytes::from(raw_source.unwrap()),
+                    _ => Bytes::from(after.to_string()),
+                };
                 let answer = generate(
                     state.clone(),
                     headers.clone(),
@@ -112,7 +127,7 @@ async fn serve(
                     None,
                     None,
                     None,
-                    Bytes::from(Value::Object(body).to_string()),
+                    payload,
                     RESPONSES,
                     "/v1/responses",
                     None,
@@ -156,23 +171,37 @@ async fn serve(
     let _ = tx.close().await;
 }
 
-/// The request body a `response.create` frame stands for, as a stream.
-fn request_of(text: &str) -> Result<serde_json::Map<String, Value>, String> {
+/// 解析后的 `response.create` 帧：顶层直接承载字段时附带原始字节与解析前对象，
+/// 供调用方按字节 `splice` 重写以保护前缀键序。
+struct ParsedFrame {
+    raw_source: Option<Vec<u8>>,
+    before: Value,
+    body: serde_json::Map<String, Value>,
+}
+
+/// 解析 `response.create` 帧；若字段直接写在顶层对象，返回原始帧字节与解析前 `Value`
+/// 供调用方走 `splice` 字节级局部重写，保持静态前缀键序零变动。
+fn request_of(text: &str) -> Result<ParsedFrame, String> {
     let not_create =
         || "Only response.create messages are accepted on this connection.".to_string();
-    let Ok(Value::Object(mut frame)) = serde_json::from_str::<Value>(text) else {
+    let Ok(before @ Value::Object(_)) = serde_json::from_str::<Value>(text) else {
         return Err(not_create());
     };
+    let mut frame = before.as_object().cloned().unwrap();
     if frame.get("type").and_then(Value::as_str) != Some("response.create") {
         return Err(not_create());
     }
     frame.remove("type");
-    let mut body = match frame.remove("response") {
-        Some(Value::Object(nested)) => nested,
-        _ => frame,
+    let (raw_source, mut body) = match frame.remove("response") {
+        Some(Value::Object(nested)) => (None, nested),
+        _ => (Some(text.as_bytes().to_vec()), frame),
     };
     body.insert("stream".into(), Value::Bool(true));
-    Ok(body)
+    Ok(ParsedFrame {
+        raw_source,
+        before,
+        body,
+    })
 }
 
 /// A response this connection produced, as the conversation up to and
@@ -506,11 +535,11 @@ mod tests {
     use super::*;
 
     fn body(text: &str) -> Value {
-        Value::Object(request_of(text).unwrap())
+        Value::Object(request_of(text).unwrap().body)
     }
 
     fn create(v: Value) -> serde_json::Map<String, Value> {
-        request_of(&v.to_string()).unwrap()
+        request_of(&v.to_string()).unwrap().body
     }
 
     #[test]

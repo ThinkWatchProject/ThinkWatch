@@ -258,6 +258,7 @@ pub async fn upload_file(
         &model,
         identity.user_id.as_deref(),
         None,
+        None,
         actions.prefer_providers,
         actions.exclude_providers,
     )
