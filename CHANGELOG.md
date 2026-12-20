@@ -11,6 +11,17 @@ target.
 
 ## [Unreleased]
 
+## [4.11.1] — 2026-12-20
+
+### Fixed
+
+- **Mixed sealed Responses history.** When a Responses turn carries both non-portable encrypted content (`agent_message` or `compaction`) from the current account and older encrypted reasoning left over from a previous account, the gateway still prepares reasoning replay to omit the incompatible reasoning notes instead of failing the turn with `invalid_encrypted_content`.
+- **Core 0.106.1 update.** Updates the shared Core crates to `v0.106.1`, fixing Astra `collaboration` multi-agent ciphertext tracking (`spawn_agent` / `send_message`), mixed sealed-history validation and route-history persistence.
+
+### Upgrade
+
+- Update the gateway server image to `4.11.1`. No database migration or configuration change is required.
+
 ## [4.11.0] — 2026-12-19
 
 ### Added
@@ -3155,6 +3166,7 @@ against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
 [Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...HEAD
+[4.11.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...v4.11.1
 [4.11.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...v4.11.0
 [4.10.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.9.0...v4.10.0
 [4.9.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.8.1...v4.9.0
