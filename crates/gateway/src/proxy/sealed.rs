@@ -628,4 +628,28 @@ mod tests {
             GatewayError::ProviderHttpError { .. }
         ));
     }
+
+    #[test]
+    fn mixed_bound_history_still_exposes_portable_reasoning_notes() {
+        let body = json!({
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "reasoning", "encrypted_content": "gAAAA-old"},
+                {"type": "reasoning", "encrypted_content": "tw1.a.carried"},
+                {"type": "reasoning", "encrypted_content": "gAAAA-nested", "extra": {"encrypted_content": "gAAAA-inner"}},
+                {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": "gAAAA-agent"}]}
+            ]
+        });
+        let ids = seal::portable_reasoning(&body);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            ids,
+            seal::notes(&json!([{"type": "reasoning", "encrypted_content": "gAAAA-old"}]))
+        );
+
+        let only_reasoning = json!({
+            "input": [{"type": "reasoning", "encrypted_content": "gAAAA-only"}]
+        });
+        assert!(seal::portable_reasoning(&only_reasoning).is_empty());
+    }
 }

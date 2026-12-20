@@ -1802,7 +1802,7 @@ pub(super) async fn run(
         Some(c) => c.holder(&state.redis).await,
         None => None,
     };
-    use tw_gateway::seal::{ResponsesHistory, responses_history};
+    use tw_gateway::seal::{ResponsesHistory, portable_reasoning, responses_history};
     let sealed = if surface.dialect == Dialect::Responses {
         match responses_history(&outbound_body) {
             ResponsesHistory::Reasoning(ids) => {
@@ -1817,7 +1817,23 @@ pub(super) async fn run(
                 );
                 Some(tw_dialect::sealed::Sealed::Reasoning)
             }
-            ResponsesHistory::Bound => Some(tw_dialect::sealed::Sealed::Content),
+            ResponsesHistory::Bound => {
+                // 即使请求包含不可剥离密文（如多代理消息或压缩摘要），仍准备 Replay
+                // 以剔除早期跨账号迁移残留的旧推理项，避免当前账号因旧推理拒收。
+                let ids = portable_reasoning(&outbound_body);
+                if !ids.is_empty() {
+                    call_ctx.replay = Some(
+                        super::sealed::Replay::prepare(
+                            &state.redis,
+                            conversation.as_ref(),
+                            holder.as_ref(),
+                            ids,
+                        )
+                        .await,
+                    );
+                }
+                Some(tw_dialect::sealed::Sealed::Content)
+            }
             ResponsesHistory::Independent => None,
         }
     } else {
