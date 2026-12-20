@@ -1794,7 +1794,8 @@ pub(super) async fn run(
         .then(|| {
             Conversation::of(
                 identity.user_id.as_deref(),
-                resolve_conversation_id(&headers).as_deref(),
+                resolve_conversation_id(&headers, call_ctx.client_prompt_cache_key.as_deref())
+                    .as_deref(),
             )
         })
         .flatten();
