@@ -469,8 +469,14 @@ impl Upstream {
             harness_to_deepseek: false,
             harness_elsewhere: false,
         };
+        let effective_cache_key = self
+            .extra_body
+            .get("prompt_cache_key")
+            .and_then(serde_json::Value::as_str)
+            .or(ctx.client_prompt_cache_key.as_deref());
         let send_on = |client: &reqwest::Client, headers: Vec<(String, String)>| {
-            let identity = chatgpt::identity_headers(&ctx.client_headers, &headers);
+            let identity =
+                chatgpt::identity_headers(&ctx.client_headers, &headers, effective_cache_key);
             let mut request = client.post(&url).header("content-type", "application/json");
             if ctx.persistent {
                 request = request.timeout(PERSISTENT_TIMEOUT);
@@ -589,24 +595,28 @@ impl Upstream {
         for (k, v) in extra {
             req = req.header(k, v);
         }
-        if self.forward_client_identity {
+        let configured = |name: &str| {
+            self.headers
+                .iter()
+                .chain(extra)
+                .any(|(key, _)| key.eq_ignore_ascii_case(name))
+        };
+        let protocol = (dialect == tw_dialect::ir::Dialect::Responses && self.signer().is_none())
+            .then_some(tw_config::Protocol::OpenaiResponses);
+        if self.forward_client_identity || protocol.is_some() {
             use tw_gateway::egress;
             let hop = egress::Hop {
-                protocol: None,
+                protocol,
                 translated: true,
-                client_identity: true,
+                client_identity: self.forward_client_identity,
                 harness_to_deepseek: false,
                 harness_elsewhere: false,
             };
-            let configured = |name: &str| {
-                self.headers
-                    .iter()
-                    .chain(extra)
-                    .any(|(key, _)| key.eq_ignore_ascii_case(name))
-            };
-            for (name, value) in egress::gateway_headers(&hop, &ctx.client_headers) {
-                if name == "user-agent" && !configured(&name) {
-                    req = req.header(name, value);
+            if self.forward_client_identity {
+                for (name, value) in egress::gateway_headers(&hop, &ctx.client_headers) {
+                    if name == "user-agent" && !configured(&name) {
+                        req = req.header(name, value);
+                    }
                 }
             }
             for (name, value) in &ctx.client_headers {
@@ -1204,5 +1214,59 @@ mod tests {
             tw_config::ReasoningHistory::ContentBlocks
         );
         assert_eq!(p.reasoning_history_group.as_deref(), Some("cluster-alpha"));
+    }
+
+    #[tokio::test]
+    async fn responses_upstream_forwards_session_and_codex_protocol_headers_without_fingerprint() {
+        let u = up("https://api.example.com", Shape::Standard);
+        let mut ctx = CallCtx::default();
+        for (k, v) in [
+            ("session-id", "sess-resp-1"),
+            ("x-codex-turn-state", "turn-1"),
+            ("x-codex-beta-features", "remote_compaction_v2"),
+            ("x-openai-internal-codex-responses-lite", "true"),
+            ("originator", "Codex Desktop"),
+            ("user-agent", "Codex Desktop/0.179.0"),
+            ("x-codex-installation-id", "inst-1"),
+            ("x-codex-turn-metadata", "{}"),
+        ] {
+            ctx.client_headers.insert(k, v.parse().unwrap());
+        }
+        let req = u
+            .request_with_client(
+                &u.client,
+                b"{}".to_vec(),
+                "/v1/responses",
+                None,
+                tw_dialect::ir::Dialect::Responses,
+                &[],
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(req.headers()["session-id"], "sess-resp-1");
+        assert_eq!(req.headers()["x-codex-turn-state"], "turn-1");
+        assert_eq!(
+            req.headers()["x-codex-beta-features"],
+            "remote_compaction_v2"
+        );
+        assert_eq!(
+            req.headers()["x-openai-internal-codex-responses-lite"],
+            "true"
+        );
+        for forbidden in [
+            "originator",
+            "user-agent",
+            "x-codex-installation-id",
+            "x-codex-turn-metadata",
+        ] {
+            assert!(
+                !req.headers().contains_key(forbidden),
+                "默认不应透传客户端指纹头: {forbidden}"
+            );
+        }
     }
 }
