@@ -182,6 +182,18 @@ async fn seed(app: &TestApp) -> Seeded {
         .await
         .unwrap();
     }
+    // Usage analytics are now sourced from the body-free usage table rather
+    // than gateway_logs, so seed the independent accounting rows explicitly.
+    ch.query(
+        "INSERT INTO gateway_usage \
+         SELECT id, user_id, user_email, api_key_id, api_key_lineage_id, \
+                model_id, provider, upstream_model, input_tokens, output_tokens, cost_usd, \
+                latency_ms, status_code, detail, trace_id, session_id, created_at \
+         FROM gateway_logs",
+    )
+    .execute()
+    .await
+    .unwrap();
     for (i, age) in ["2 MINUTE", "2 DAY", "40 DAY"].into_iter().enumerate() {
         let id = if i == 0 {
             mcp_log_id.clone()
@@ -476,7 +488,7 @@ async fn a_failed_clickhouse_read_is_an_error_where_the_answer_is_clickhouse_dat
         .as_ref()
         .expect("ClickHouse configured");
     // Every read of these two tables fails from here on.
-    for table in ["gateway_logs", "mcp_logs"] {
+    for table in ["gateway_logs", "mcp_logs", "gateway_usage"] {
         ch.query(&format!("RENAME TABLE {table} TO {table}_gone"))
             .execute()
             .await

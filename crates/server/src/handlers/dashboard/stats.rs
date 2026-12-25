@@ -135,7 +135,7 @@ pub async fn get_dashboard_stats(
                             toUInt64(countIf(created_at >= parseDateTimeBestEffort(?))) AS current_total, \
                             toUInt64(countIf(created_at >= parseDateTimeBestEffort(?) \
                                            AND created_at <  parseDateTimeBestEffort(?))) AS prev_total \
-                         FROM gateway_logs \
+                         FROM gateway_usage FINAL \
                          WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?))",
                     )
                     .bind(&window_start_str)
@@ -152,7 +152,7 @@ pub async fn get_dashboard_stats(
                             toUInt64(countIf(created_at >= parseDateTimeBestEffort(?))) AS current_total, \
                             toUInt64(countIf(created_at >= parseDateTimeBestEffort(?) \
                                            AND created_at <  parseDateTimeBestEffort(?))) AS prev_total \
-                         FROM gateway_logs \
+                         FROM gateway_usage FINAL \
                          WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?)) \
                            AND has(?, user_id)",
                     )
@@ -222,19 +222,19 @@ pub async fn get_dashboard_stats(
         let count_query = match range {
             TimeRange::Day => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 24 HOUR \
                    AND api_key_id IS NOT NULL AND api_key_id != ''"
             }
             TimeRange::Week => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 7 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != ''"
             }
             TimeRange::Month => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 30 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != ''"
             }
@@ -242,21 +242,21 @@ pub async fn get_dashboard_stats(
         let count_query_scoped = match range {
             TimeRange::Day => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 24 HOUR \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id)"
             }
             TimeRange::Week => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 7 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id)"
             }
             TimeRange::Month => {
                 "SELECT uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= now() - INTERVAL 30 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id)"
@@ -282,7 +282,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Day => {
                 "SELECT toString(toStartOfHour(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfHour(now()) - INTERVAL 23 HOUR \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                  GROUP BY bucket ORDER BY bucket ASC"
@@ -290,7 +290,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Week => {
                 "SELECT toString(toStartOfDay(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfDay(now()) - INTERVAL 6 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                  GROUP BY bucket ORDER BY bucket ASC"
@@ -298,7 +298,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Month => {
                 "SELECT toString(toStartOfDay(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfDay(now()) - INTERVAL 29 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                  GROUP BY bucket ORDER BY bucket ASC"
@@ -308,7 +308,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Day => {
                 "SELECT toString(toStartOfHour(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfHour(now()) - INTERVAL 23 HOUR \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id) \
@@ -317,7 +317,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Week => {
                 "SELECT toString(toStartOfDay(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfDay(now()) - INTERVAL 6 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id) \
@@ -326,7 +326,7 @@ pub async fn get_dashboard_stats(
             TimeRange::Month => {
                 "SELECT toString(toStartOfDay(created_at)) AS bucket, \
                         uniqExact(api_key_id) AS cnt \
-                 FROM gateway_logs \
+                 FROM gateway_usage FINAL \
                  PREWHERE created_at >= toStartOfDay(now()) - INTERVAL 29 DAY \
                    AND api_key_id IS NOT NULL AND api_key_id != '' \
                    AND has(?, user_id) \
@@ -391,7 +391,7 @@ pub async fn get_dashboard_stats(
             let result = ch_client(&state)?
                 .query(
                     "SELECT uniqExact(api_key_id) AS cnt \
-                     FROM gateway_logs \
+                     FROM gateway_usage FINAL \
                      WHERE created_at >= parseDateTimeBestEffort(?) \
                        AND created_at <  parseDateTimeBestEffort(?) \
                        AND api_key_id IS NOT NULL AND api_key_id != ''",

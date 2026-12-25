@@ -134,7 +134,7 @@ pub async fn get_cost_forecast(
                 sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?))                           AS mtd, \
                 sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?) \
                                           AND created_at <  parseDateTimeBestEffort(?)) AS prior \
-             FROM gateway_logs \
+             FROM gateway_usage FINAL \
              WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?))",
         )
         .bind(&month_start_str)

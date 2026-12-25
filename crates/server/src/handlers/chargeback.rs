@@ -97,7 +97,7 @@ pub async fn export_chargeback_csv(
                 sum(ifNull(cost_usd, 0))                                      AS cost_usd, \
                 toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
                 toUInt64(count())                                             AS request_count \
-             FROM gateway_logs \
+             FROM gateway_usage FINAL \
              WHERE created_at >= parseDateTimeBestEffort(?) \
                AND created_at <  parseDateTimeBestEffort(?) \
              GROUP BY api_key_id, model_id",

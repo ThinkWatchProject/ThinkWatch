@@ -12,6 +12,7 @@ use crate::app::AppState;
 const RETENTION_TABLES: &[(&str, &str)] = &[
     ("data.retention_days_audit", "audit_logs"),
     ("data.retention_days_gateway", "gateway_logs"),
+    ("data.retention_days_gateway", "gateway_usage"),
     ("data.retention_days_mcp", "mcp_logs"),
     ("data.retention_days_access", "access_logs"),
     ("data.retention_days_app", "app_logs"),
@@ -28,6 +29,7 @@ pub(super) const MAX_RETENTION_DAYS: i64 = 36500; // 100 years
 const VALID_LOG_TABLES: &[&str] = &[
     "audit_logs",
     "gateway_logs",
+    "gateway_usage",
     "mcp_logs",
     "access_logs",
     "app_logs",
@@ -172,9 +174,10 @@ pub async fn reconcile_clickhouse_ttls(state: &AppState) {
         return;
     };
     let dc = &state.dynamic_config;
-    let pairs: [(i64, &str); 5] = [
+    let pairs: [(i64, &str); 6] = [
         (dc.data_retention_days_audit().await, "audit_logs"),
         (dc.data_retention_days_gateway().await, "gateway_logs"),
+        (dc.data_retention_days_gateway().await, "gateway_usage"),
         (dc.data_retention_days_mcp().await, "mcp_logs"),
         (dc.data_retention_days_access().await, "access_logs"),
         (dc.data_retention_days_app().await, "app_logs"),

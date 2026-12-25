@@ -17,6 +17,7 @@ mod logger;
 mod outbox;
 mod sanitize;
 mod types;
+mod usage;
 
 // Public surface — re-exported flat so external callers' import paths
 // don't change after the split.
