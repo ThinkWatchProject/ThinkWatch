@@ -11,6 +11,16 @@ target.
 
 ## [Unreleased]
 
+## [4.11.5] — 2026-12-25
+
+- **Hardened usage accounting**: gateway usage writes now use ClickHouse deduplication tokens and a `ReplacingMergeTree` table, analytics query deduplicated rows, and ClickHouse outages park usage events in a durable PostgreSQL outbox for retry.
+- **Safer startup backfill**: gateway usage history is backfilled only when the new table is empty instead of scanning the full gateway log history on every restart.
+
+## [4.11.4] — 2026-12-25
+
+- **Independent usage accounting**: gateway request, token, latency and cost statistics are now written to a body-free `gateway_usage` table, so disabling gateway logs no longer stops billing analytics. Existing gateway history is backfilled on startup and usage retention follows the gateway-log retention setting.
+- **Separate detail switches**: the admin settings page now exposes independent controls for gateway request bodies, gateway response bodies, MCP arguments and MCP results.
+
 ## [4.11.3] — 2026-12-20
 
 ### Fixed

@@ -791,6 +791,10 @@ fn validate_setting_with_proxies(
         }
 
         "audit.enabled"
+        | "audit.capture_request_bodies"
+        | "audit.capture_response_bodies"
+        | "audit.capture_tool_arguments"
+        | "audit.capture_tool_results"
         | "auth.allow_registration"
         | "security.rate_limit_fail_closed"
         | "security.totp_required" => {

@@ -313,6 +313,16 @@ pub async fn ensure_clickhouse_tables(
     // runs exactly once per aggregate — cheap to check, safe to skip.
     backfill_if_empty(
         client,
+        "gateway_usage",
+        "INSERT INTO gateway_usage \
+         SELECT id, user_id, user_email, api_key_id, api_key_lineage_id, \
+                model_id, provider, upstream_model, input_tokens, output_tokens, \
+                cost_usd, latency_ms, status_code, detail, trace_id, session_id, created_at \
+         FROM gateway_logs",
+    )
+    .await;
+    backfill_if_empty(
+        client,
         "mcp_server_call_counts",
         "INSERT INTO mcp_server_call_counts \
          SELECT server_id, toUInt64(count()) AS calls \
@@ -430,6 +440,27 @@ mod tests {
                 "ip_address",
                 "user_agent",
                 "trace_id",
+            ],
+        ),
+        (
+            "gateway_usage",
+            &[
+                "id",
+                "user_id",
+                "user_email",
+                "api_key_id",
+                "api_key_lineage_id",
+                "model_id",
+                "provider",
+                "upstream_model",
+                "input_tokens",
+                "output_tokens",
+                "cost_usd",
+                "latency_ms",
+                "status_code",
+                "detail",
+                "trace_id",
+                "session_id",
             ],
         ),
         (

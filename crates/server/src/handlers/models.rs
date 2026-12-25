@@ -1352,7 +1352,7 @@ pub async fn get_route_history(
                 quantile(0.95)(latency_ms)                 AS p95, \
                 count()                                     AS requests, \
                 countIf(status_code >= 400 AND status_code != 429) AS errors \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          WHERE created_at >= toDateTime({from}) \
            AND model_id = ? \
            AND provider = ? \

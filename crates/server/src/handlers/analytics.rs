@@ -340,7 +340,7 @@ pub async fn list_key_usage_summary(
             toUInt64(count()) AS request_count, \
             toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
             sum(ifNull(cost_usd, 0)) AS total_cost \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
          WHERE ifNull(api_key_lineage_id, ifNull(api_key_id, '')) != '' \
          GROUP BY key_id"
@@ -432,7 +432,7 @@ pub async fn list_analytics_filters(
 
     let models_sql = format!(
         "SELECT ifNull(model_id, '') AS val \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= fromUnixTimestamp64Second(toInt64(?)) AND created_at < fromUnixTimestamp64Second(toInt64(?)){scope_sql} \
          WHERE ifNull(model_id, '') != '' \
          GROUP BY val \
@@ -441,7 +441,7 @@ pub async fn list_analytics_filters(
     );
     let providers_sql = format!(
         "SELECT ifNull(provider, '') AS val \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= fromUnixTimestamp64Second(toInt64(?)) AND created_at < fromUnixTimestamp64Second(toInt64(?)){scope_sql} \
          WHERE ifNull(provider, '') != '' \
          GROUP BY val \
@@ -568,7 +568,7 @@ pub async fn get_usage_stats(
         "SELECT \
             toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
             toUInt64(count()) AS total_requests \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql}"
     );
     let totals = scope
@@ -589,7 +589,7 @@ pub async fn get_usage_stats(
     let bucket_sql = format!(
         "SELECT toString({bucket_expr}) AS bucket, \
                 toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS tokens \
-           FROM gateway_logs \
+           FROM gateway_usage FINAL \
          PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
           GROUP BY bucket ORDER BY bucket ASC"
     );
@@ -621,7 +621,7 @@ pub async fn get_usage_stats(
             "SELECT \
                 toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS total_tokens, \
                 toUInt64(count()) AS total_requests \
-             FROM gateway_logs \
+             FROM gateway_usage FINAL \
              PREWHERE created_at >= parseDateTimeBestEffort(?) \
                AND created_at <  parseDateTimeBestEffort(?){scope_sql}"
         );
@@ -763,7 +763,7 @@ pub async fn get_usage(
             toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
             toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
             sum(ifNull(cost_usd, 0)) AS total_cost \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= toDateTime(?){scope_sql} \
          GROUP BY date, model_id \
          ORDER BY date DESC \
@@ -897,7 +897,7 @@ pub async fn get_cost_stats(
             "SELECT \
                 sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total, \
                 sumIf(ifNull(cost_usd, 0), created_at >= parseDateTimeBestEffort(?)) AS total_mtd \
-             FROM gateway_logs \
+             FROM gateway_usage FINAL \
              WHERE created_at >= least(parseDateTimeBestEffort(?), parseDateTimeBestEffort(?)){scope_sql}"
         );
         let row = scope
@@ -987,7 +987,7 @@ pub async fn get_cost_stats(
         let bucket_sql = format!(
             "SELECT toString({bucket_expr}) AS bucket, \
                     sum(ifNull(cost_usd, 0)) AS cost \
-               FROM gateway_logs \
+               FROM gateway_usage FINAL \
              PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
               GROUP BY bucket ORDER BY bucket ASC"
         );
@@ -1024,7 +1024,7 @@ pub async fn get_cost_stats(
                 cost: i128,
             }
             let prev_sql = format!(
-                "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_logs \
+                "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_usage FINAL \
                  PREWHERE created_at >= parseDateTimeBestEffort(?) \
                     AND created_at <  parseDateTimeBestEffort(?){scope_sql}"
             );
@@ -1306,7 +1306,7 @@ pub async fn get_costs(
             toUInt64(sum(ifNull(input_tokens, 0))) AS input_tokens, \
             toUInt64(sum(ifNull(output_tokens, 0))) AS output_tokens, \
             sum(ifNull(cost_usd, 0)) AS total_cost \
-         FROM gateway_logs \
+         FROM gateway_usage FINAL \
          PREWHERE created_at >= parseDateTimeBestEffort(?){scope_sql} \
          GROUP BY dim1, dim2, dim3 \
          ORDER BY total_cost DESC \

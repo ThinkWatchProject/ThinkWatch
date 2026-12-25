@@ -263,7 +263,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(0) AS mcp_count, \
                         toInt64(ifNull(input_tokens, 0)) + toInt64(ifNull(output_tokens, 0)) AS token_total, \
                         created_at AS row_at \
-                    FROM gateway_logs \
+                    FROM gateway_usage FINAL \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL \
                     UNION ALL \
                     SELECT \
@@ -302,7 +302,7 @@ async fn fetch_top_active_users_uncached(
                         toUInt64(0) AS mcp_count, \
                         toInt64(ifNull(input_tokens, 0)) + toInt64(ifNull(output_tokens, 0)) AS token_total, \
                         created_at AS row_at \
-                    FROM gateway_logs \
+                    FROM gateway_usage FINAL \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL AND has(?, user_id) \
                     UNION ALL \
                     SELECT \
@@ -337,7 +337,7 @@ async fn fetch_top_active_users_uncached(
         None => Box::pin(
             ch.query(
                 "SELECT toUInt64(count()) FROM ( \
-                    SELECT user_id FROM gateway_logs \
+                    SELECT user_id FROM gateway_usage FINAL \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL \
                     UNION DISTINCT \
                     SELECT user_id FROM mcp_logs \
@@ -351,7 +351,7 @@ async fn fetch_top_active_users_uncached(
         Some(ids) => Box::pin(
             ch.query(
                 "SELECT toUInt64(count()) FROM ( \
-                    SELECT user_id FROM gateway_logs \
+                    SELECT user_id FROM gateway_usage FINAL \
                     PREWHERE created_at >= toDateTime(?) AND user_id IS NOT NULL AND has(?, user_id) \
                     UNION DISTINCT \
                     SELECT user_id FROM mcp_logs \

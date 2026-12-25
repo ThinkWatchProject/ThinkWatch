@@ -104,7 +104,11 @@ INSERT INTO system_settings (key, value, category, description) VALUES
 ('audit.channel_capacity',    '10000', 'audit', 'Audit log channel buffer capacity'),
 ('audit.sample_rate',         '1.0',   'audit', 'Legacy global fraction of audit events to keep (0.0-1.0); category settings take precedence.'),
 ('audit.enabled',             'true',  'audit', 'Global switch for persisting and forwarding enterprise logs'),
-('audit.category_settings',   '{"audit":{"enabled":true,"sample_rate":1.0},"gateway":{"enabled":true,"sample_rate":1.0},"mcp":{"enabled":true,"sample_rate":1.0},"access":{"enabled":true,"sample_rate":1.0},"app":{"enabled":true,"sample_rate":1.0}}', 'audit', 'Per-log-category enable switches and sampling rates')
+('audit.category_settings',   '{"audit":{"enabled":true,"sample_rate":1.0},"gateway":{"enabled":true,"sample_rate":1.0},"mcp":{"enabled":true,"sample_rate":1.0},"access":{"enabled":true,"sample_rate":1.0},"app":{"enabled":true,"sample_rate":1.0}}', 'audit', 'Per-log-category enable switches and sampling rates'),
+('audit.capture_request_bodies',  'true',  'audit', 'Store gateway request bodies in gateway logs'),
+('audit.capture_response_bodies', 'true',  'audit', 'Store gateway response bodies in gateway logs'),
+('audit.capture_tool_arguments',  'true',  'audit', 'Store MCP tool arguments in MCP logs'),
+('audit.capture_tool_results',    'true',  'audit', 'Store MCP tool results in MCP logs')
 ON CONFLICT (key) DO NOTHING;
 
 -- API Keys

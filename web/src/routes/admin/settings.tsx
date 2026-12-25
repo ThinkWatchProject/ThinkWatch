@@ -129,6 +129,10 @@ export function SettingsPage() {
   // Enterprise log controls
   const [auditLoggingEnabled, setAuditLoggingEnabled] = useState(true);
   const [auditCategorySettings, setAuditCategorySettings] = useState<AuditCategorySettings>(DEFAULT_AUDIT_CATEGORY_SETTINGS);
+  const [captureRequestBodies, setCaptureRequestBodies] = useState(true);
+  const [captureResponseBodies, setCaptureResponseBodies] = useState(true);
+  const [captureToolArguments, setCaptureToolArguments] = useState(true);
+  const [captureToolResults, setCaptureToolResults] = useState(true);
 
   // Data retention
   const [auditRetention, setAuditRetention] = useState(90);
@@ -191,6 +195,10 @@ export function SettingsPage() {
 
     setAuditLoggingEnabled(getSettingValue(data, 'audit', 'enabled') !== false);
     setAuditCategorySettings(parseAuditCategorySettings(getSettingValue(data, 'audit', 'category_settings')));
+    setCaptureRequestBodies(getSettingValue(data, 'audit', 'capture_request_bodies') !== false);
+    setCaptureResponseBodies(getSettingValue(data, 'audit', 'capture_response_bodies') !== false);
+    setCaptureToolArguments(getSettingValue(data, 'audit', 'capture_tool_arguments') !== false);
+    setCaptureToolResults(getSettingValue(data, 'audit', 'capture_tool_results') !== false);
 
     setAuditRetention(num(getSettingValue(data, 'data', 'retention_days_audit'), 90));
     setGatewayRetention(num(getSettingValue(data, 'data', 'retention_days_gateway'), 90));
@@ -286,6 +294,10 @@ export function SettingsPage() {
   // Enterprise log controls
   const auditLoggingEnabledSave = useFieldAutosave({ value: auditLoggingEnabled, isLoaded, persist: (v) => patchOne('audit.enabled', v), debounceMs: 0 });
   const auditCategorySettingsSave = useFieldAutosave({ value: auditCategorySettings, isLoaded, persist: (v) => patchOne('audit.category_settings', v), debounceMs: 0 });
+  const captureRequestBodiesSave = useFieldAutosave({ value: captureRequestBodies, isLoaded, persist: (v) => patchOne('audit.capture_request_bodies', v), debounceMs: 0 });
+  const captureResponseBodiesSave = useFieldAutosave({ value: captureResponseBodies, isLoaded, persist: (v) => patchOne('audit.capture_response_bodies', v), debounceMs: 0 });
+  const captureToolArgumentsSave = useFieldAutosave({ value: captureToolArguments, isLoaded, persist: (v) => patchOne('audit.capture_tool_arguments', v), debounceMs: 0 });
+  const captureToolResultsSave = useFieldAutosave({ value: captureToolResults, isLoaded, persist: (v) => patchOne('audit.capture_tool_results', v), debounceMs: 0 });
 
   // Data retention
   const auditRetentionSave = useFieldAutosave({ value: auditRetention, isLoaded, persist: (v) => patchOne('data.retention_days_audit', v) });
@@ -1025,6 +1037,53 @@ export function SettingsPage() {
                 <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
                   <SaveIndicator state={auditCategorySettingsSave.state} error={auditCategorySettingsSave.error} />
                   <span>{t('settings.logging.sampleHint')}</span>
+                </div>
+                <Separator className="my-5" />
+                <div>
+                  <h3 className="text-sm font-medium">{t('settings.logging.detailTitle')}</h3>
+                  <p className="text-xs text-muted-foreground mt-1">{t('settings.logging.detailHint')}</p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <div className="flex items-center justify-between rounded-md border px-4 py-3">
+                      <div className="min-w-0 pr-4">
+                        <Label className="text-sm">{t('settings.logging.gatewayRequestDetails')}</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">{t('settings.logging.gatewayRequestDetailsHint')}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <SaveIndicator state={captureRequestBodiesSave.state} error={captureRequestBodiesSave.error} />
+                        <Switch checked={captureRequestBodies} onCheckedChange={setCaptureRequestBodies} aria-label={t('settings.logging.gatewayRequestDetails')} />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between rounded-md border px-4 py-3">
+                      <div className="min-w-0 pr-4">
+                        <Label className="text-sm">{t('settings.logging.gatewayResponseDetails')}</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">{t('settings.logging.gatewayResponseDetailsHint')}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <SaveIndicator state={captureResponseBodiesSave.state} error={captureResponseBodiesSave.error} />
+                        <Switch checked={captureResponseBodies} onCheckedChange={setCaptureResponseBodies} aria-label={t('settings.logging.gatewayResponseDetails')} />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between rounded-md border px-4 py-3">
+                      <div className="min-w-0 pr-4">
+                        <Label className="text-sm">{t('settings.logging.mcpArgumentsDetails')}</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">{t('settings.logging.mcpArgumentsDetailsHint')}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <SaveIndicator state={captureToolArgumentsSave.state} error={captureToolArgumentsSave.error} />
+                        <Switch checked={captureToolArguments} onCheckedChange={setCaptureToolArguments} aria-label={t('settings.logging.mcpArgumentsDetails')} />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between rounded-md border px-4 py-3">
+                      <div className="min-w-0 pr-4">
+                        <Label className="text-sm">{t('settings.logging.mcpResultDetails')}</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">{t('settings.logging.mcpResultDetailsHint')}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <SaveIndicator state={captureToolResultsSave.state} error={captureToolResultsSave.error} />
+                        <Switch checked={captureToolResults} onCheckedChange={setCaptureToolResults} aria-label={t('settings.logging.mcpResultDetails')} />
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </CardContent>
             </Card>

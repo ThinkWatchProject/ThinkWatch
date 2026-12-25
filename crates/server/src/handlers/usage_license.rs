@@ -162,7 +162,7 @@ pub async fn get_usage_license(
     let tokens: i64 = ch
         .query(
             "SELECT toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS cnt \
-               FROM gateway_logs \
+               FROM gateway_usage FINAL \
               WHERE created_at >= parseDateTimeBestEffort(?)",
         )
         .bind(&month_start_str)
@@ -175,7 +175,7 @@ pub async fn get_usage_license(
         .query(
             "SELECT toString(toDate(created_at)) AS d, \
                     toUInt64(sum(ifNull(input_tokens, 0)) + sum(ifNull(output_tokens, 0))) AS v \
-               FROM gateway_logs \
+               FROM gateway_usage FINAL \
               WHERE created_at >= parseDateTimeBestEffort(?) \
               GROUP BY d ORDER BY d ASC",
         )
