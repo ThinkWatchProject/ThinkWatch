@@ -17,6 +17,7 @@ use super::forwarders::{
 };
 use super::outbox::{drain_once, webhook_outbox_drain_loop};
 use super::types::{AuditEntry, LogType};
+use super::usage::{UsageEntry, usage_worker};
 use crate::models::LogForwarder;
 use crate::tasks::supervise_restart;
 
@@ -95,6 +96,9 @@ pub struct AuditLogger {
     /// Global/category switches and sampling rates. Atomics keep the hot log
     /// path non-blocking while settings are reloaded from Postgres/Redis.
     policy: Arc<AuditPolicy>,
+    /// Independent usage sink. Unlike category logs, this keeps cost and
+    /// token accounting alive when gateway logging is disabled.
+    usage_tx: mpsc::Sender<UsageEntry>,
 }
 
 /// Bounded audit channel capacity.
@@ -137,11 +141,13 @@ impl AuditLogger {
     #[cfg(test)]
     pub fn test_drain() -> Self {
         let (tx, _rx) = mpsc::channel(64);
+        let (usage_tx, _usage_rx) = mpsc::channel(64);
         Self {
             tx,
             db: None,
             registry: Arc::new(Registry::new()),
             policy: Arc::new(AuditPolicy::default()),
+            usage_tx,
         }
     }
 
@@ -175,8 +181,24 @@ impl AuditLogger {
         dynamic_config: Option<Arc<crate::dynamic_config::DynamicConfig>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+        let (usage_tx, usage_rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
         let registry: ForwarderRegistry = Arc::new(Registry::new());
         let policy = Arc::new(AuditPolicy::default());
+
+        // Usage accounting is deliberately separate from the enterprise log
+        // policy. It stores only request metadata needed for tokens/cost and
+        // therefore remains available when gateway logs are disabled.
+        {
+            let ch = ch.clone();
+            let db_for_usage = db.clone();
+            let usage_rx = Arc::new(Mutex::new(usage_rx));
+            supervise_restart("usage_worker", move || {
+                let ch = ch.clone();
+                let db = db_for_usage.clone();
+                let usage_rx = usage_rx.clone();
+                async move { usage_worker(ch, db, usage_rx).await }
+            });
+        }
 
         // Populate the forwarder registry BEFORE the worker starts
         // consuming audit entries. Without this, an audit log sent in
@@ -311,6 +333,7 @@ impl AuditLogger {
             db,
             registry,
             policy,
+            usage_tx,
         }
     }
 
@@ -332,6 +355,17 @@ impl AuditLogger {
     pub fn log(&self, mut entry: AuditEntry) {
         use std::sync::atomic::Ordering::Relaxed;
         let category = entry.log_type;
+
+        // Account gateway usage before applying log switches or sampling. The
+        // usage row excludes request/response bodies and is the source for
+        // billing analytics, so disabling logs cannot disable accounting.
+        if category == LogType::Gateway
+            && let Some(usage) = UsageEntry::from_gateway(&entry)
+            && self.usage_tx.try_send(usage).is_err()
+        {
+            metrics::counter!("usage_log_dropped_total").increment(1);
+        }
+
         if !self.policy.enabled.load(Relaxed) {
             metrics::counter!("audit_log_disabled_total", "reason" => "global").increment(1);
             return;

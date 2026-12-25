@@ -208,6 +208,42 @@ ALTER TABLE gateway_logs ADD PROJECTION IF NOT EXISTS proj_by_latency (
 ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS request_body  Nullable(String) CODEC(ZSTD(6)) TTL toDateTime(created_at) + INTERVAL 30 DAY AFTER session_id;
 ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS response_body Nullable(String) CODEC(ZSTD(6)) TTL toDateTime(created_at) + INTERVAL 30 DAY AFTER request_body;
 ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS request_body_bytes  Nullable(UInt32) AFTER response_body;
+
+-- Independent gateway usage accounting. This table deliberately excludes
+-- request/response bodies, so cost and token analytics survive when the
+-- gateway log category or detail capture is disabled.
+CREATE TABLE IF NOT EXISTS gateway_usage (
+    id                 String,
+    user_id            LowCardinality(Nullable(String)),
+    user_email         LowCardinality(Nullable(String)),
+    api_key_id         LowCardinality(Nullable(String)),
+    api_key_lineage_id LowCardinality(Nullable(String)),
+    model_id           LowCardinality(Nullable(String)),
+    provider           LowCardinality(Nullable(String)),
+    upstream_model     LowCardinality(Nullable(String)),
+    input_tokens       Nullable(Int64) CODEC(Delta, ZSTD(1)),
+    output_tokens      Nullable(Int64) CODEC(Delta, ZSTD(1)),
+    cost_usd           Nullable(Decimal(18, 10)) CODEC(ZSTD(1)),
+    latency_ms         Nullable(Int64) CODEC(Delta, ZSTD(1)),
+    status_code        Nullable(Int64),
+    detail             Nullable(String) CODEC(ZSTD(3)),
+    trace_id           Nullable(String),
+    session_id         LowCardinality(Nullable(String)),
+    created_at         DateTime64(3, 'UTC') DEFAULT now64(3) CODEC(DoubleDelta, ZSTD(1)),
+
+    INDEX idx_usage_user     user_id TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_usage_key      api_key_id TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_usage_lineage  api_key_lineage_id TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_usage_model    model_id TYPE set(200) GRANULARITY 2,
+    INDEX idx_usage_provider provider TYPE set(50) GRANULARITY 2,
+    INDEX idx_usage_trace    trace_id TYPE bloom_filter GRANULARITY 4
+) ENGINE = ReplacingMergeTree()
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (created_at, id)
+TTL toDateTime(created_at) + INTERVAL 90 DAY
+SETTINGS index_granularity = 8192,
+         ttl_only_drop_parts = 1;
+
 ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS response_body_bytes Nullable(UInt32) AFTER request_body_bytes;
 -- 'captured' | 'truncated' | 'disabled' | 'from_cache' | 'error'
 ALTER TABLE gateway_logs ADD COLUMN IF NOT EXISTS body_capture_status LowCardinality(Nullable(String)) AFTER response_body_bytes;

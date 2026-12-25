@@ -2215,7 +2215,17 @@
         "mcp": "MCP ツール呼び出し、サーバー、所要時間、ステータス。",
         "access": "Gateway と Console ポートへの HTTP リクエスト。",
         "app": "レベル、モジュール、メッセージを含む実行時トレース。"
-      }
+      },
+      "detailTitle": "Request details",
+      "detailHint": "Usage, tokens, cost and latency remain available when disabled; only payload contents are omitted.",
+      "gatewayRequestDetails": "Capture gateway request details",
+      "gatewayRequestDetailsHint": "Store AI API request bodies.",
+      "gatewayResponseDetails": "Capture gateway response details",
+      "gatewayResponseDetailsHint": "Store AI API response bodies.",
+      "mcpArgumentsDetails": "Capture MCP argument details",
+      "mcpArgumentsDetailsHint": "Store MCP tool-call arguments.",
+      "mcpResultDetails": "Capture MCP result details",
+      "mcpResultDetailsHint": "Store MCP tool results."
     },
     "retention": {
       "title": "データ保持期間",

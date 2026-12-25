@@ -2194,7 +2194,7 @@
     "gracePeriod": "过渡期（小时）",
     "logging": {
       "title": "企业日志控制",
-      "hint": "先统一控制企业日志，再分别开启日志分类，并为每类设置采样比例。",
+      "hint": "先统一控制企业日志，再分别开启日志分类。费用统计独立记录，不受网关日志开关影响。",
       "enabled": "启用企业日志",
       "category": "日志分类",
       "recording": "记录",
@@ -2211,11 +2211,21 @@
       },
       "categoryHints": {
         "audit": "可归因到用户的事件，例如登录、设置、密钥和角色变更。",
-        "gateway": "AI API 请求、模型、Token、费用和延迟。",
+        "gateway": "AI API 请求元数据（模型、Token、费用和延迟）。",
         "mcp": "MCP 工具调用、服务器、耗时和状态。",
         "access": "Gateway 和 Console 端口的 HTTP 请求。",
         "app": "包含级别、模块和消息的运行时追踪。"
-      }
+      },
+      "detailTitle": "请求详情",
+      "detailHint": "关闭后仍保留请求量、Token、费用和延迟统计；只是不保存正文内容。",
+      "gatewayRequestDetails": "记录网关请求详情",
+      "gatewayRequestDetailsHint": "保存 AI API 请求体。",
+      "gatewayResponseDetails": "记录网关响应详情",
+      "gatewayResponseDetailsHint": "保存 AI API 响应体。",
+      "mcpArgumentsDetails": "记录 MCP 参数详情",
+      "mcpArgumentsDetailsHint": "保存 MCP 工具调用参数。",
+      "mcpResultDetails": "记录 MCP 结果详情",
+      "mcpResultDetailsHint": "保存 MCP 工具返回结果。"
     },
     "retention": {
       "title": "数据保留",

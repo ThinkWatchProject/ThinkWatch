@@ -989,6 +989,19 @@ CREATE INDEX IF NOT EXISTS idx_webhook_outbox_next_attempt ON webhook_outbox(nex
 CREATE INDEX IF NOT EXISTS idx_webhook_outbox_forwarder_attempts
     ON webhook_outbox(forwarder_id, next_attempt_at, attempts);
 
+-- Durable AI gateway usage retry queue. ClickHouse remains the analytics
+-- store; this table only holds rows while ClickHouse is unavailable.
+CREATE TABLE IF NOT EXISTS gateway_usage_outbox (
+    id              TEXT PRIMARY KEY,
+    payload         JSONB NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gateway_usage_outbox_next_attempt
+    ON gateway_usage_outbox(next_attempt_at);
+
 -- --------------------------------------------------------------------------
 -- MCP Store — template marketplace for one-click MCP server installation
 -- --------------------------------------------------------------------------

@@ -2215,7 +2215,17 @@
         "mcp": "MCP 도구 호출, 서버, 소요 시간 및 상태입니다.",
         "access": "Gateway 및 Console 포트의 HTTP 요청입니다.",
         "app": "수준, 모듈 및 메시지가 포함된 런타임 추적입니다."
-      }
+      },
+      "detailTitle": "Request details",
+      "detailHint": "Usage, tokens, cost and latency remain available when disabled; only payload contents are omitted.",
+      "gatewayRequestDetails": "Capture gateway request details",
+      "gatewayRequestDetailsHint": "Store AI API request bodies.",
+      "gatewayResponseDetails": "Capture gateway response details",
+      "gatewayResponseDetailsHint": "Store AI API response bodies.",
+      "mcpArgumentsDetails": "Capture MCP argument details",
+      "mcpArgumentsDetailsHint": "Store MCP tool-call arguments.",
+      "mcpResultDetails": "Capture MCP result details",
+      "mcpResultDetailsHint": "Store MCP tool results."
     },
     "retention": {
       "title": "데이터 보존",

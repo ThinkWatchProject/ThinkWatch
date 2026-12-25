@@ -107,7 +107,7 @@ pub async fn get_slo_snapshot(
                 toFloat64(quantileExact(0.5)(latency_ms))  AS p50, \
                 toFloat64(quantileExact(0.95)(latency_ms)) AS p95, \
                 toFloat64(quantileExact(0.99)(latency_ms)) AS p99 \
-              FROM gateway_logs \
+              FROM gateway_usage FINAL \
               PREWHERE created_at >= now() - INTERVAL {hours} HOUR \
                 AND latency_ms IS NOT NULL"
         ))

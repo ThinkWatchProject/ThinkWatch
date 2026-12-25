@@ -2194,7 +2194,7 @@
     "gracePeriod": "Grace Period (hours)",
     "logging": {
       "title": "Enterprise log controls",
-      "hint": "Control all enterprise logs globally, then enable individual categories and choose a sampling rate for each one.",
+      "hint": "Control enterprise logs here. Usage and cost accounting is stored independently and is not affected by the gateway log switch.",
       "enabled": "Enable enterprise logging",
       "category": "Log category",
       "recording": "Record",
@@ -2211,11 +2211,21 @@
       },
       "categoryHints": {
         "audit": "User-attributable events such as sign-ins, settings, keys and roles.",
-        "gateway": "AI API requests, models, tokens, costs and latency.",
+        "gateway": "AI API request metadata (model, tokens, cost and latency).",
         "mcp": "MCP tool calls, servers, duration and status.",
         "access": "HTTP requests to the Gateway and Console ports.",
         "app": "Runtime tracing events with level, target and message."
-      }
+      },
+      "detailTitle": "Request details",
+      "detailHint": "Usage, tokens, cost and latency remain available when disabled; only payload contents are omitted.",
+      "gatewayRequestDetails": "Capture gateway request details",
+      "gatewayRequestDetailsHint": "Store AI API request bodies.",
+      "gatewayResponseDetails": "Capture gateway response details",
+      "gatewayResponseDetailsHint": "Store AI API response bodies.",
+      "mcpArgumentsDetails": "Capture MCP argument details",
+      "mcpArgumentsDetailsHint": "Store MCP tool-call arguments.",
+      "mcpResultDetails": "Capture MCP result details",
+      "mcpResultDetailsHint": "Store MCP tool results."
     },
     "retention": {
       "title": "Data Retention",

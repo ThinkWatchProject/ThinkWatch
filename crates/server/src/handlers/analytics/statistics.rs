@@ -122,7 +122,7 @@ fn query_sql(params: &StatisticsQuery, scope_sql: &str) -> Result<String, AppErr
        count(latency_ms) AS timed,
        countIf(latency_ms < 1000) AS fast,
        countIf(latency_ms >= 5000) AS slow
-    FROM gateway_logs
+    FROM gateway_usage FINAL
     PREWHERE created_at >= fromUnixTimestamp64Second(toInt64(?)) AND created_at < fromUnixTimestamp64Second(toInt64(?)) {scope_sql}
     GROUP BY bucket,dim1,dim2 ORDER BY bucket
     LIMIT {limit}"#,

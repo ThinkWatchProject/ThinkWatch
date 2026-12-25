@@ -295,7 +295,7 @@ async fn cost_this_month(
     };
     let row = ch
         .query(&format!(
-            "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_logs \
+            "SELECT sum(ifNull(cost_usd, 0)) AS cost FROM gateway_usage FINAL \
              PREWHERE created_at >= parseDateTimeBestEffort(?) \
                 AND {column} = ?"
         ))

@@ -7,7 +7,7 @@
 //   GET  /api/admin/users/{user_id}/limits-dashboard
 //     → the effective policy (role-merged + overrides applied), with
 //       live usage counters, paired with the 7-day token/request
-//       series from gateway_logs and the last N limits-related audit
+//       series from gateway_usage and the last N limits-related audit
 //       events.
 //
 //   POST /api/admin/users/{user_id}/limits/reset
@@ -344,7 +344,7 @@ async fn load_usage_series(state: &AppState, user_id: Uuid) -> Vec<UsageDay> {
         SELECT toString(toDate(created_at)) AS day, \
                toInt64(sum(ifNull(input_tokens, 0) + ifNull(output_tokens, 0))) AS tokens, \
                toInt64(count()) AS requests \
-        FROM gateway_logs \
+        FROM gateway_usage FINAL \
         WHERE user_id = ? AND created_at >= now() - INTERVAL 7 DAY \
         GROUP BY day \
         ORDER BY day ASC";
