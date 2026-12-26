@@ -77,8 +77,8 @@ export function usePaginatedList<T>(
   // avoids churn when the effect closure captures them.
   const extraParamsRef = useRef(extraParams);
   const extraParamsKey = JSON.stringify(extraParams ?? {});
+  extraParamsRef.current = extraParams;
   useEffect(() => {
-    extraParamsRef.current = extraParams;
     setPage(1);
   }, [extraParamsKey]);
 
