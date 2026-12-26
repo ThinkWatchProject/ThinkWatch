@@ -395,6 +395,9 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
 
     let session_manager =
         SessionManager::with_redis(state.redis.clone(), state.dynamic_config.clone());
+    session_manager
+        .clone()
+        .start_cleanup_task(std::time::Duration::from_secs(60));
     let mut mcp_proxy = McpProxy::new(
         registry,
         pool,

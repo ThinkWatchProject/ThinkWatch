@@ -88,6 +88,7 @@ impl ConnectionPool {
         // passed. Pass 20 covered the AppState http_client; the
         // dedicated MCP pool client was missed.
         let client = Client::builder()
+            .dns_resolver(think_watch_common::validation::safe_dns_resolver())
             .timeout(std::time::Duration::from_secs(timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
             .build()

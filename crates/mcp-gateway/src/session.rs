@@ -46,6 +46,7 @@ pub struct SessionManager {
 
 const SESSION_PREFIX: &str = "mcp_session:";
 const DEFAULT_TTL_SECS: i64 = 3600;
+const MAX_SESSIONS_PER_USER: usize = 100;
 
 impl SessionManager {
     /// In-memory-only manager (tests, single-instance without Redis).
@@ -106,18 +107,47 @@ impl SessionManager {
             .await;
         }
 
-        // Also store locally for fast lookups
+        // Also store locally for fast lookups, with a per-user bound so a
+        // caller cannot grow the process-local cache without limit.
         let mut sessions = self.local.write().await;
+        let mut owned: Vec<(String, DateTime<Utc>)> = sessions
+            .iter()
+            .filter(|(_, existing)| existing.user_id == user_id)
+            .map(|(existing_id, existing)| (existing_id.clone(), existing.last_active))
+            .collect();
+        if owned.len() >= MAX_SESSIONS_PER_USER {
+            owned.sort_by_key(|(_, last_active)| *last_active);
+            let remove_count = owned.len() - MAX_SESSIONS_PER_USER + 1;
+            for (old_id, _) in owned.into_iter().take(remove_count) {
+                sessions.remove(&old_id);
+                if let Some(redis) = &self.redis {
+                    let redis = redis.clone();
+                    tokio::spawn(async move {
+                        let _: Result<i64, _> =
+                            fred::interfaces::KeysInterface::del(&redis, Self::redis_key(&old_id))
+                                .await;
+                    });
+                }
+            }
+        }
         sessions.insert(id.clone(), session);
         id
     }
 
-    /// Retrieve a session by its ID.
-    pub async fn get_session(&self, id: &str) -> Option<McpSession> {
+    /// Retrieve a session only when it belongs to `user_id` and has not expired.
+    pub async fn get_session_for_user(&self, id: &str, user_id: Uuid) -> Option<McpSession> {
         // Check local cache first
         {
             let sessions = self.local.read().await;
             if let Some(s) = sessions.get(id) {
+                let ttl = self.ttl_secs().await;
+                if s.user_id != user_id
+                    || Utc::now() - s.last_active >= chrono::Duration::seconds(ttl.max(1))
+                {
+                    drop(sessions);
+                    self.local.write().await.remove(id);
+                    return None;
+                }
                 return Some(s.clone());
             }
         }
@@ -132,7 +162,12 @@ impl SessionManager {
             if let Some(json) = json
                 && let Ok(session) = serde_json::from_str::<McpSession>(&json)
             {
-                // Populate local cache
+                let ttl = self.ttl_secs().await;
+                if session.user_id != user_id
+                    || Utc::now() - session.last_active >= chrono::Duration::seconds(ttl.max(1))
+                {
+                    return None;
+                }
                 let mut local = self.local.write().await;
                 local.insert(id.to_string(), session.clone());
                 return Some(session);
@@ -142,8 +177,8 @@ impl SessionManager {
         None
     }
 
-    /// Touch the `last_active` timestamp on a session.
-    pub async fn update_activity(&self, id: &str) {
+    /// Touch the `last_active` timestamp on a session owned by `user_id`.
+    pub async fn update_activity(&self, id: &str, user_id: Uuid) -> bool {
         // Mutate locally + clone the post-update snapshot, then drop
         // the write guard BEFORE the Redis round-trip. Holding the
         // lock across `ttl_secs().await` + `set().await` serialised
@@ -151,8 +186,11 @@ impl SessionManager {
         let (snapshot, redis_handle) = {
             let mut sessions = self.local.write().await;
             let Some(session) = sessions.get_mut(id) else {
-                return;
+                return false;
             };
+            if session.user_id != user_id {
+                return false;
+            }
             session.last_active = Utc::now();
             (
                 serde_json::to_string(session).ok(),
@@ -172,6 +210,7 @@ impl SessionManager {
             )
             .await;
         }
+        true
     }
 
     /// Record an upstream session ID obtained from an MCP server.
@@ -187,6 +226,7 @@ impl SessionManager {
     pub async fn set_upstream_session(
         &self,
         session_id: &str,
+        user_id: Uuid,
         server_id: Uuid,
         upstream_session_id: String,
     ) {
@@ -212,6 +252,9 @@ impl SessionManager {
             let Some(session) = sessions.get_mut(session_id) else {
                 return;
             };
+            if session.user_id != user_id {
+                return;
+            }
             session
                 .upstream_sessions
                 .insert(server_id, upstream_session_id);
@@ -236,13 +279,19 @@ impl SessionManager {
     }
 
     /// Get the upstream session ID for a given server within a client session.
-    pub async fn get_upstream_session(&self, session_id: &str, server_id: Uuid) -> Option<String> {
-        let session = self.get_session(session_id).await?;
+    pub async fn get_upstream_session(
+        &self,
+        session_id: &str,
+        user_id: Uuid,
+        server_id: Uuid,
+    ) -> Option<String> {
+        let session = self.get_session_for_user(session_id, user_id).await?;
         session.upstream_sessions.get(&server_id).cloned()
     }
 
     /// Remove a session (e.g. on `DELETE /mcp`).
-    pub async fn remove_session(&self, id: &str) -> Option<McpSession> {
+    pub async fn remove_session(&self, id: &str, user_id: Uuid) -> Option<McpSession> {
+        let session = self.get_session_for_user(id, user_id).await?;
         // Remove from Redis
         if let Some(ref redis) = self.redis {
             let _: Result<i64, _> =
@@ -250,26 +299,29 @@ impl SessionManager {
         }
 
         let mut sessions = self.local.write().await;
-        sessions.remove(id)
+        sessions.remove(id).or(Some(session))
     }
 
     /// Evict sessions that have been inactive for longer than `max_age`.
     pub async fn cleanup_expired(&self, max_age: Duration) {
         let cutoff =
             Utc::now() - chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::hours(1));
-        let mut sessions = self.local.write().await;
-        let expired: Vec<String> = sessions
-            .iter()
-            .filter(|(_, s)| s.last_active <= cutoff)
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        for id in &expired {
-            sessions.remove(id);
-            // Also remove from Redis
-            if let Some(ref redis) = self.redis {
+        let expired: Vec<String> = {
+            let mut sessions = self.local.write().await;
+            let ids = sessions
+                .iter()
+                .filter(|(_, s)| s.last_active <= cutoff)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            for id in &ids {
+                sessions.remove(id);
+            }
+            ids
+        };
+        if let Some(redis) = &self.redis {
+            for id in expired {
                 let _: Result<i64, _> =
-                    fred::interfaces::KeysInterface::del(redis, Self::redis_key(id)).await;
+                    fred::interfaces::KeysInterface::del(redis, Self::redis_key(&id)).await;
             }
         }
     }
@@ -277,12 +329,14 @@ impl SessionManager {
     /// Spawn a background task that periodically cleans up expired sessions.
     /// The cleanup interval is fixed, but the TTL used by Redis writes is
     /// always read from DynamicConfig at call time.
-    pub fn start_cleanup_task(self, interval: Duration, max_age: Duration) {
+    pub fn start_cleanup_task(self, interval: Duration) {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             loop {
                 tick.tick().await;
-                self.cleanup_expired(max_age).await;
+                let ttl = self.ttl_secs().await;
+                self.cleanup_expired(Duration::from_secs(ttl.max(1) as u64))
+                    .await;
                 tracing::debug!("session cleanup sweep completed");
             }
         });
@@ -305,7 +359,7 @@ mod tests {
         let user_id = Uuid::new_v4();
         let session_id = mgr.create_session(user_id).await;
 
-        let session = mgr.get_session(&session_id).await;
+        let session = mgr.get_session_for_user(&session_id, user_id).await;
         assert!(session.is_some());
         let session = session.unwrap();
         assert_eq!(session.user_id, user_id);
@@ -315,7 +369,12 @@ mod tests {
     #[tokio::test]
     async fn get_nonexistent_session_returns_none() {
         let mgr = SessionManager::new();
-        assert!(mgr.get_session("does-not-exist").await.is_none());
+        let user_id = Uuid::new_v4();
+        assert!(
+            mgr.get_session_for_user("does-not-exist", user_id)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -325,13 +384,19 @@ mod tests {
         let session_id = mgr.create_session(user_id).await;
 
         // Session exists
-        assert!(mgr.get_session(&session_id).await.is_some());
+        assert!(
+            mgr.get_session_for_user(&session_id, user_id)
+                .await
+                .is_some()
+        );
 
         // Cleanup with a zero-duration max_age should remove everything
         mgr.cleanup_expired(Duration::from_secs(0)).await;
 
         assert!(
-            mgr.get_session(&session_id).await.is_none(),
+            mgr.get_session_for_user(&session_id, user_id)
+                .await
+                .is_none(),
             "expired session should be removed"
         );
     }
@@ -346,7 +411,9 @@ mod tests {
         mgr.cleanup_expired(Duration::from_secs(3600)).await;
 
         assert!(
-            mgr.get_session(&session_id).await.is_some(),
+            mgr.get_session_for_user(&session_id, user_id)
+                .await
+                .is_some(),
             "fresh session should be kept"
         );
     }

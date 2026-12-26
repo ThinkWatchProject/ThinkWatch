@@ -38,6 +38,7 @@ pub fn client() -> reqwest::Client {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .dns_resolver(think_watch_common::validation::safe_dns_resolver())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::none())

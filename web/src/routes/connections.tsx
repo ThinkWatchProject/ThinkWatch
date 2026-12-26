@@ -170,7 +170,9 @@ export function ConnectionsPage() {
         // Redirect the browser to the upstream authorize URL. Returning
         // here means the user closed the popup or denied — in that case
         // we'll get the error fragment back at /connections#error=...
-        window.location.href = res.authorize_url;
+        const href = safeExternalHref(res.authorize_url);
+        if (!href) throw new Error('Invalid authorization URL');
+        window.location.href = href;
       } else {
         if (!addToken.trim()) {
           toast.error(t('connections.tokenRequired'));
