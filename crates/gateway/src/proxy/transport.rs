@@ -38,6 +38,7 @@ pub fn client() -> reqwest::Client {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .dns_resolver(think_watch_common::validation::safe_dns_resolver())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::none())
@@ -1052,7 +1053,7 @@ mod tests {
             .await;
         let e = transport_error(refused.unwrap_err());
         assert!(matches!(e, GatewayError::NetworkError(_)), "{e:?}");
-        assert!(crate::proxy::retry::is_transient(&e));
+        assert!(!crate::proxy::retry::is_transient(&e));
     }
 
     #[tokio::test]

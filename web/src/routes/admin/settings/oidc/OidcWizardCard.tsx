@@ -1,3 +1,4 @@
+import { safeExternalHref } from '@/lib/utils';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useResetOnChange } from '@/hooks/use-reset-on-change';
@@ -746,8 +747,10 @@ function TestLoginStep({ test, canEdit, onResult }: TestLoginStepProps) {
         '/api/admin/settings/oidc/test-login',
         {},
       );
+      const safeUrl = safeExternalHref(authorize_url);
+      if (!safeUrl) throw new Error('Invalid authorization URL');
       const popup = window.open(
-        authorize_url,
+        safeUrl,
         'thinkwatch-sso-test',
         'width=540,height=720,resizable=yes,scrollbars=yes',
       );

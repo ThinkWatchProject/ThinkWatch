@@ -246,7 +246,6 @@ impl McpProxy {
                 "server_id": server_id.to_string(),
                 "server_name": server_name,
                 "tool_name": tool_name,
-                "arguments": logged_arguments,
                 "duration_ms": started.elapsed().as_millis() as i64,
                 "status": status,
                 "error_message": error_message,

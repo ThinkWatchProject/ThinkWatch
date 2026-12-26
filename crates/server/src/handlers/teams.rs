@@ -36,7 +36,9 @@ use think_watch_common::errors::AppError;
 
 use super::serde_util::deserialize_some;
 use crate::app::AppState;
-use crate::middleware::auth_guard::{AuthUser, invalidate_team_perms, invalidate_user_perms};
+use crate::middleware::auth_guard::{
+    AuthUser, invalidate_team_perms, invalidate_user_perms, invalidate_users_perms,
+};
 use crate::services::team_repository::{self as repo, Team, TeamRoleRow, TeamWithCountRow};
 use crate::services::user_repository;
 
@@ -394,8 +396,14 @@ pub async fn delete_team(
 
     let name = repo::name_of(&state.db, id).await?;
     let name = name.ok_or_else(|| AppError::NotFound("Team not found".into()))?;
+    let affected_users: Vec<(Uuid,)> =
+        sqlx::query_as("SELECT user_id FROM team_members WHERE team_id = $1")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
 
     repo::delete(&state.db, id).await?;
+    invalidate_users_perms(&state.redis, affected_users.into_iter().map(|(id,)| id)).await;
 
     state.audit.log(
         auth_user
@@ -631,10 +639,26 @@ pub async fn assign_team_role(
     Path(team_id): Path<Uuid>,
     Json(req): Json<AssignTeamRoleRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    auth_user.require_permission("teams:update")?;
     auth_user
-        .assert_scope_for_team(&state.db, "teams:update", team_id)
+        .require_global_permission(&state.db, "teams:update")
         .await?;
+    let role = sqlx::query_as::<_, (String, bool, serde_json::Value)>(
+        "SELECT name, is_system, policy_document FROM rbac_roles WHERE id = $1",
+    )
+    .bind(req.role_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Role not found".into()))?;
+    if role.0 == "super_admin"
+        || role.0 == "admin"
+        || role.2.to_string().contains("api_keys:admin")
+        || role.2.to_string().contains("roles:")
+        || role.2.to_string().contains("settings:")
+    {
+        return Err(AppError::Forbidden(
+            "This role cannot be assigned to a team".into(),
+        ));
+    }
 
     repo::assign_role(&state.db, team_id, req.role_id, auth_user.claims.sub).await?;
 
@@ -671,9 +695,8 @@ pub async fn remove_team_role(
     State(state): State<AppState>,
     Path((team_id, role_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    auth_user.require_permission("teams:update")?;
     auth_user
-        .assert_scope_for_team(&state.db, "teams:update", team_id)
+        .require_global_permission(&state.db, "teams:update")
         .await?;
 
     repo::remove_role(&state.db, team_id, role_id).await?;
