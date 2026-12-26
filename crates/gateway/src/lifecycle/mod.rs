@@ -615,7 +615,26 @@ pub(crate) fn build_chat_pump(
                             .map(Bytes::from)
                             .map_err(|e| bedrock_ended(&provider, e)),
                     },
-                    Err(e) => Err(broke_off(format!("The upstream stream broke off: {e}"))),
+                    Err(e) if e.is_timeout() => {
+                        tracing::warn!(
+                            provider = %provider,
+                            error = %e,
+                            "上游流式读取触发底层超时，终止当前流以释放连接"
+                        );
+                        let err = GatewayError::ProviderTimeout(format!(
+                            "The upstream stream timed out: {e}"
+                        ));
+                        let message = err.to_string();
+                        Err((
+                            message.clone(),
+                            StreamOutcome::UpstreamError {
+                                error_type: err.error_tag().into(),
+                                message,
+                                status_code: err.status_code(),
+                            },
+                        ))
+                    }
+                    Err(e) => Err(broke_off(&provider, format!("The upstream stream broke off: {e}"))),
                 };
                 match item {
                     Ok(chunk) => {
@@ -1261,10 +1280,9 @@ fn sealed_refused(provider: &str, said: &Said) -> GatewayError {
     }
 }
 
-/// A stream that broke off in transit: what the client is told, and the
-/// outcome. No usable answer arrived — the upstream's failure, 502.
-fn broke_off(message: String) -> (String, StreamOutcome) {
-    tracing::warn!("{message}");
+/// 上游流在传输中途异常中断：记录带 provider 的告警日志并返回 502。
+fn broke_off(provider: &str, message: String) -> (String, StreamOutcome) {
+    tracing::warn!(provider = %provider, "{message}");
     let outcome = StreamOutcome::UpstreamError {
         error_type: "transport".into(),
         message: message.clone(),
@@ -1288,7 +1306,7 @@ fn bedrock_ended(
 
     let told = format!("Bedrock ended the stream: {e}");
     match e {
-        StreamError::Malformed(_) => broke_off(told),
+        StreamError::Malformed(_) => broke_off(provider, told),
         StreamError::Upstream { kind, message } => {
             let said = Said {
                 quota: None,
