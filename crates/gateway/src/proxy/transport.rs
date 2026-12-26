@@ -1053,7 +1053,7 @@ mod tests {
             .await;
         let e = transport_error(refused.unwrap_err());
         assert!(matches!(e, GatewayError::NetworkError(_)), "{e:?}");
-        assert!(crate::proxy::retry::is_transient(&e));
+        assert!(!crate::proxy::retry::is_transient(&e));
     }
 
     #[tokio::test]

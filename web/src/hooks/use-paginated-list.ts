@@ -77,10 +77,9 @@ export function usePaginatedList<T>(
   // avoids churn when the effect closure captures them.
   const extraParamsRef = useRef(extraParams);
   const extraParamsKey = JSON.stringify(extraParams ?? {});
-  extraParamsRef.current = extraParams;
   useEffect(() => {
-    setPage(1);
-  }, [extraParamsKey]);
+    extraParamsRef.current = extraParams;
+  }, [extraParams]);
 
   const [refetchTrigger, setRefetchTrigger] = useState(0);
   const refetch = useCallback(() => setRefetchTrigger((n) => n + 1), []);
