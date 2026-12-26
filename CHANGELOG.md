@@ -11,6 +11,17 @@ target.
 
 ## [Unreleased]
 
+## [4.11.7] — 2026-12-26
+
+### Fixed
+
+- Reworked the gateway upstream client from a 300-second total timeout to layered timeouts: a 10-second `connect_timeout`, a 300-second `read_timeout`, and a 3,600-second streaming wall-clock limit. Active long-lived streams are no longer cut off at 300 seconds, while stalled connections and slow heartbeats still cannot occupy a slot indefinitely.
+- Classified low-level streaming read timeouts explicitly as `504 ProviderTimeout` and emitted structured warning logs carrying the `provider` field.
+
+### Changed
+
+- Tuned the default ClickHouse configuration for small-memory containers by reducing `mark_cache_size`, MergeTree background concurrency, and the per-merge size limit, and disabling unnecessary system tables to prevent `MEMORY_LIMIT_EXCEEDED`.
+
 ## [4.11.6] — 2026-12-26
 
 ### Security

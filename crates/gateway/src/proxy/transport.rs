@@ -18,18 +18,29 @@ use crate::chatgpt_account::Account;
 use crate::error::GatewayError;
 use crate::oauth_account::OAuthAccount;
 
-/// The HTTP client every upstream call goes through.
+/// 上游建连超时：TCP/TLS 握手超过 10 秒直接失败，避免阻塞路由切换。
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 上游单次读取空闲超时：只要上游持续吐字每次读到字节都会自动重置，
+/// 一旦上游僵死超过 300 秒无任何数据立即断开释放连接。
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 普通流式/非流式请求的绝对总时长上限（1 小时）：
+/// 既不会像旧版 300 秒总超时那样腰斩正在正常输出的长推理流，
+/// 又能在多租户环境下防住恶意/异常上游靠慢速心跳无限占住连接（Slowloris）。
+/// 持久会话（`ctx.persistent`）仍由 `PERSISTENT_TIMEOUT` 覆写为 24h+300s。
+const MAX_STREAM_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// 所有上游调用共用的 HTTP 客户端。
 ///
-/// **Different from the desktop gateway on purpose.** Desktop sets no
-/// overall timeout, because one user's six-minute task should not be cut
-/// off by something in the middle. Here there are many tenants and a
-/// stuck upstream pins a connection forever, so 300 seconds bounds it —
-/// generous for a slow completion, final for a hung one.
+/// 采用分层超时而非 300 秒整包总超时：
+/// - `connect_timeout(10s)`：限制建连；
+/// - `read_timeout(300s)`：限制每次底层读空闲间隔，防僵死连接占槽位；
+/// - `timeout(3600s)`：防慢速心跳无限占连接的兜底总上限；
+/// - 非流式请求与首响等待另由路由层的 `gateway.request_timeout_secs` 硬截止控制；
+/// - 流式传输期间由 `lifecycle` 层的 `STREAM_IDLE_TIMEOUT` 与 `min_speed` 双重兜底。
 ///
-/// Redirects are refused. `base_url` is typed in by an admin, and a
-/// compromised provider answering `302 Location: http://169.254.169.254/`
-/// would otherwise walk gateway traffic into the instance metadata
-/// service.
+/// 禁用重定向，防止被篡改的 `base_url` 返回 `302` 将网关流量导向云元数据服务。
 pub fn client() -> reqwest::Client {
     client_builder()
         .build()
@@ -39,8 +50,9 @@ pub fn client() -> reqwest::Client {
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .dns_resolver(think_watch_common::validation::safe_dns_resolver())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
+        .timeout(MAX_STREAM_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }
 
@@ -1310,5 +1322,88 @@ mod tests {
                 "默认不应透传客户端指纹头: {forbidden}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_timeout_allows_active_stream_and_cuts_stalled_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(UPSTREAM_CONNECT_TIMEOUT < UPSTREAM_READ_TIMEOUT);
+        assert!(UPSTREAM_READ_TIMEOUT < MAX_STREAM_TIMEOUT);
+        assert!(MAX_STREAM_TIMEOUT < PERSISTENT_TIMEOUT);
+
+        // 用短 read_timeout(200ms) + 长总超时(5s) 验证：
+        // 1) 持续每 60ms 吐字、总时长 360ms（超过 read_timeout）不会断流；
+        // 2) 中途静默超过 200ms 会被 read_timeout 立即掐断且报错 is_timeout()。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 第一次连接：活跃流（6 次 × 60ms = 360ms > 200ms read_timeout）
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sock.write_all(b"6\r\ndata:a\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            drop(sock);
+
+            // 第二次连接：发完首帧后僵死 600ms，触发 read_timeout(200ms)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata:b\r\n",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .read_timeout(Duration::from_millis(200))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1) 活跃流应完整读完
+        let mut resp = http
+            .get(format!("http://{addr}/active"))
+            .send()
+            .await
+            .unwrap();
+        let mut chunks = 0usize;
+        while let Some(chunk) = resp.chunk().await.unwrap() {
+            if !chunk.is_empty() {
+                chunks += 1;
+            }
+        }
+        assert!(chunks >= 1, "活跃流应正常读完而不是被 read_timeout 中断");
+
+        // 2) 僵死流应在 read_timeout 后报错超时
+        let mut stalled = http
+            .get(format!("http://{addr}/stalled"))
+            .send()
+            .await
+            .unwrap();
+        let first = stalled.chunk().await.unwrap();
+        assert!(first.is_some());
+        let err = stalled
+            .chunk()
+            .await
+            .expect_err("僵死流必须触发 read_timeout");
+        assert!(err.is_timeout(), "期望超时错误，实际为: {err}");
+
+        server.await.unwrap();
     }
 }
