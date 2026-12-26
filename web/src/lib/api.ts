@@ -219,7 +219,7 @@ async function tryRefreshToken(before?: BrowserSessionInfo): Promise<void> {
     const entry = await getSigningEntry();
     const current = entry?.session;
     // Another tab has already updated the shared cookies.
-    if (current?.id !== before?.id) throw new ApiError('The signed-in session changed', 409);
+    if (current?.id !== before?.id) throw new ApiError('The signed-in session changed', 409, 'session_refresh_conflict');
     if (current?.revision !== before?.revision) return;
     const headers = current ? await signRequest('POST', REFRESH_PATH, '{}', entry?.privateKey) : {};
     const res = await fetch(`${API_BASE}${REFRESH_PATH}`, {
@@ -326,7 +326,7 @@ export async function api<T>(path: string, options: ApiOptions<T> = {}): Promise
   const retry = async () => {
     const current = await getSigningEntry();
     if (current?.session?.id !== session?.id) {
-      throw new ApiError('The signed-in session changed', 409);
+      throw new ApiError('The signed-in session changed', 409, 'session_refresh_conflict');
     }
     return send(current?.privateKey);
   };

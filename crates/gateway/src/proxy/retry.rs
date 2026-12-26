@@ -66,7 +66,12 @@ pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub(crate) fn transient(error_tag: &str, status: i64) -> bool {
     match error_tag {
         "ProviderHttpError" => matches!(status, 500 | 502 | 503 | 504 | 529),
-        "NetworkError" | "transport" => true,
+        // A transport failure may happen after the upstream accepted a POST.
+        // Without an end-to-end idempotency key, replaying it can duplicate
+        // generation, billing, or side effects. Treat it as non-retryable;
+        // explicit provider HTTP 5xx responses remain retryable.
+        "NetworkError" => false,
+        "transport" => false,
         _ => false,
     }
 }
@@ -250,9 +255,9 @@ mod tests {
         for status in [400, 404, 408, 413, 422, 501] {
             assert!(!is_transient(&http(status, None)), "{status}");
         }
-        assert!(is_transient(&GatewayError::NetworkError("reset".into())));
+        assert!(!is_transient(&GatewayError::NetworkError("reset".into())));
         // A stream broken off before any of the answer.
-        assert!(transient("transport", 502));
+        assert!(!transient("transport", 502));
 
         for e in [
             GatewayError::UpstreamRateLimited {
@@ -424,7 +429,7 @@ mod tests {
             }),
             None
         );
-        assert!(budget.wait_after_outcome("transport", 502).is_some());
+        assert_eq!(budget.wait_after_outcome("transport", 502), None);
         assert_eq!(budget.wait_after_outcome("ProviderHttpError", 400), None);
     }
 }

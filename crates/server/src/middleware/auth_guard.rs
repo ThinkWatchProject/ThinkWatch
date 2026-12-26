@@ -822,6 +822,34 @@ pub async fn invalidate_role_perms(
     }
 }
 
+/// Collect every user whose effective permissions include a role, directly
+/// or through a team. Call this before deleting the role because cascading
+/// deletes remove the assignments needed to discover the affected users.
+pub async fn users_affected_by_role(db: &sqlx::PgPool, role_id: uuid::Uuid) -> Vec<uuid::Uuid> {
+    let rows: Vec<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT user_id FROM rbac_role_assignments WHERE role_id = $1
+         UNION
+         SELECT DISTINCT tm.user_id
+           FROM team_role_assignments tra
+           JOIN team_members tm ON tm.team_id = tra.team_id
+          WHERE tra.role_id = $1",
+    )
+    .bind(role_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().map(|(id,)| id).collect()
+}
+
+pub async fn invalidate_users_perms(
+    redis: &fred::clients::Client,
+    users: impl IntoIterator<Item = uuid::Uuid>,
+) {
+    for user_id in users {
+        invalidate_user_perms(redis, user_id).await;
+    }
+}
+
 /// Invalidate cached permissions for ALL members of a team.
 pub async fn invalidate_team_perms(
     db: &sqlx::PgPool,

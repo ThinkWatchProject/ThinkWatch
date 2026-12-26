@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { apiPost } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, safeExternalHref } from '@/lib/utils';
 import type { CredentialOwner, WizardState } from './types';
 
 interface Props {
@@ -96,7 +96,9 @@ export function StepCredentialOwner({
       // Hard navigate — the upstream redirect cycle dumps us back at
       // /mcp/servers/new#wizard_resume={session_id}, where the
       // controller hook restores everything.
-      window.location.href = res.authorize_url;
+      const href = safeExternalHref(res.authorize_url);
+      if (!href) throw new Error('Invalid authorization URL');
+      window.location.href = href;
     } catch (err) {
       setError(err instanceof Error ? err.message : t('common.error'));
       setAuthorizing(false);

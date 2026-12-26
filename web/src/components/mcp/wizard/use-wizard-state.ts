@@ -79,7 +79,15 @@ function readStorage(sessionId: string): WizardState | null {
     window.sessionStorage.removeItem(STORAGE_KEY_PREFIX + sessionId);
     return null;
   }
-  return { ...result.data, shared_pending: result.data.shared_pending };
+  return {
+    ...result.data,
+    oauth: { ...result.data.oauth, client_secret: '' },
+    oauth_probe: result.data.oauth_probe
+      ? { ...result.data.oauth_probe, client_secret: null }
+      : null,
+    custom_headers: result.data.custom_headers.map(([name]) => [name, '']),
+    shared_pending: result.data.shared_pending,
+  };
 }
 
 function writeStorage(state: WizardState) {
@@ -88,6 +96,11 @@ function writeStorage(state: WizardState) {
   // the tab kills the token, but disk never sees it.
   const persisted: PersistedWizardState = {
     ...state,
+    oauth: { ...state.oauth, client_secret: '' },
+    oauth_probe: state.oauth_probe
+      ? { ...state.oauth_probe, client_secret: null }
+      : null,
+    custom_headers: state.custom_headers.map(([name]) => [name, '']),
     shared_pending:
       state.shared_pending?.kind === 'oauth_done'
         ? state.shared_pending

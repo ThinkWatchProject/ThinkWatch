@@ -160,6 +160,41 @@ pub fn production_url_validator() -> UrlValidator {
     std::sync::Arc::new(validate_url)
 }
 
+/// A connection-time DNS resolver that rejects loopback, private, link-local,
+/// metadata, multicast and other non-public addresses. This closes the TOCTOU
+/// gap between save-time URL validation and the actual outbound connection:
+/// every fresh DNS resolution is checked before reqwest receives an address.
+pub fn safe_dns_resolver() -> std::sync::Arc<dyn reqwest::dns::Resolve> {
+    std::sync::Arc::new(SafeDnsResolver)
+}
+
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            if addrs.is_empty() || addrs.iter().any(|addr| is_blocked_ip(&addr.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "outbound DNS resolution returned a blocked address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 pub fn validate_url(url_str: &str) -> Result<(), AppError> {
     let parsed =
         url::Url::parse(url_str).map_err(|_| AppError::BadRequest("Invalid URL".into()))?;

@@ -58,12 +58,11 @@ async fn assert_owner_or_admin(
     if auth_user.claims.sub == owner {
         return Ok(());
     }
-    let has_admin = !auth_user
-        .denied_permissions
-        .iter()
-        .any(|p| p == "api_keys:admin")
-        && auth_user.permissions.iter().any(|p| p == "api_keys:admin");
-    if has_admin {
+    if auth_user
+        .require_global_permission(pool, "api_keys:admin")
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
     Err(AppError::Forbidden(
@@ -75,12 +74,11 @@ async fn assert_owner_or_admin(
 /// Used by the list endpoints to decide between "all keys" and
 /// "own keys" without leaking other tenants' data when a basic
 /// `api_keys:read` happens to be granted at global scope.
-fn caller_is_admin_tier(auth_user: &AuthUser) -> bool {
-    !auth_user
-        .denied_permissions
-        .iter()
-        .any(|p| p == "api_keys:admin")
-        && auth_user.permissions.iter().any(|p| p == "api_keys:admin")
+async fn caller_is_admin_tier(auth_user: &AuthUser, pool: &sqlx::PgPool) -> Result<bool, AppError> {
+    Ok(auth_user
+        .require_global_permission(pool, "api_keys:admin")
+        .await
+        .is_ok())
 }
 
 /// Check that `requested` is a subset of `granted` using the same
@@ -286,7 +284,7 @@ pub async fn list_keys(
     // Holding `api_keys:read` at global scope is no longer enough
     // — that would let any developer / viewer paginate through
     // every key in the system.
-    let global = caller_is_admin_tier(&auth_user);
+    let global = caller_is_admin_tier(&auth_user, &state.db).await?;
 
     // Two view modes: live keys (default), or `archived` — revoked
     // keys only, not the soft-deletes cascaded from a user wipe.
@@ -1014,7 +1012,7 @@ pub async fn list_expiring_keys(
     let threshold = chrono::Utc::now() + chrono::Duration::days(days as i64);
     let caller_id = auth_user.claims.sub;
 
-    let global = caller_is_admin_tier(&auth_user);
+    let global = caller_is_admin_tier(&auth_user, &state.db).await?;
 
     let keys = if global {
         repo::list_expiring_all(&state.db, threshold).await?
@@ -1062,7 +1060,13 @@ pub async fn list_cost_centers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<String>>, AppError> {
     auth_user.require_permission("api_keys:read")?;
-    Ok(Json(repo::cost_centers(&state.db).await?))
+    let all = caller_is_admin_tier(&auth_user, &state.db).await?;
+    let centers = if all {
+        repo::cost_centers(&state.db).await?
+    } else {
+        repo::cost_centers_for_user(&state.db, auth_user.claims.sub).await?
+    };
+    Ok(Json(centers))
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]

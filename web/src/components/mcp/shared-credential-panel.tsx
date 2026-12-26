@@ -1,3 +1,4 @@
+import { safeExternalHref } from '@/lib/utils';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -75,7 +76,9 @@ export function SharedCredentialPanel({
         `/api/admin/mcp/servers/${serverId}/shared-credential/authorize`,
         {},
       );
-      window.location.href = res.authorize_url;
+      const href = safeExternalHref(res.authorize_url);
+      if (!href) throw new Error('Invalid authorization URL');
+      window.location.href = href;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('common.error'));
       setSubmitting(false);

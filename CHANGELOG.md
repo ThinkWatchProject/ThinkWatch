@@ -11,6 +11,25 @@ target.
 
 ## [Unreleased]
 
+## [4.11.6] — 2026-12-26
+
+### Security
+
+- Hardened team role assignment and API-key administration so team-scoped permissions cannot escalate to platform-wide privileges or manage other tenants' credentials.
+- Bound MCP sessions to their authenticated user, bounded local session retention, and removed raw MCP tool arguments from audit metadata outside the configured body-capture pipeline.
+- Added connection-time DNS filtering for Provider and MCP outbound clients to reject private, loopback, link-local and metadata addresses.
+- Prevented unsafe retry of network-failed POST generations, removed OAuth secrets from browser session storage, validated external authorization URLs, and disabled production source-map publication.
+
+### Fixed
+
+- Fixed permission-cache invalidation after role and team deletion.
+- Fixed stale settings autosaves, cross-tab refresh conflict recovery, and paginated-list refreshes when extra filters change.
+- Fixed Helm-generated `ENCRYPTION_KEY` values so new installs receive valid 64-character hexadecimal keys.
+
+### Upgrade
+
+- No database migration is required. Upgrade the server and web console together to enable the security and session changes.
+
 ## [4.11.5] — 2026-12-25
 
 - **Hardened usage accounting**: gateway usage writes now use ClickHouse deduplication tokens and a `ReplacingMergeTree` table, analytics query deduplicated rows, and ClickHouse outages park usage events in a durable PostgreSQL outbox for retry.
