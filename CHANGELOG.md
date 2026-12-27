@@ -11,6 +11,14 @@ target.
 
 ## [Unreleased]
 
+## [4.11.9] — 2026-12-28
+
+### Added
+
+- Enabled `zstd` request body compression (`Content-Encoding: zstd`) when forwarding requests to the ChatGPT Codex upstream (`send_chatgpt`), reducing upload payload size for long conversations.
+- Added provider-level short-window HTTP 429 cooldown and FIFO probe queuing (aligned with ThinkWatch-Core `Throttles`) so transient upstream rate limits pause, fail over to non-cooling routes, or wait transparently within the request retry budget (with SSE keep-alive heartbeats before the first content chunk) instead of immediately surfacing 429 errors or tripping circuit breakers.
+- Logged upstream HTTP 429 response bodies, parsed `retry-after-ms`/`Retry-After` hints, and failure classification (`RateLimited` vs `QuotaUsedUp`/`NoBalance`) via `tracing::warn!` while keeping exhausted-quota accounts on Redis `provider_quota` without waiting.
+
 ## [4.11.8] — 2026-12-28
 
 ### Fixed

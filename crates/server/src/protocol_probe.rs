@@ -470,7 +470,7 @@ mod tests {
             message: "OpenAI: invalid key".into(),
         }));
         assert!(is_inconclusive(&GatewayError::UpstreamRateLimited {
-            retry_after_secs: None
+            retry_after: None
         }));
         assert!(is_inconclusive(&GatewayError::NetworkError(
             "connection reset".into()

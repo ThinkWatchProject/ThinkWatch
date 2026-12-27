@@ -1,17 +1,6 @@
-//! Sending a request again after the upstream failed for the moment.
-//!
-//! Every candidate route tried and the last one overloaded, failing with a
-//! server error or its connection broken, before any of the answer went
-//! to the client: the gateway waits and sends again, within
-//! `gateway.retry_wait_secs` of the request's arrival. A model with one
-//! route — and a stream — goes back to the same route. Refusals are the
-//! answer as before, and nothing is sent again once part of a stream went
-//! out.
-//!
-//! The harness turns retries off (see `TestApp::try_spawn_with`); each
-//! test here turns them on. Upstreams that say how long to wait
-//! (`retry-after-ms`) keep the tests quick; one test waits out the
-//! backoff itself.
+//! 整包请求先切路，流式请求在交付内容之前可重发原路由。
+//! 暂时性故障和短窗口限流共用请求的等待预算，长期配额耗尽不等待。
+//! 测试环境默认禁用重试，各用例按需开启并使用较短的上游等待提示。
 
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -168,17 +157,12 @@ async fn a_wait_of_zero_from_the_upstream_still_waits_out_the_backoff() {
     assert_eq!(sent(&server).await, 2);
 }
 
-/// A refusal — a bad request, the upstream's rate limit — is the answer:
-/// the upstream is asked once.
+/// 请求本身被拒绝时不重发。
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
 async fn a_refusal_is_not_sent_again() {
     let app = with_retries(30).await;
-    for (status, model) in [
-        (400u16, "retry-400"),
-        (429, "retry-429"),
-        (404, "retry-404"),
-    ] {
+    for (status, model) in [(400u16, "retry-400"), (404, "retry-404")] {
         let refusal = ResponseTemplate::new(status)
             .insert_header("retry-after-ms", "250")
             .set_body_json(json!({"error": {"message": "no"}}));
@@ -198,7 +182,7 @@ async fn a_refusal_is_not_sent_again() {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
-async fn explicit_quota_refusal_blocks_later_calls_but_transient_429_does_not() {
+async fn quota_refusal_blocks_later_calls_but_short_429_retries_in_place() {
     let app = with_retries(30).await;
     let path = "/v1/chat/completions";
     for code in [
@@ -206,24 +190,47 @@ async fn explicit_quota_refusal_blocks_later_calls_but_transient_429_does_not() 
         "usage_limit_reached",
         "insufficient_quota",
     ] {
-        let refusal = ResponseTemplate::new(429).set_body_json(json!({"error": {"code": code}}));
+        let refusal = ResponseTemplate::new(429)
+            .insert_header("retry-after-ms", "50")
+            .set_body_json(json!({"error": {"code": code}}));
         let server = upstream(path, refusal, 1, chat_ok(code)).await;
         let key = seed(&app, &server.uri(), "openai", code).await;
         let gw = app.gateway_client();
         gw.set_bearer(&key);
-        gw.post(path, chat(code, false))
-            .await
-            .unwrap()
-            .assert_status(429);
-        let next = gw.post(path, chat(code, false)).await.unwrap();
+        let first = gw.post(path, chat(code, false)).await.unwrap();
         if code == "rate_limit_exceeded" {
-            next.assert_ok();
+            first.assert_ok();
             assert_eq!(sent(&server).await, 2);
         } else {
+            first.assert_status(429);
+            let next = gw.post(path, chat(code, false)).await.unwrap();
             next.assert_status(429);
             assert_eq!(next.headers["x-should-retry"], "false");
             assert_eq!(sent(&server).await, 1);
         }
+    }
+}
+
+#[ignore = "集成测试，使用 make test-it 运行"]
+#[tokio::test]
+async fn a_stream_retries_http_and_opening_rate_limits_without_leaking_the_refusal() {
+    let app = with_retries(5).await;
+    let path = "/v1/chat/completions";
+    for (model, refusal) in [
+        ("http-limit", ResponseTemplate::new(429).insert_header("retry-after-ms", "50")),
+        ("sse-limit", ResponseTemplate::new(200).set_body_raw(
+            "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"headers\":{\"retry-after-ms\":50}}}\n\n", "text/event-stream")),
+    ] {
+        let answer = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let server = upstream(path, refusal, 1, ResponseTemplate::new(200).set_body_raw(answer, "text/event-stream")).await;
+        let key = seed(&app, &server.uri(), "openai", model).await;
+        let gw = app.gateway_client();
+        gw.set_bearer(&key);
+        let response = gw.post(path, chat(model, true)).await.unwrap();
+        response.assert_ok();
+        assert_eq!(response.text().matches("hello").count(), 1);
+        assert!(!response.text().contains("rate_limit_exceeded"));
+        assert_eq!(sent(&server).await, 2);
     }
 }
 

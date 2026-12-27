@@ -56,7 +56,7 @@ use super::log_ctx::{LogCtx, emit_gateway_error_log, emit_gateway_log};
 use super::pipeline::{
     AiRound, launch_stream_pump, run_buffered_post_invoke, run_preflight_stages,
 };
-use super::retry::Budget;
+use super::retry::{Budget, SelectionWait};
 use super::routing::{
     build_selection_ctx, finalize_health, select_route_for_stream, select_route_with_failover,
     set_affinity,
@@ -971,7 +971,10 @@ async fn send_once(
     if let Some(mode) = learned.filter(|mode| *mode != outbound.stream) {
         match send_alternate_mode(&first, outbound, upstream, call_ctx, mode).await {
             Ok(Some(adapted)) => return Ok(adapted),
-            Err(e) if first.dialect == Dialect::Responses && is_sealed_refusal(&e) => {
+            Err(e)
+                if e.status_code() == 429
+                    || (first.dialect == Dialect::Responses && is_sealed_refusal(&e)) =>
+            {
                 return Err(e);
             }
             _ => {}
@@ -1131,9 +1134,12 @@ async fn send_once(
             let old_fields = prior
                 .as_ref()
                 .map_or(&[][..], |policy| policy.fields.as_slice());
-            if wire.omit_history(outbound, &fields)
-                && let Ok(resp) = wire.send_to(upstream, call_ctx).await
-            {
+            if wire.omit_history(outbound, &fields) {
+                let resp = match wire.send_to(upstream, call_ctx).await {
+                    Ok(resp) => resp,
+                    Err(e) if e.status_code() == 429 => return Err(e),
+                    Err(_) => return Err(last),
+                };
                 for &field in old_fields {
                     if !fields.contains(&field) {
                         fields.push(field);
@@ -1147,11 +1153,15 @@ async fn send_once(
         } else if let Some(key) = mode_key
             && learned.is_none_or(|mode| mode == outbound.stream)
             && stream_mode::can_probe(evidence.status, &evidence.headers, &evidence.body, verdict)
-            && let Ok(Some(adapted)) =
-                send_alternate_mode(&wire, outbound, upstream, call_ctx, !outbound.stream).await
         {
-            upstream.response_modes.accepted(key, !outbound.stream, now);
-            return Ok(adapted);
+            match send_alternate_mode(&wire, outbound, upstream, call_ctx, !outbound.stream).await {
+                Ok(Some(adapted)) => {
+                    upstream.response_modes.accepted(key, !outbound.stream, now);
+                    return Ok(adapted);
+                }
+                Err(e) if e.status_code() == 429 => return Err(e),
+                _ => (),
+            }
         }
     }
     // A refusal of the conversation's encrypted history, said plainly.
@@ -1161,6 +1171,17 @@ async fn send_once(
         &upstream.label,
         last,
     ))
+}
+
+async fn stream_limit(
+    upstream: &super::transport::Upstream,
+    limit: crate::lifecycle::StreamLimit,
+) -> GatewayError {
+    use crate::lifecycle::StreamLimit;
+    match limit {
+        StreamLimit::Quota(block) => block.rejection(upstream.quota.as_ref()).await,
+        StreamLimit::Short(retry_after) => GatewayError::UpstreamRateLimited { retry_after },
+    }
 }
 
 async fn send_alternate_mode(
@@ -1199,13 +1220,8 @@ async fn send_alternate_mode(
         let mut watch = crate::lifecycle::ErrorWatch::new(wire.dialect);
         loop {
             let Some(chunk) = raw.next().await else {
-                if let Some(gate) = &upstream.quota
-                    && let Some(block) = watch.quota_error(None)
-                {
-                    block.record(&gate.redis, gate.id).await;
-                    return Err(GatewayError::UpstreamRateLimited {
-                        retry_after_secs: None,
-                    });
+                if let Some(limit) = watch.limit_error(None) {
+                    return Err(stream_limit(upstream, limit).await);
                 }
                 break;
             };
@@ -1225,13 +1241,8 @@ async fn send_alternate_mode(
             {
                 return Ok(None);
             }
-            if let Some(gate) = &upstream.quota
-                && let Some(block) = watch.quota_error(Some(&chunk))
-            {
-                block.record(&gate.redis, gate.id).await;
-                return Err(GatewayError::UpstreamRateLimited {
-                    retry_after_secs: None,
-                });
+            if let Some(limit) = watch.limit_error(Some(&chunk)) {
+                return Err(stream_limit(upstream, limit).await);
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1435,6 +1446,96 @@ pub(super) async fn run(
     path: &str,
     query: Option<&str>,
     round: AiRound,
+) -> Result<axum::response::Response, GatewayErrorResponse> {
+    let selection = std::sync::Arc::new(SelectionWait::default());
+    let notify = selection.clone();
+    let path = path.to_owned();
+    let query = query.map(str::to_owned);
+    let mut request = Box::pin(async move {
+        run_inner(
+            state,
+            headers,
+            identity,
+            cancel,
+            arrived,
+            body_lease,
+            body,
+            surface,
+            &path,
+            query.as_deref(),
+            round,
+            notify,
+        )
+        .await
+    });
+    tokio::select! {
+        biased;
+        response = &mut request => response,
+        _ = selection.queued.notified() => awaiting_route(request, surface.dialect, selection.clone()).await,
+    }
+}
+
+/// 选路尚无结果时只发送 SSE 注释；短等待仍保留正常的 HTTP 状态码。
+/// 等待随响应体一起被取消，不在后台继续排队或发起上游请求。
+async fn awaiting_route(
+    request: impl Future<Output = Result<axum::response::Response, GatewayErrorResponse>>
+    + Send
+    + Unpin
+    + 'static,
+    dialect: Dialect,
+    selection: std::sync::Arc<SelectionWait>,
+) -> Result<axum::response::Response, GatewayErrorResponse> {
+    use super::retry::{KEEP_ALIVE, KEEP_ALIVE_FRAME};
+    use futures::StreamExt;
+    let mut request = request;
+    selection.tick();
+    if let Ok(result) = tokio::time::timeout(KEEP_ALIVE, &mut request).await {
+        return result;
+    }
+    let body = async_stream::stream! {
+        let result = loop {
+            selection.tick();
+            yield Ok::<_, axum::Error>(Bytes::from_static(KEEP_ALIVE_FRAME));
+            tokio::select! {
+                result = &mut request => break result,
+                _ = tokio::time::sleep(KEEP_ALIVE) => (),
+            }
+        };
+        match result {
+            Ok(response) => {
+                let mut stream = response.into_body().into_data_stream();
+                while let Some(bytes) = stream.next().await { yield bytes; }
+            }
+            Err(error) => {
+                let e = error.error();
+                yield Ok(Bytes::from(tw_dialect::convert::error_frame(dialect, e.status_code() as u16, &e.to_string())));
+            }
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    state: GatewayState,
+    headers: HeaderMap,
+    identity: GatewayRequestIdentity,
+    cancel: Option<EarlyCancelSlot>,
+    arrived: Option<std::time::Instant>,
+    body_lease: Option<resources::http::RequestBodyLease>,
+    body: Bytes,
+    surface: ClientSurface,
+    path: &str,
+    query: Option<&str>,
+    round: AiRound,
+    selection: std::sync::Arc<SelectionWait>,
 ) -> Result<axum::response::Response, GatewayErrorResponse> {
     let trace_id = resolve_trace_id(&headers);
     let session_id = resolve_session_id(&headers);
@@ -2052,10 +2153,7 @@ pub(super) async fn run(
     let abort_switch = in_flight_guard.switch();
 
     if outbound.stream || background {
-        // One pick, no failover once bytes have gone to the client. A
-        // dialect rejection still gets its retry: it arrives before any
-        // body. A transient failure before any of the answer went out
-        // sends to the same route again (see `build_chat_pump`).
+        // 选路时优先避开冷却中的提供商。选定后只在交付内容前重试原路由。
         let sel_ctx = build_selection_ctx(
             &state,
             &mapped_model,
@@ -2066,20 +2164,22 @@ pub(super) async fn run(
             rule_exclude_providers,
         )
         .await;
-        let (entry, sel_record, resend) = select_route_for_stream(
-            routes,
-            &sel_ctx,
-            Budget::new(
-                request_started_at,
-                if background || persistent {
-                    std::time::Duration::ZERO
-                } else {
-                    retry_wait
-                },
-            ),
-            input_estimate,
-        )
-        .await
+        let mut budget = Budget::new(
+            arrived.unwrap_or(request_started_at),
+            if background || persistent {
+                std::time::Duration::ZERO
+            } else {
+                retry_wait
+            },
+        );
+        if is_stream && surface.dialect != Dialect::Gemini && budget.open() {
+            budget.selection = Some(selection);
+        }
+        let (entry, sel_record, resend) = tokio::select! {
+            biased;
+            _ = abort_switch.wait() => Err(GatewayError::Aborted),
+            result = select_route_for_stream(routes, &sel_ctx, budget, input_estimate) => result,
+        }
         .map_err(|e| GatewayErrorResponse::from(ctx.emit(e)))?;
         in_flight_guard.set_provider(&entry.provider_name);
 
@@ -2227,7 +2327,7 @@ pub(super) async fn run(
     // body): past it the client gets an empty 408 and the request no log
     // row. Each attempt is cut a little before it, and a retry starts only
     // when it fits (see `super::retry`).
-    let mut budget = Budget::new(request_started_at, retry_wait);
+    let mut budget = Budget::new(arrived.unwrap_or(request_started_at), retry_wait);
     if let Some(arrived) = arrived {
         budget = budget.within(super::retry::hard_deadline(arrived));
     }
@@ -2441,6 +2541,38 @@ pub(super) fn json_response(body: impl Into<Bytes>) -> axum::response::Response 
 mod tests {
     use super::*;
     use tw_dialect::ir::Effort;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_selection_keeps_sse_alive_then_delivers_one_answer() {
+        use futures::StreamExt;
+        let start = tokio::time::Instant::now();
+        let selection = std::sync::Arc::new(SelectionWait::default());
+        let mut budget = Budget::new(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+        );
+        budget.selection = Some(selection.clone());
+        let response = awaiting_route(
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(32)).await;
+                assert_eq!(budget.start_pump().elapsed().as_secs(), 2);
+                Ok("data: done\n\n".into_response())
+            }),
+            Dialect::Chat,
+            selection,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        for at in [15, 30] {
+            assert_eq!(stream.next().await.unwrap().unwrap(), ": keep-alive\n\n");
+            assert_eq!(start.elapsed().as_secs(), at);
+        }
+        assert_eq!(stream.next().await.unwrap().unwrap(), "data: done\n\n");
+        assert_eq!(start.elapsed().as_secs(), 32);
+        assert!(stream.next().await.is_none());
+    }
 
     #[test]
     fn a_gemini_path_names_the_model_and_whether_to_stream() {

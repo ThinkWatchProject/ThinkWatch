@@ -199,8 +199,7 @@ pub(crate) struct Sent {
     pub retries: u32,
     pub last_sent: std::time::Instant,
     pub provider_started_ms: Option<i64>,
-    /// Waiting to go out again: the attempt that failed was counted
-    /// against the route already, and nothing is under way.
+    /// 排队或退避中，没有正在执行的上游调用。
     pub waiting: bool,
     /// The attempt under way sent a different reasoning effort than the
     /// caller asked (see `proxy::effort`).
@@ -223,19 +222,9 @@ pub(crate) struct Sent {
 /// rejected dialect is still retried inside `open`, before any byte
 /// reaches the caller.
 ///
-/// Nothing of the answer is buffered. Usage is sniffed and the whole
-/// answer assembled alongside the bytes, not by holding them back.
-///
-/// **A transient failure before any of the answer went out goes out
-/// again** to the same route (see `proxy::retry`; `resend` decides): the
-/// upstream could not be reached, answered 5xx, broke off, or reported an
-/// overload or a server error before any content. While a failure could
-/// still be sent again, what the upstream sends ahead of its content is
-/// held back (see [`Opening`]), so that a retry's opening is not the
-/// client's second one. While it is held, and while the gateway waits to
-/// send again, the client gets an SSE keep-alive comment after every
-/// [`KEEP_ALIVE`] of silence. The status is 200 from the start, as it
-/// always was: a failure that is the answer is said in the stream.
+/// 只在等待预算内暂存首段内容之前的开场帧，明确的暂时性故障或短窗口 429 才重发。
+/// 等待时发送 SSE 注释保活；交付内容后只登记限流，不能重放已交付的回答。
+/// 流的 HTTP 状态已是 200，最终失败通过流内错误帧告知客户端。
 ///
 /// **A dropped stream is a cancelled request.** When the client goes,
 /// hyper drops the body, and with it the sender the tail is waiting on;
@@ -330,9 +319,10 @@ pub(crate) fn build_chat_pump(
         let mut resend = resend;
         // When the client last received something: a keep-alive is due
         // `KEEP_ALIVE` after it while the gateway holds the stream back.
-        let mut quiet_since = tokio::time::Instant::now();
+        let mut quiet_since = resend.budget.start_pump();
         // The wait before the next attempt, after a transient failure.
         let mut backoff: Option<std::time::Duration> = None;
+        let mut cooling = false;
 
         'attempt: loop {
             if abort_switch.thrown() {
@@ -343,6 +333,7 @@ pub(crate) fn build_chat_pump(
                 yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(out));
                 return;
             }
+            let mut must_queue = cooling;
             if let Some(wait) = backoff.take() {
                 let until = tokio::time::Instant::now() + wait;
                 if keep_alive {
@@ -381,6 +372,35 @@ pub(crate) fn build_chat_pump(
                         _ = tokio::time::sleep_until(until) => {}
                     }
                 }
+                must_queue = !resend.after_backoff();
+            }
+            // 冷却必须在响应体内等待，心跳不会提交任何回答内容。
+            if must_queue || !resend.attempt.ready() {
+                if let Ok(mut s) = sent.lock() { s.waiting = true; }
+                let result = {
+                    let mut wait = Box::pin(resend.after_limit(&active_charge, cooling));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = abort_switch.wait() => continue 'attempt,
+                            result = &mut wait => break result,
+                            _ = tokio::time::sleep_until(quiet_since + KEEP_ALIVE), if keep_alive => {
+                                quiet_since = tokio::time::Instant::now();
+                                yield Ok(Bytes::from_static(KEEP_ALIVE_FRAME));
+                            }
+                        }
+                    }
+                };
+                if let Err(e) = result {
+                    let mut out = shaper.process(&error_frame(client, e.status_code(), &e.to_string()));
+                    out.extend(shaper.finish());
+                    tell(&mut done_tx, StreamOutcome::UpstreamError {
+                        error_type: e.error_tag().into(), message: e.to_string(), status_code: e.status_code(),
+                    });
+                    yield Ok(Bytes::from(out));
+                    return;
+                }
+                cooling = false;
             }
             let sent_at = std::time::Instant::now();
             let provider_started_ms = resend.mark_provider_sent(&active_charge);
@@ -394,9 +414,7 @@ pub(crate) fn build_chat_pump(
             if let Ok(mut m) = memory.lock() {
                 m.reset();
             }
-            // A retry's upstream says nothing until it answers: the client
-            // hears keep-alives meanwhile.
-            let resent = resend.budget.retries() > 0;
+            // 首次发送和重发都在上游应答前维持心跳。
             let mut opening = open();
             let opened = loop {
                 let tick = tokio::time::sleep_until(quiet_since + KEEP_ALIVE);
@@ -404,7 +422,7 @@ pub(crate) fn build_chat_pump(
                     biased;
                     _ = abort_switch.wait() => None,
                     opened = &mut opening => Some(Some(opened)),
-                    _ = tick, if resent && keep_alive => Some(None),
+                    _ = tick, if keep_alive => Some(None),
                 };
                 match next {
                     None => {
@@ -423,14 +441,19 @@ pub(crate) fn build_chat_pump(
                     }
                 }
             };
+            // 先登记拒绝再异步退款，避免这段时间内其他请求仍向同一账号发送。
+            let pause = if opened.is_err() { resend.attempt.finish(&opened) } else { None };
             let (upstream, wire) = match opened {
                 Ok(opened) => opened,
                 Err(e) => {
                     if crate::provider_usage::should_refund(&e) {
                         resend.refund_provider_request(&active_charge).await;
                     }
-                    // Nothing of the answer went out: one that failed for
-                    // the moment goes out again after a wait.
+                    if let Some(pause) = pause && resend.budget.open() {
+                        resending(&provider, resend.budget.retries(), pause, e.error_tag(), &readers, &sent);
+                        cooling = true;
+                        continue 'attempt;
+                    }
                     if let Some(wait) = resend.budget.wait_after(&e)
                         && resend.admit(elapsed_ms(sent_at), &active_charge).await
                     {
@@ -469,6 +492,7 @@ pub(crate) fn build_chat_pump(
                     errors: Some(ErrorWatch::new(wire.dialect)),
                     ledger: Some(wire.ledger.clone()),
                     said: None,
+                    reported: false,
                 };
             }
             // The hop that answered can have numbered a value of its own.
@@ -482,6 +506,7 @@ pub(crate) fn build_chat_pump(
             // While a failure could still be sent again, the upstream's
             // opening is held back until its first content (see `Opening`).
             let mut hold = resend.budget.open().then(|| Opening::new(wire.dialect));
+            if hold.is_none() { resend.attempt.answered(); }
             // The provider's slowest generation, judged once a second from
             // the first token on (see `proxy::min_speed`).
             let mut speed = min_speed.map(|m| SpeedWatch::new(m, wire.dialect));
@@ -574,12 +599,18 @@ pub(crate) fn build_chat_pump(
                     // is transient goes out again; anything else goes to the
                     // client as it would have.
                     let said = readers.lock().ok().and_then(|mut r| r.reported(true));
-                    if let Some(block) = said.as_ref().and_then(|s| s.quota) {
-                        resend.block_quota(block).await;
-                    }
+                    let pause = match &said {
+                        Some(said) => observe_limit(&mut resend, said).await,
+                        None => None,
+                    };
                     if let Some(h) = hold.take() {
                         if said.as_ref().is_some_and(|said| said.status == Some(429)) {
                             resend.refund_provider_request(&active_charge).await;
+                        }
+                        if let Some(pause) = pause && resend.budget.open() {
+                            resending(&provider, resend.budget.retries(), pause, "429", &readers, &sent);
+                            cooling = true;
+                            continue 'attempt;
                         }
                         if let Some(said) = said
                             && let Some(wait) = retry_after_said(&resend, &provider, &said)
@@ -666,9 +697,10 @@ pub(crate) fn build_chat_pump(
                             }
                             Err(_) => (None, None),
                         }).await;
-                        if let Some(block) = said.as_ref().and_then(|s| s.quota) {
-                            resend.block_quota(block).await;
-                        }
+                        let pause = match &said {
+                            Some(said) => observe_limit(&mut resend, said).await,
+                            None => None,
+                        };
                         // The upstream cannot read the conversation's encrypted
                         // history: the client is told why in plain words, in
                         // place of the upstream's own error.
@@ -699,6 +731,11 @@ pub(crate) fn build_chat_pump(
                                     if said.status == Some(429) {
                                         resend.refund_provider_request(&active_charge).await;
                                     }
+                                    if let Some(pause) = pause && resend.budget.open() {
+                                        resending(&provider, resend.budget.retries(), pause, "429", &readers, &sent);
+                                        cooling = true;
+                                        continue 'attempt;
+                                    }
                                     if let Some(wait) = retry_after_said(&resend, &provider, said)
                                         && resend.admit(elapsed_ms(sent_at), &active_charge).await
                                     {
@@ -707,6 +744,7 @@ pub(crate) fn build_chat_pump(
                                         continue 'attempt;
                                     }
                                 }
+                                if said.is_none() { resend.attempt.answered(); }
                                 hold.take().map(Opening::release).unwrap_or_default()
                             }
                         };
@@ -729,8 +767,17 @@ pub(crate) fn build_chat_pump(
                         }
                     }
                     Err((message, outcome)) => {
-                        // Broken off before any content: the upstream's
-                        // failure, which goes out again.
+                        if matches!(&outcome, StreamOutcome::UpstreamError { status_code: 429, .. }) {
+                            let pause = resend.attempt.limited(None);
+                            if hold.is_some() {
+                                resend.refund_provider_request(&active_charge).await;
+                                if resend.budget.open() {
+                                    resending(&provider, resend.budget.retries(), pause, "429", &readers, &sent);
+                                    cooling = true;
+                                    continue 'attempt;
+                                }
+                            }
+                        } else { resend.attempt.released(); }
                         if let Some(h) = hold.take() {
                             if let StreamOutcome::UpstreamError { error_type, status_code, .. } = &outcome
                                 && let Some(wait) = resend.budget.wait_after_outcome(error_type, *status_code)
@@ -970,6 +1017,7 @@ struct Readers {
     ledger: Option<tw_guard::redact::replace::Ledger>,
     /// The first error the upstream reported in its stream.
     said: Option<Said>,
+    reported: bool,
 }
 
 impl Readers {
@@ -1006,12 +1054,12 @@ impl Readers {
             self.said = Some(said);
             self.errors = None;
         }
-        // Persist a quota refusal once, even if more frames follow.
-        let reported = self.said.clone();
-        if let Some(said) = &mut self.said {
-            said.quota = None;
+        // 每次拒绝只触发一次冷却或配额写入，原始错误保留给收尾审计。
+        if self.reported {
+            return None;
         }
-        reported
+        self.reported = self.said.is_some();
+        self.said.clone()
     }
 
     /// The error the upstream reported in its stream, if it did — read to
@@ -1036,17 +1084,13 @@ pub(crate) struct ErrorWatch {
 }
 
 impl ErrorWatch {
-    /// Buffered ChatGPT calls also arrive as SSE. Catch an error before
-    /// waiting for the stream to close or attempting another response mode.
-    pub(crate) fn quota_error(
-        &mut self,
-        chunk: Option<&[u8]>,
-    ) -> Option<crate::provider_quota::QuotaBlock> {
+    /// 整包请求也可能从 ChatGPT 收到流式拒绝，不能把它误当作响应格式不兼容。
+    pub(crate) fn limit_error(&mut self, chunk: Option<&[u8]>) -> Option<StreamLimit> {
         match chunk {
             Some(bytes) => self.feed(bytes),
             None => self.flush(),
         }?
-        .quota
+        .limit
     }
 
     pub(crate) fn new(upstream: Dialect) -> Self {
@@ -1086,10 +1130,28 @@ impl ErrorWatch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StreamLimit {
+    Quota(crate::provider_quota::QuotaBlock),
+    Short(Option<std::time::Duration>),
+}
+
+/// 先登记限流，再由调用方判断是否还没有交付内容、能否安全重发。
+async fn observe_limit(resend: &mut Resend, said: &Said) -> Option<std::time::Duration> {
+    match said.limit? {
+        StreamLimit::Quota(block) => {
+            resend.block_quota(block).await;
+            resend.attempt.released();
+            None
+        }
+        StreamLimit::Short(hint) => Some(resend.attempt.limited(hint)),
+    }
+}
+
 /// An error the upstream reported in its stream.
 #[derive(Debug, Clone, PartialEq)]
 struct Said {
-    quota: Option<crate::provider_quota::QuotaBlock>,
+    limit: Option<StreamLimit>,
     /// In its words, or [`NO_MESSAGE`] when the error carried none.
     message: String,
     /// The status the same error has as an answer, when the error names
@@ -1153,16 +1215,22 @@ fn said_in(upstream: Dialect, f: &tw_dialect::frame::Frame) -> Option<Said> {
     .filter(|m| !m.is_empty())
     .unwrap_or(NO_MESSAGE);
     let status = error.and_then(status_of);
-    // Only classify the error object, never echoed model output.
-    let quota = error.and_then(|e| {
-        crate::provider_quota::QuotaBlock::from_refusal(
-            status.unwrap_or(502),
-            &Default::default(),
-            &serde_json::to_vec(e).ok()?,
-        )
+    // 只读错误对象，统一嵌套格式，让 Core 同时识别 Gemini 延迟和 Responses 错误头。
+    let body = serde_json::to_vec(&serde_json::json!({"error": error})).ok()?;
+    let headers = Default::default();
+    let quota =
+        crate::provider_quota::QuotaBlock::from_refusal(status.unwrap_or(502), &headers, &body);
+    let limit = quota.map(StreamLimit::Quota).or_else(|| {
+        (status == Some(429)).then(|| {
+            StreamLimit::Short(tw_gateway::throttle::pause_hint(
+                &headers,
+                &body,
+                tw_gateway::history_memory::now_ms(),
+            ))
+        })
     });
     Some(Said {
-        quota,
+        limit,
         message: message.to_string(),
         status,
         sealed: crate::proxy::sealed::refused(upstream, &f.data),
@@ -1218,12 +1286,7 @@ fn status_named(name: &str) -> Option<u16> {
     })
 }
 
-/// The outcome of a stream the upstream reported an error in: the error
-/// the same refusal would have been as an answer (see
-/// `transport::status_error`), so the route's health and circuit breaker
-/// treat it as they treat that answer — a 5xx, 408 or 429 counts against
-/// the route, a request the upstream refuses (another 4xx) does not.
-/// An error that names no status is the upstream's failure, 502.
+/// 流内拒绝保留对应的 HTTP 状态供审计，短窗口限流不计入熔断。
 ///
 /// The message carries what the upstream said, 500 characters at most as
 /// a refusal's body is cut — except for a refused credential, whose
@@ -1309,7 +1372,7 @@ fn bedrock_ended(
         StreamError::Malformed(_) => broke_off(provider, told),
         StreamError::Upstream { kind, message } => {
             let said = Said {
-                quota: None,
+                limit: None,
                 message: format!("{kind}: {message}"),
                 status: Some(bedrock_status(&kind)),
                 sealed: false,
@@ -1344,6 +1407,9 @@ fn bedrock_status(kind: &str) -> u16 {
 /// in its stream before any content, when it is transient (see
 /// `proxy::retry`) and the wait fits.
 fn retry_after_said(resend: &Resend, provider: &str, said: &Said) -> Option<std::time::Duration> {
+    if said.limit.is_some() {
+        return None;
+    }
     match outcome_of(provider, said) {
         StreamOutcome::UpstreamError {
             error_type,
@@ -1361,11 +1427,7 @@ fn keeps_alive(client: Dialect) -> bool {
     client != Dialect::Gemini
 }
 
-/// A stream goes out again after `wait`: what the failed attempt left for
-/// the tail is cleared — a client that leaves during the wait left a
-/// request whose failed attempt is already counted against the route
-/// (see `routing::Resend::admit`), with nothing to bill — and the log
-/// line written.
+/// 进入等待前清空上一跳的采集和计费上下文。等待时断开不能重复记账或误计熔断。
 fn resending(
     provider: &str,
     retry: u32,
@@ -1690,11 +1752,15 @@ impl Surface for ChatCompletionSurface {
     }
 
     async fn record_outcome(deps: &Self::PostInvokeDeps, invoked: &Invoked<Self>) {
-        // 管理员手动中止不属于上游故障，既不计入熔断器也不污染路由延迟统计。
+        // 管理员中止和限流都不参与熔断或延迟统计。
         if matches!(
             &invoked.view,
             CapturedView::Streaming {
-                outcome: StreamOutcome::Aborted,
+                outcome: StreamOutcome::Aborted
+                    | StreamOutcome::UpstreamError {
+                        status_code: 429,
+                        ..
+                    },
                 ..
             }
         ) {
@@ -2082,6 +2148,31 @@ mod tests {
         assert!(o.feed([start, text, overload].concat().as_bytes()));
     }
 
+    #[test]
+    fn a_stream_429_is_reported_once_and_only_replayable_before_content() {
+        let refusal = "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"headers\":{\"retry-after-ms\":50}}}\n\n";
+        let text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+        for prefix in ["", text] {
+            let mut readers = Readers {
+                errors: Some(ErrorWatch::new(Dialect::Chat)),
+                ..Default::default()
+            };
+            let mut opening = Opening::new(Dialect::Chat);
+            let chunk = format!("{prefix}{refusal}");
+            readers.feed(chunk.as_bytes());
+            assert_eq!(opening.feed(chunk.as_bytes()), !prefix.is_empty());
+            let said = readers.reported(false).unwrap();
+            assert_eq!(
+                said.limit,
+                Some(StreamLimit::Short(Some(std::time::Duration::from_millis(
+                    50
+                ))))
+            );
+            assert!(readers.reported(true).is_none());
+            assert_eq!(readers.upstream_error(), Some(said));
+        }
+    }
+
     /// An opening that grows without any content is let through.
     #[test]
     fn an_opening_does_not_grow_without_end() {
@@ -2094,8 +2185,7 @@ mod tests {
         assert!(fed.last().copied().unwrap_or(false));
     }
 
-    /// Which errors an upstream reports in its stream are worth sending
-    /// again for: an overload or a server error, not a refusal.
+    /// 测试普通暂时性故障的退避分支，短窗口 429 走独立的提供商队列。
     #[test]
     fn an_overload_or_a_server_error_in_a_stream_is_transient() {
         let cases = [
@@ -2169,22 +2259,27 @@ mod tests {
     #[test]
     fn only_explicit_stream_quota_errors_trigger_a_block() {
         let mut watch = ErrorWatch::new(Dialect::Responses);
-        assert_eq!(
-            watch.quota_error(Some(
-                br#"data: {"type":"response.output_text.delta","delta":"usage_limit_reached"}
+        assert!(
+            watch
+                .limit_error(Some(
+                    br#"data: {"type":"response.output_text.delta","delta":"usage_limit_reached"}
 
 "#
-            )),
-            None
+                ))
+                .is_none()
         );
-        assert_eq!(watch.quota_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}
+        assert!(
+            matches!(watch.limit_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","headers":{"retry-after-ms":"25"}}}}
 
-"#)), None);
-        assert_eq!(watch.quota_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}"#)), None);
-        assert_eq!(
-            watch.quota_error(None),
-            Some(crate::provider_quota::QuotaBlock::UntilRefresh)
+"#)), Some(StreamLimit::Short(Some(d))) if d.as_millis() == 25)
         );
+        assert!(watch.limit_error(Some(br#"data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}"#)).is_none());
+        assert!(matches!(
+            watch.limit_error(None),
+            Some(StreamLimit::Quota(
+                crate::provider_quota::QuotaBlock::UntilRefresh
+            ))
+        ));
     }
 
     /// A last error frame without a blank line after it is read once the
@@ -2425,9 +2520,7 @@ mod tests {
         );
     }
 
-    /// Throttling stays a 429, and counts against the route like a 429
-    /// answer does: that upstream's quota, which another route does not
-    /// share.
+    /// 流内限流保留 429 状态，但不计入熔断。
     #[test]
     fn a_rate_limit_in_a_stream_is_a_429() {
         let (error_type, status, message, counted) = recorded(
@@ -2439,7 +2532,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((error_type.as_str(), status), ("UpstreamRateLimited", 429));
-        assert!(counted);
+        assert!(!counted);
         assert!(
             message.contains("Rate limit reached for requests"),
             "{message}"
@@ -2541,7 +2634,7 @@ mod tests {
     #[test]
     fn what_the_upstream_said_is_cut() {
         let said = Said {
-            quota: None,
+            limit: None,
             message: "x".repeat(2_000),
             status: None,
             sealed: false,
@@ -2562,7 +2655,7 @@ mod tests {
     #[test]
     fn a_refused_credential_in_a_stream_keeps_its_words_out_of_the_row() {
         let said = Said {
-            quota: None,
+            limit: None,
             message: "arn:aws:iam::123456789012:user/gateway may not".into(),
             status: Some(403),
             sealed: false,
@@ -2607,16 +2700,14 @@ mod tests {
         }
     }
 
-    /// An exception Bedrock reports in its stream is recorded as the same
-    /// exception as an answer: throttling stays a 429 and counts like one,
-    /// a request Bedrock refuses does not count against the route.
+    /// Bedrock 流内限流同样不计入熔断。
     #[test]
     fn a_bedrock_exception_in_the_stream_is_classified_by_its_name() {
         let (error_type, status, counted, told) =
             bedrock_recorded(exception("throttlingException", "Too many requests"));
         assert_eq!(
             (error_type.as_str(), status, counted),
-            ("UpstreamRateLimited", 429, true)
+            ("UpstreamRateLimited", 429, false)
         );
         // The client is told what it was told before.
         assert_eq!(
@@ -2639,7 +2730,7 @@ mod tests {
             ("ThrottlingException", 429),
         ] {
             let (_, status, counted, _) = bedrock_recorded(exception(kind, "x"));
-            assert_eq!((status, counted), (expected, true), "{kind}");
+            assert_eq!((status, counted), (expected, expected != 429), "{kind}");
         }
 
         // Access denied keeps the IAM principal out of the row, as a 403
