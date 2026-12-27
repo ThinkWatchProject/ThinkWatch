@@ -284,7 +284,7 @@ mod tests {
                 retry_after: None,
             },
             GatewayError::UpstreamRateLimited {
-                retry_after_secs: Some(12),
+                retry_after: Some(std::time::Duration::from_secs(12)),
             },
             GatewayError::UpstreamAuthError {
                 status: 403,

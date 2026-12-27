@@ -5,9 +5,7 @@
 //! converted. Everything vendor-specific lives in [`Shape`]: how the URL
 //! is spelled and, for Bedrock, what gets signed.
 //!
-//! **The body is not touched here.** For Bedrock it is the thing the
-//! signature covers — change a byte after signing and the request is
-//! rejected.
+//! Bedrock 签名后不能修改正文；ChatGPT 仅在出站时压缩，不影响明文采集。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -518,6 +516,9 @@ impl Upstream {
             &self.extra_body,
         );
         let (body, _) = chatgpt::shape_passthrough(&body);
+        // 代理回退和凭据刷新共用同一份出站字节。
+        let compressed =
+            think_watch_common::resources::cpu(body.len(), || chatgpt::compress(&body)).await;
         let url = tw_dialect::url::upstream_url(chatgpt::BASE_URL, "/responses", None);
         let hop = tw_gateway::egress::Hop {
             protocol: Some(tw_config::Protocol::Chatgpt),
@@ -542,7 +543,7 @@ impl Upstream {
             for (name, value) in headers.into_iter().chain(identity) {
                 request = request.header(name, value);
             }
-            request.body(body.clone()).send()
+            chatgpt_body(request, &body, compressed.as_ref()).send()
         };
         let send = |headers: Vec<(String, String)>| async {
             if let Some(gate) = &self.quota {
@@ -747,6 +748,19 @@ impl Upstream {
     }
 }
 
+fn chatgpt_body(
+    request: reqwest::RequestBuilder,
+    plain: &bytes::Bytes,
+    compressed: Option<&bytes::Bytes>,
+) -> reqwest::RequestBuilder {
+    match compressed {
+        Some(bytes) => request
+            .header(reqwest::header::CONTENT_ENCODING, "zstd")
+            .body(bytes.clone()),
+        None => request.body(plain.clone()),
+    }
+}
+
 /// A request that never got an answer: the upstream timed out, or the
 /// connection could not be made or broke. Either way it says nothing
 /// about the request, and another route may well answer it.
@@ -764,30 +778,15 @@ pub(crate) fn transport_error(e: reqwest::Error) -> GatewayError {
     }
 }
 
-/// The error an upstream status other than 2xx becomes — for an answer
-/// (see [`check_status`]) and for an error the upstream reports partway
-/// through a stream with the same meaning.
-///
-/// 429 keeps the upstream's `Retry-After`, if it gave one, so a client's
-/// retry policy does not hammer the same quota window. 401/403 become an
-/// auth error: the gateway's own credential for this upstream was
-/// refused, which is about the route, not the caller.
-///
-/// Every other status is kept as it is, in `ProviderHttpError`. Whether
-/// it is the upstream failing (5xx, 408) or the upstream refusing this
-/// request (any other 4xx) decides failover and the circuit breaker —
-/// see `routing::is_upstream_failure` — and whether it is worth sending
-/// again after a wait, `proxy::retry`. The error keeps how long the
-/// upstream said to wait.
+/// 将非成功状态或流内错误转换成网关错误。HTTP 429 的配额分类由 `inspect_status` 提前处理。
+/// 短窗口限流保留等待提示；认证失败的原文仅供内部排查，不返回给客户端。
 pub(crate) fn status_error(
     status: u16,
     retry_after: Option<Duration>,
     message: String,
 ) -> GatewayError {
     match status {
-        429 => GatewayError::UpstreamRateLimited {
-            retry_after_secs: retry_after.map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)),
-        },
+        429 => GatewayError::UpstreamRateLimited { retry_after },
         401 | 403 => GatewayError::UpstreamAuthError { status, message },
         _ => GatewayError::ProviderHttpError {
             status,
@@ -849,6 +848,28 @@ async fn check_status(
         .map_err(|refusal| refusal.error)
 }
 
+/// 超长正文、读取中断或超时都保留已读前缀，不能因为尾部缺失丢掉配额证据。
+async fn peek_limit_body(mut response: reqwest::Response) -> bytes::Bytes {
+    use think_watch_common::resources;
+    use tw_gateway::failure::BODY_PEEK;
+    let mut lease = resources::body_budget().reserve_for(resources::BudgetScope::UpstreamRead);
+    let mut body = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while body.len() < BODY_PEEK
+            && let Ok(Some(chunk)) = response.chunk().await
+        {
+            let len = chunk.len().min(BODY_PEEK - body.len());
+            if !lease.grow((body.len() + len).saturating_mul(resources::BODY_HEADROOM)) {
+                metrics::counter!("gateway_memory_busy_total").increment(1);
+                break;
+            }
+            body.extend_from_slice(&chunk[..len]);
+        }
+    })
+    .await;
+    lease.wrap(body.into())
+}
+
 async fn inspect_status(
     resp: reqwest::Response,
     label: &str,
@@ -856,25 +877,17 @@ async fn inspect_status(
 ) -> Result<reqwest::Response, Refusal> {
     let status = resp.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        // Echoed to the caller in whole seconds, as the upstream wrote it.
-        let retry_after_secs = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(crate::error::parse_retry_after_seconds);
-        if let Some(gate) = gate {
-            let headers = resp.headers().clone();
-            if let Ok(Ok(body)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                think_watch_common::resources::read_response(resp, tw_gateway::failure::BODY_PEEK),
-            )
-            .await
-            {
-                gate.observe_rejection(status.as_u16(), &headers, &body)
-                    .await;
-            }
+        let headers = resp.headers().clone();
+        let body = peek_limit_body(resp).await;
+        let now = tw_gateway::history_memory::now_ms();
+        let retry_after = tw_gateway::throttle::pause_hint(&headers, &body, now);
+        let reason = tw_gateway::failure::classify(429, &headers, &body, now);
+        tracing::warn!(provider = label, status = 429, ?retry_after, ?reason,
+            body = %String::from_utf8_lossy(&body), "上游返回 429");
+        if let Some(block) = crate::provider_quota::QuotaBlock::from_verdict(reason, now) {
+            return Err(block.rejection(gate).await.into());
         }
-        return Err(GatewayError::UpstreamRateLimited { retry_after_secs }.into());
+        return Err(GatewayError::UpstreamRateLimited { retry_after }.into());
     }
     if !status.is_success() {
         let retry_after = retry_after(resp.headers());
@@ -1047,6 +1060,146 @@ mod tests {
             .body(body.to_string())
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn chatgpt_encodes_only_the_outgoing_body_and_falls_back_to_plaintext() {
+        let original =
+            bytes::Bytes::from_static(br#"{"model":"gpt","input":"hello","max_output_tokens":12}"#);
+        let (plain, _) = tw_gateway::chatgpt::shape_passthrough(&original);
+        let compressed = tw_gateway::chatgpt::compress(&plain).unwrap();
+        let request = || client().post("https://example.invalid/responses");
+        let encoded = chatgpt_body(request(), &plain, Some(&compressed))
+            .build()
+            .unwrap();
+        assert_eq!(encoded.headers()["content-encoding"], "zstd");
+        let sent = encoded.body().unwrap().as_bytes().unwrap();
+        let decoded = tw_gateway::inflate::Coding::Zstd
+            .decode(sent, plain.len())
+            .ok()
+            .unwrap();
+        assert_eq!(decoded, plain);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&original).unwrap()["max_output_tokens"],
+            12
+        );
+        let fallback = chatgpt_body(request(), &plain, None).build().unwrap();
+        assert!(!fallback.headers().contains_key("content-encoding"));
+        assert_eq!(fallback.body().unwrap().as_bytes().unwrap(), &plain[..]);
+    }
+
+    #[tokio::test]
+    async fn short_429_uses_core_hint_precedence_even_without_a_quota_gate() {
+        let body = r#"{"error":{"details":[{"retryDelay":"1.5s"}]}}"#;
+        for (ms, seconds, delay) in [("27", "5", 27), ("0", "5", 5000), ("bad", "0", 1500)] {
+            let response = http_1x::Response::builder()
+                .status(429)
+                .header("retry-after-ms", ms)
+                .header("retry-after", seconds)
+                .body(body.to_owned())
+                .unwrap()
+                .into();
+            let e = check_status(response, "test").await.unwrap_err();
+            assert!(
+                matches!(e, GatewayError::UpstreamRateLimited {retry_after: Some(d)} if d == Duration::from_millis(delay))
+            );
+            assert_eq!(e.retry_after_secs(), Some(delay.div_ceil(1000) as u32));
+            assert!(!super::super::routing::is_upstream_failure(&e));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_429_queues_a_retry_and_success_reopens_the_provider() {
+        use super::super::{cooldown::Queue, new_throttles, retry::Budget};
+        let throttles = new_throttles();
+        let id = uuid::Uuid::new_v4();
+        let budget = Budget::new(std::time::Instant::now(), Duration::from_secs(3));
+        let mut queue = Queue::new(&throttles);
+        let mut first = queue.try_now(id).unwrap();
+        first.sent();
+        let response = http_1x::Response::builder()
+            .status(429)
+            .header("retry-after-ms", "50")
+            .body(String::new())
+            .unwrap()
+            .into();
+        let refusal = check_status(response, "test").await;
+        assert_eq!(first.finish(&refusal), Some(Duration::from_millis(50)));
+        assert!(queue.try_now(id).is_none());
+        let (_, mut retry) = queue.wait(&budget).await.unwrap();
+        assert!(retry.ready());
+        retry.sent();
+        assert!(Queue::new(&throttles).try_now(id).is_none());
+        let ok = check_status(answer(200, "ok"), "test").await;
+        assert!(retry.finish(&ok).is_none());
+        let mut next = Queue::new(&throttles).try_now(id).unwrap();
+        next.sent();
+        assert_eq!(next.limited(None), tw_gateway::throttle::backoff(1));
+    }
+
+    #[tokio::test]
+    async fn exhausted_quota_or_balance_never_enters_the_short_queue() {
+        use super::super::{cooldown::Queue, new_throttles};
+        let throttles = new_throttles();
+        let id = uuid::Uuid::new_v4();
+        let mut queue = Queue::new(&throttles);
+        for code in ["usage_limit_reached", "insufficient_quota"] {
+            let mut attempt = queue.try_now(id).unwrap();
+            attempt.sent();
+            let response = http_1x::Response::builder()
+                .status(429)
+                .header("retry-after-ms", "1")
+                .body(format!(r#"{{"error":{{"code":"{code}"}}}}"#))
+                .unwrap()
+                .into();
+            let result = check_status(response, "test").await;
+            assert_eq!(attempt.finish(&result), None);
+            assert!(queue.try_now(id).is_some());
+            let e = result.unwrap_err();
+            assert_eq!(e.should_retry(), Some(false));
+            assert!(
+                matches!(e, GatewayError::LocalRateLimited {label, ..} if label == crate::provider_quota::LABEL)
+            );
+        }
+        let response = http_1x::Response::builder()
+            .status(429)
+            .header("x-codex-primary-used-percent", "100")
+            .header("x-codex-primary-window-minutes", "300")
+            .body(String::new())
+            .unwrap()
+            .into();
+        assert_eq!(
+            check_status(response, "test")
+                .await
+                .unwrap_err()
+                .should_retry(),
+            Some(false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_or_stalled_429_keeps_the_prefix_only() {
+        let max = tw_gateway::failure::BODY_PEEK;
+        let large = "usage_limit_reached".to_owned() + &"x".repeat(max);
+        assert_eq!(peek_limit_body(answer(429, &large)).await.len(), max);
+        let stalled = async_stream::stream! {
+            yield Ok::<_,std::io::Error>(bytes::Bytes::from_static(b"insufficient_quota"));
+            std::future::pending::<()>().await;
+        };
+        let response = http_1x::Response::builder()
+            .status(429)
+            .body(reqwest::Body::wrap_stream(stalled))
+            .unwrap()
+            .into();
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            check_status(response, "test")
+                .await
+                .unwrap_err()
+                .should_retry(),
+            Some(false)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 
     /// A base URL that is no URL fails every time: not worth sending

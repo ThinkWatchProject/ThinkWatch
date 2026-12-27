@@ -274,6 +274,7 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
     let weight_cache = state.weight_cache.clone();
 
     let gateway_state = GatewayState {
+        throttles: gateway_proxy::new_throttles(),
         response_key: Arc::new(think_watch_common::crypto::parse_encryption_key(
             &state.config.encryption_key,
         )?),

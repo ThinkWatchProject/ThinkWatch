@@ -276,16 +276,20 @@ pub async fn upload_file(
         .upstream
         .resource(Method::POST, "/v1/files", Some((content_type, body)), &ctx)
         .await;
+    reservation.attempt.finish(&response);
     if let Err(e) = &response
         && crate::provider_usage::should_refund(e)
     {
         reservation.refund_provider_request(&active).await;
     }
-    let healthy = response
-        .as_ref()
-        .err()
-        .is_none_or(|e| !super::routing::is_upstream_failure(e));
-    super::finalize_health(&state, &selection, healthy).await;
+    match &response {
+        Err(e) if e.status_code() == 429 => (),
+        Err(e) => {
+            super::finalize_health(&state, &selection, !super::routing::is_upstream_failure(e))
+                .await
+        }
+        Ok(_) => super::finalize_health(&state, &selection, true).await,
+    }
     let file = metadata(response?).await?;
     let id = file["id"]
         .as_str()

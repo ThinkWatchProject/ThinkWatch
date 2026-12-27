@@ -152,11 +152,15 @@ pub(super) async fn create(
         entry.upstream_model.as_deref().unwrap_or(model),
     )
     .await;
+    reservation.attempt.finish(&sent);
     let (response, mut wire) = match sent {
         Ok(sent) => sent,
         Err(e) => {
             if provider_usage::should_refund(&e) {
                 reservation.refund_provider_request(&active).await;
+            }
+            if e.status_code() == 429 {
+                return Err(e);
             }
             super::finalize_health(
                 state,
@@ -278,7 +282,9 @@ pub(super) async fn create(
             Ok(answer) => answer,
             Err(e) => {
                 let _ = store(state, &key, &summary(&id, model, "failed"), RESULT_TTL).await;
-                super::finalize_health(state, &deps.route.sel_record, false).await;
+                if e.status_code() != 429 {
+                    super::finalize_health(state, &deps.route.sel_record, false).await;
+                }
                 let ctx = super::log_ctx::LogCtx::new(
                     &state.audit,
                     &req.identity,

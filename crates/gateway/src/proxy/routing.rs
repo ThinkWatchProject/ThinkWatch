@@ -20,6 +20,7 @@ use crate::route_caps::{self, Admission, CappedRoutes, RouteCaps};
 use crate::router::{AffinityMode, RouteEntry};
 use crate::strategy::{self, RoutingStrategy};
 
+use super::cooldown::{Attempt, Queue};
 use super::retry::Budget;
 use super::sealed::Pin;
 
@@ -218,14 +219,12 @@ pub(super) async fn build_selection_ctx<'a>(
     }
 }
 
-/// One selection attempt over the candidate set: snapshot health,
-/// drop circuit-broken / already-tried (`tried`: provider ids) /
-/// capped (`capped`: route ids) candidates, compute strategy weights,
-/// pick.
+/// 每轮从健康、未尝试、未达上限且不在冷却中的候选里按策略挑选路由。
 async fn pick_with_strategy<'a>(
     group: &[&'a RouteEntry],
     tried: &[Uuid],
     capped: &[Uuid],
+    cooling: &[Uuid],
     ctx: &SelectionCtx<'_>,
 ) -> Option<&'a RouteEntry> {
     if group.is_empty() {
@@ -280,9 +279,13 @@ async fn pick_with_strategy<'a>(
     }
 
     let weights = strategy::compute_weights(ctx.strategy, &signals, ctx.latency_k);
-    pin_to_holder(group, &mut excluded, ctx.pin);
-    apply_priority_tier(group, &mut excluded);
-    apply_provider_preferences(group, &mut excluded, &ctx.prefer_providers);
+    narrow_candidates(
+        group,
+        &mut excluded,
+        cooling,
+        ctx.pin,
+        &ctx.prefer_providers,
+    );
 
     // If affinity points to a still-eligible candidate, use it.
     if let Some(hit) = affinity {
@@ -327,6 +330,22 @@ async fn pick_with_strategy<'a>(
     };
 
     picked_idx.map(|i| group[i])
+}
+
+/// 先排除同一提供商下所有冷却路由，再处理会话锁定、优先级和偏好。
+fn narrow_candidates(
+    group: &[&RouteEntry],
+    excluded: &mut [bool],
+    cooling: &[Uuid],
+    pin: Option<Pin>,
+    preferred: &[String],
+) {
+    for (entry, skip) in group.iter().zip(excluded.iter_mut()) {
+        *skip |= cooling.contains(&entry.provider_id);
+    }
+    pin_to_holder(group, excluded, pin);
+    apply_priority_tier(group, excluded);
+    apply_provider_preferences(group, excluded, preferred);
 }
 
 /// Narrow the candidates to the provider holding the conversation's
@@ -401,22 +420,15 @@ pub fn apply_provider_preferences(
 pub(crate) struct SelectionRecord {
     pub picked_route_id: Uuid,
     pub started_at: std::time::Instant,
-    /// Per-attempt latency for the *picked* route in non-stream mode.
-    /// `None` for streaming (the stream hasn't run when this record
-    /// is built), and the caller falls back to `started_at.elapsed()`
-    /// at finalize time — which is correct for streams since there's
-    /// no failover loop inflating the e2e timer.
+    /// 整包使用单次尝试耗时；流式由收尾钩子从实际发送时刻起算，不包含排队时间。
     pub picked_latency_ms: Option<u32>,
-    /// How many times the request went out again after a transient
-    /// failure before this route answered (see `super::retry`). Said on
-    /// the log row as `"retries"`.
+    /// 因短窗口限流或暂时性故障重发的次数。
     pub retries: u32,
     /// The hop that answered sent a different reasoning effort than the
     /// caller asked (see `super::effort`). Said on the log row as
     /// `"effort"`.
     pub effort: Option<super::effort::EffortChange>,
-    /// The request's last attempt was already counted against the route:
-    /// a stream whose client left while it waited to go out again.
+    /// 客户端在排队或退避时离开，不再为上一跳记健康状态。
     pub counted: bool,
     /// The stream was cut for generating too slowly (see
     /// `super::min_speed`), at this many tokens per second over its
@@ -444,29 +456,7 @@ pub(crate) async fn finalize_health(state: &GatewayState, sel: &SelectionRecord,
         .await;
 }
 
-/// Did the upstream fail, as opposed to refusing this request?
-///
-/// Only a failure moves on to the next route and counts against the
-/// route's circuit breaker:
-///   * 5xx and 408 — the upstream had a problem answering.
-///   * 429 — this upstream's quota; another route has its own.
-///   * Timeouts, broken connections, an unreadable body — no usable
-///     answer arrived.
-///   * 401/403 (`UpstreamAuthError`) — the gateway's credential for this
-///     route was refused. Nothing the caller did; another route carries
-///     another credential.
-///
-/// Any other 4xx is the upstream refusing the request itself — a bad
-/// parameter, a context too long. Every route would refuse it the same
-/// way, so it goes straight back to the caller, and the route is not
-/// held responsible: one caller's malformed requests would otherwise
-/// walk every route and trip every breaker for the model. The desktop
-/// gateway draws the same line.
-///
-/// Refusals by the gateway itself (`TransformError`, `PolicyBlocked`,
-/// local limits) are not the upstream's doing either. Nor is an upstream
-/// refusing a conversation's encrypted history (`SealedHistoryRefused`):
-/// the history belongs to another provider, not to a broken route.
+/// 只有上游故障计入熔断。短窗口 429 进入冷却队列，长期额度耗尽由配额门拦截。
 pub(crate) fn is_upstream_failure(err: &GatewayError) -> bool {
     fails(err.error_tag(), err.status_code())
 }
@@ -479,6 +469,7 @@ pub(crate) fn fails(error_tag: &str, status: i64) -> bool {
         "ProviderHttpError" => status >= 500 || status == 408,
         "TransformError"
         | "PolicyBlocked"
+        | "UpstreamRateLimited"
         | "LocalRateLimited"
         | "SealedHistoryRefused"
         | "SealedHistoryUnavailable"
@@ -498,6 +489,7 @@ pub(super) type Answered<'a> = (
 );
 
 struct Picked<'a> {
+    attempt: Attempt,
     entry: &'a RouteEntry,
     slot: Option<Slot>,
     charge: Option<RequestCharge>,
@@ -524,11 +516,23 @@ async fn pick_admitted<'a>(
     capped: &mut CappedRoutes,
     ctx: &SelectionCtx<'_>,
     ask: Ask,
+    budget: &Budget,
 ) -> Result<Option<Picked<'a>>, GatewayError> {
-    // Each pass excludes one more route, so this many passes see them all.
-    for _ in 0..group.len() {
-        let Some(entry) = pick_with_strategy(group, tried, capped.routes(), ctx).await else {
-            return Ok(None);
+    let mut queue = Queue::new(&ctx.state.throttles);
+    let mut ready = None;
+    loop {
+        // 冷却中的提供商连同其所有兄弟路由一起暂时排除，重新应用优先级、软锁和亲和。
+        let Some(entry) =
+            pick_with_strategy(group, tried, capped.routes(), &queue.pending, ctx).await
+        else {
+            if queue.pending.is_empty() {
+                return Ok(None);
+            }
+            drop(ready.take());
+            let (id, attempt) = queue.wait(budget).await?;
+            queue.pending.retain(|p| *p != id);
+            ready = Some((id, attempt));
+            continue;
         };
         // Quota is shared across routes and models, even for Pin::Only.
         // Exclude every sibling before reserving concurrency or usage.
@@ -544,6 +548,15 @@ async fn pick_admitted<'a>(
             }
             _ => {}
         }
+        let attempt = match ready.take() {
+            Some((id, attempt)) if id == entry.provider_id => attempt,
+            _ => {
+                let Some(attempt) = queue.try_now(entry.provider_id) else {
+                    continue;
+                };
+                attempt
+            }
+        };
         let slot = if let Some(max) = entry.upstream.max_concurrent {
             match provider_slots::try_take(&ctx.state.redis, entry.provider_id, max).await {
                 Ok(Some(slot)) => Some(slot),
@@ -586,6 +599,7 @@ async fn pick_admitted<'a>(
         match route_caps::admit(&ctx.state.redis, &RouteCaps::of(entry), ctx.fail_closed).await? {
             Admission::Admitted => {
                 return Ok(Some(Picked {
+                    attempt,
                     entry,
                     slot,
                     charge,
@@ -609,26 +623,9 @@ async fn pick_admitted<'a>(
             }
         }
     }
-    Ok(None)
 }
 
-/// Non-streaming selection + failover. All routes are peers (no
-/// priority tier in v2): `pick_with_strategy` picks one healthy
-/// candidate under its caps, the proxy calls it, and when the upstream
-/// fails (see [`is_upstream_failure`]) tries another candidate from the
-/// remaining set until exhausted. When every candidate left is at its
-/// cap and none failed, the answer is the caps' 429.
-///
-/// Under `budget`'s hard deadline (a whole answer's request timeout),
-/// each attempt is cut there and the last failure, or a timeout, is the
-/// answer.
-///
-/// When every candidate is exhausted and the last one failed for the
-/// moment (see `super::retry`), the request waits as `budget` allows and
-/// goes round again, to the providers whose last failure in this request
-/// was transient — picked as before, so the strategy, the breaker, the
-/// caps, the affinity and a sealed conversation's pin all apply. A model
-/// with one route sends to it again.
+/// 整包请求先跨提供商分流，只有候选都在冷却时才等待；普通暂时错误按轮次退避。
 pub(super) async fn select_route_with_failover<'a>(
     routes: &'a [RouteEntry],
     outbound: &super::generate::Outbound,
@@ -652,20 +649,29 @@ pub(super) async fn select_route_with_failover<'a>(
     let mut last_took = std::time::Duration::ZERO;
 
     loop {
-        let retrying = budget.retries() > 0;
         let mut attempted = false;
-        for _ in 0..candidates.len() {
+        let mut limited = Vec::new();
+        loop {
             let Some(Picked {
                 entry,
                 slot,
                 mut charge,
-            }) = pick_admitted(&candidates, &tried, &mut capped, ctx, ask).await?
+                mut attempt,
+            }) = pick_admitted(&candidates, &tried, &mut capped, ctx, ask, budget).await?
             else {
                 break;
             };
-            tried.push(entry.provider_id);
+            if !attempt.ready() {
+                continue;
+            }
+            if limited.contains(&entry.provider_id) {
+                if !budget.open() {
+                    break;
+                }
+                budget.sent();
+            }
             attempted = true;
-            if retrying {
+            if budget.retries() > 0 {
                 super::retry::count(&entry.provider_name);
             }
 
@@ -683,7 +689,8 @@ pub(super) async fn select_route_with_failover<'a>(
             if let Some(charge) = &mut charge {
                 charge.mark_sent();
             }
-            let attempt = async {
+            attempt.sent();
+            let send = async {
                 match super::generate::send(
                     entry,
                     outbound,
@@ -709,9 +716,9 @@ pub(super) async fn select_route_with_failover<'a>(
             // client and the log are told, not the request timeout's 408.
             let result = match budget.hard_deadline() {
                 Some(hard) => {
-                    tokio::time::timeout_at(tokio::time::Instant::from_std(hard), attempt).await
+                    tokio::time::timeout_at(tokio::time::Instant::from_std(hard), send).await
                 }
-                None => Ok(attempt.await),
+                None => Ok(send.await),
             };
 
             drop(slot);
@@ -739,6 +746,7 @@ pub(super) async fn select_route_with_failover<'a>(
                 }));
             };
 
+            attempt.finish(&result);
             if let Err(error) = &result
                 && let Some(charge) = charge.take()
             {
@@ -748,6 +756,18 @@ pub(super) async fn select_route_with_failover<'a>(
                     charge.release().await;
                 }
             }
+            if let Err(e @ GatewayError::UpstreamRateLimited { .. }) = result {
+                transient.retain(|p| *p != entry.provider_id);
+                if !limited.contains(&entry.provider_id) {
+                    limited.push(entry.provider_id);
+                }
+                if !budget.open() {
+                    tried.push(entry.provider_id);
+                }
+                last_error = Some(e);
+                continue;
+            }
+            tried.push(entry.provider_id);
             match result {
                 Ok((response, ledger, effort)) => {
                     provider_usage::settle(
@@ -790,7 +810,12 @@ pub(super) async fn select_route_with_failover<'a>(
                     retry_after_secs,
                     ..
                 }) if label == provider_quota::LABEL => {
-                    // A concurrent request depleted the provider after admission.
+                    // 这次探路确认额度已用尽，不再把上一次短窗口限流当作最终拒绝。
+                    if limited.contains(&entry.provider_id)
+                        && matches!(last_error, Some(GatewayError::UpstreamRateLimited { .. }))
+                    {
+                        last_error = None;
+                    }
                     capped.add_limit(entry.route_id, label, retry_after_secs.into(), true);
                     continue;
                 }
@@ -876,44 +901,31 @@ pub(super) async fn select_route_with_failover<'a>(
     }))
 }
 
-/// Streaming variant: pick via strategy + health filter + caps, but
-/// don't call the provider — caller wires up the SSE stream and once the
-/// first chunk lands a retry is no longer possible. Returns the
-/// chosen entry plus a `SelectionRecord` so the streaming caller can
-/// record health on stream completion. Every candidate at its cap: the
-/// caps' 429.
+/// 流式请求先选路和排队，再把发送名额交给流式泵。心跳和开场帧不算已交付的回答。
 pub(super) async fn select_route_for_stream<'a>(
     routes: &'a [RouteEntry],
     ctx: &SelectionCtx<'_>,
     budget: Budget,
     input_estimate: u64,
 ) -> Result<(&'a RouteEntry, SelectionRecord, Resend), GatewayError> {
-    let started_at = std::time::Instant::now();
     let candidates: Vec<&RouteEntry> = routes.iter().collect();
     let ask = estimate_usage(routes, ctx, input_estimate).await;
     let mut capped = CappedRoutes::default();
 
-    if let Some(Picked {
-        entry,
-        slot,
-        charge,
-    }) = pick_admitted(&candidates, &[], &mut capped, ctx, ask).await?
-    {
+    if let Some(picked) = pick_admitted(&candidates, &[], &mut capped, ctx, ask, &budget).await? {
+        let entry = picked.entry;
         return Ok((
             entry,
             SelectionRecord {
                 picked_route_id: entry.route_id,
-                started_at,
-                // Streams don't loop — finalize_health falls
-                // back to elapsed-from-started_at, which IS the
-                // picked route's wall time for the streaming case.
+                started_at: std::time::Instant::now(),
                 picked_latency_ms: None,
                 retries: 0,
                 effort: None,
                 counted: false,
                 too_slow: None,
             },
-            Resend::new(entry, ctx, budget, slot, charge, ask),
+            Resend::new(picked, ctx, budget, ask),
         ));
     }
 
@@ -937,7 +949,9 @@ pub(crate) struct Resend {
     /// history: asked again with its breaker open, as it was picked.
     pinned_only: bool,
     pub(crate) budget: Budget,
-    _slot: Option<Slot>,
+    pub(crate) attempt: Attempt,
+    slot: Option<Slot>,
+    max_concurrent: Option<u32>,
     provider_id: Uuid,
     limits: std::sync::Arc<[tw_config::KeyLimit]>,
     charge: Option<RequestCharge>,
@@ -945,14 +959,13 @@ pub(crate) struct Resend {
 }
 
 impl Resend {
-    fn new(
-        entry: &RouteEntry,
-        ctx: &SelectionCtx<'_>,
-        budget: Budget,
-        slot: Option<Slot>,
-        charge: Option<RequestCharge>,
-        ask: Ask,
-    ) -> Self {
+    fn new(picked: Picked<'_>, ctx: &SelectionCtx<'_>, budget: Budget, ask: Ask) -> Self {
+        let Picked {
+            entry,
+            slot,
+            charge,
+            attempt,
+        } = picked;
         Self {
             state: ctx.state.clone(),
             route_id: entry.route_id,
@@ -962,7 +975,9 @@ impl Resend {
             fail_closed: ctx.fail_closed,
             pinned_only: matches!(ctx.pin, Some(Pin::Only(p)) if p == entry.provider_id),
             budget,
-            _slot: slot,
+            attempt,
+            slot,
+            max_concurrent: entry.upstream.max_concurrent,
             provider_id: entry.provider_id,
             limits: entry.upstream.usage_limits.clone(),
             charge,
@@ -971,6 +986,7 @@ impl Resend {
     }
 
     pub(crate) fn mark_provider_sent(&mut self, active: &ActiveCharge) -> i64 {
+        self.attempt.sent();
         let Some(mut charge) = self.charge.take() else {
             return chrono::Utc::now().timestamp_millis();
         };
@@ -991,25 +1007,85 @@ impl Resend {
         }
     }
 
-    /// Before the wait: may the route be sent to again? Not while its
-    /// breaker is open, nor at one of its caps — the pick a failover makes;
-    /// the retry is counted against the caps now. When it may, the attempt
-    /// that failed (`failed_ms` long) counts against the route, as a failed
-    /// attempt in a failover does, and the retry is counted. When it may
-    /// not, the failure is the answer and the stream's tail records it.
+    /// 普通退避期间其他请求可能触发过限流，睡醒后也必须按队序领取探路名额。
+    pub(crate) fn after_backoff(&mut self) -> bool {
+        let Some(attempt) = Queue::new(&self.state.throttles).try_now(self.provider_id) else {
+            return false;
+        };
+        self.attempt = attempt;
+        true
+    }
+
+    /// 流式重发仍使用原路由，保留会话密文归属及计费上下文。排队时不占并发槽。
+    pub(crate) async fn after_limit(
+        &mut self,
+        active: &ActiveCharge,
+        retry: bool,
+    ) -> Result<(), GatewayError> {
+        loop {
+            self.slot = None;
+            if let Some(unused) = self.charge.take() {
+                unused.release().await;
+            }
+            let mut queue = Queue::new(&self.state.throttles);
+            self.attempt = match queue.try_now(self.provider_id) {
+                Some(attempt) => attempt,
+                None => queue.wait(&self.budget).await?.1,
+            };
+            if !self.budget.open() || !self.reserve(active).await? || !self.budget.open() {
+                return Err(GatewayError::UpstreamRateLimited { retry_after: None });
+            }
+            if self.attempt.ready() {
+                // 首次发送前临时排队、已计数的普通重试都不重复计数。
+                if retry {
+                    self.budget.sent();
+                    super::retry::count(&self.provider);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// 普通暂时故障沿用原来的退避和熔断记账，不能绕过并发请求刚触发的冷却。
     pub(crate) async fn admit(&mut self, failed_ms: u32, active: &ActiveCharge) -> bool {
+        self.attempt.released();
+        if !matches!(self.reserve(active).await, Ok(true)) {
+            return false;
+        }
+        let _ = self
+            .state
+            .health
+            .record(self.route_id, failed_ms, true, self.breaker)
+            .await;
+        self.budget.sent();
+        super::retry::count(&self.provider);
+        true
+    }
+
+    async fn reserve(&mut self, active: &ActiveCharge) -> Result<bool, GatewayError> {
         let health = self
             .state
             .health
             .snapshot(self.route_id, self.breaker)
             .await;
         if health.state == tw_breaker::State::Open && !self.pinned_only {
-            return false;
+            return Ok(false);
         }
         match provider_quota::retry_after(&self.state.redis, self.provider_id).await {
-            Ok(Some(_)) => return false,
-            Err(_) if self.fail_closed => return false,
+            Ok(Some(wait)) => {
+                return Err(GatewayError::budget_exhausted(provider_quota::LABEL, wait));
+            }
+            Err(_) if self.fail_closed => return Ok(false),
             _ => {}
+        }
+        if self.slot.is_none()
+            && let Some(max) = self.max_concurrent
+        {
+            match provider_slots::try_take(&self.state.redis, self.provider_id, max).await {
+                Ok(Some(slot)) => self.slot = Some(slot),
+                Err(_) if !self.fail_closed => (),
+                _ => return Ok(false),
+            }
         }
         // Assess the retry without the failed attempt's input estimate.
         // Its hold stays live if the retry cannot be sent.
@@ -1029,7 +1105,7 @@ impl Resend {
         )
         .await;
         let Ok(provider_usage::Admission::Admitted(charge)) = usage else {
-            return false;
+            return Ok(false);
         };
         match route_caps::admit(&self.state.redis, &self.caps, self.fail_closed).await {
             Ok(Admission::Admitted) => {}
@@ -1037,22 +1113,15 @@ impl Resend {
                 if let Some(charge) = charge {
                     charge.release().await;
                 }
-                return false;
+                return Ok(false);
             }
         }
-        let _ = self
-            .state
-            .health
-            .record(self.route_id, failed_ms, true, self.breaker)
-            .await;
         let previous = active.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(previous) = previous {
             previous.release().await;
         }
         self.charge = charge;
-        self.budget.sent();
-        super::retry::count(&self.provider);
-        true
+        Ok(true)
     }
 }
 
@@ -1090,6 +1159,27 @@ mod tests {
         let mut excluded = excluded;
         pin_to_holder(&group, &mut excluded, pin);
         excluded.map(|x| !x)
+    }
+
+    #[tokio::test]
+    async fn a_cooling_provider_yields_to_a_backup_unless_history_is_locked() {
+        let throttles = super::super::new_throttles();
+        let primary = Uuid::new_v4();
+        let mut backup = entry(Uuid::new_v4());
+        backup.priority = 200;
+        backup.provider_name = "backup".into();
+        let group = [&entry(primary), &backup, &entry(primary)];
+        let mut queue = Queue::new(&throttles);
+        let mut first = queue.try_now(primary).unwrap();
+        first.sent();
+        first.limited(None);
+        assert!(queue.try_now(primary).is_none());
+        for pin in [None, Some(Pin::First(primary)), Some(Pin::Only(primary))] {
+            let mut excluded = [false; 3];
+            narrow_candidates(&group, &mut excluded, &queue.pending, pin, &["p".into()]);
+            assert_eq!(excluded, [true, matches!(pin, Some(Pin::Only(_))), true]);
+        }
+        assert!(queue.try_now(backup.provider_id).is_some());
     }
 
     #[test]

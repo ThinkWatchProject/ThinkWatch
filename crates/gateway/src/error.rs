@@ -39,14 +39,11 @@ pub enum GatewayError {
     TransformError(String),
     #[error("Network error: {0}")]
     NetworkError(String),
-    /// Upstream returned 429. `retry_after_secs` captures the value
-    /// parsed off the upstream's `Retry-After` header (delta-seconds
-    /// form per RFC 7231) so we can echo it to our client and stop
-    /// clients spinning into a tight retry loop while quota is still
-    /// burning. `None` means the upstream didn't tell us — we pick a
-    /// conservative default downstream.
+    /// 短窗口限流保留毫秒精度，只有回给客户端时才向上取整为秒。
     #[error("Rate limited by upstream")]
-    UpstreamRateLimited { retry_after_secs: Option<u32> },
+    UpstreamRateLimited {
+        retry_after: Option<std::time::Duration>,
+    },
     /// Upstream returned 401 or 403: the gateway's credential for this
     /// route was refused. `status` is which, and `message` the upstream's
     /// own wording, truncated. Both are for operators and the import
@@ -202,18 +199,13 @@ impl GatewayError {
         }
     }
 
-    /// Hint, in seconds, for `Retry-After` on a 429 response. For
-    /// upstream limits we echo the upstream's own header when present,
-    /// capped at one hour to keep the header sane even when an upstream
-    /// returns an absurd value. For local limits it is when the limit
-    /// lets a request through again — for a budget, the end of its
-    /// period, which can be weeks away.
+    /// 短窗口 429 的上游提示或剩余暂停时长按秒返回，最多一小时。
+    /// 本地限额和长期配额使用各自的重置时间，不做一小时截断。
     pub fn retry_after_secs(&self) -> Option<u32> {
         const HARD_CAP_SECS: u32 = 3600;
         match self {
-            GatewayError::UpstreamRateLimited { retry_after_secs } => {
-                retry_after_secs.map(|s| s.min(HARD_CAP_SECS))
-            }
+            GatewayError::UpstreamRateLimited { retry_after } => retry_after
+                .map(|d| d.as_millis().div_ceil(1000).clamp(1, HARD_CAP_SECS.into()) as u32),
             GatewayError::LocalRateLimited {
                 retry_after_secs, ..
             } => Some(*retry_after_secs),
