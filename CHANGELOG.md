@@ -11,6 +11,12 @@ target.
 
 ## [Unreleased]
 
+## [4.11.8] — 2026-12-28
+
+### Fixed
+
+- Displayed the upstream provider name alongside the optional route label and upstream model in the manual traffic-weight slider (`TrafficBar`) inside the model detail drawer, with full identifiers in tooltips and `aria-label` attributes so multiple upstreams sharing the same model name are clearly distinguishable.
+
 ## [4.11.7] — 2026-12-26
 
 ### Fixed
