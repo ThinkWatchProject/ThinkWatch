@@ -2,7 +2,9 @@
 FROM rust:1.101-bookworm AS builder
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Use the toolchain baked into the pinned image. The workspace override
+# selects floating stable and makes rustup download a second compiler.
+COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 # `db/schema.sql` and `db/seeds.sql` are `include_str!`d into the binary
 # at compile time (see `crates/common/src/db.rs::run_migrations`), so they
@@ -13,7 +15,9 @@ COPY deploy/clickhouse/ deploy/clickhouse/
 # Determine musl target from the native build arch
 ARG TARGETARCH
 ENV TW_WASM_CLANG=/usr/bin/clang-15 TW_WASM_AR=/usr/bin/llvm-ar-15
-RUN apt-get update && apt-get install -y musl-tools clang-15 llvm-15 && \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && \
+    apt-get -o Acquire::Retries=3 update && \
+    apt-get -o Acquire::Retries=3 install -y musl-tools clang-15 llvm-15 && \
     rustup target add wasm32-unknown-unknown && \
     if [ "$TARGETARCH" = "arm64" ]; then \
         rustup target add aarch64-unknown-linux-musl; \
