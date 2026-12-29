@@ -1,0 +1,50 @@
+# Run only after the PostgreSQL 18 StatefulSet and all ThinkWatch writers are
+# stopped. Replace both PVC names and the image with the values for the
+# cluster. The target PVC must be empty and large enough for a copied cluster.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: thinkwatch-postgres-upgrade-18-to-19
+  namespace: thinkwatch
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: postgres-upgrade
+          image: ghcr.io/thinkwatchproject/postgres-upgrade:18-to-19
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OLD_DATA
+              value: /data/pg18
+            - name: NEW_DATA
+              value: /data/pg19
+            - name: PGUSER
+              value: thinkwatch
+            # Set these to the old cluster's locale/encoding if they are not
+            # the image defaults. Do not guess them for an existing cluster.
+            # - name: INITDB_LOCALE
+            #   value: C.UTF-8
+            # - name: INITDB_ENCODING
+            #   value: UTF8
+          volumeMounts:
+            - name: old-data
+              mountPath: /data/pg18
+            - name: new-data
+              mountPath: /data/pg19
+            - name: upgrade-log
+              mountPath: /var/lib/postgresql/pg_upgrade_18_to_19
+      volumes:
+        - name: old-data
+          persistentVolumeClaim:
+            claimName: REPLACE_WITH_OLD_PVC
+        - name: new-data
+          persistentVolumeClaim:
+            claimName: REPLACE_WITH_NEW_EMPTY_PVC
+        - name: upgrade-log
+          emptyDir: {}
