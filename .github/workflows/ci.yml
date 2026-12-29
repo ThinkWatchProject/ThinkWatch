@@ -12,12 +12,20 @@ env:
 
 jobs:
   rust:
-    name: Rust Check & Test
+    name: Rust Check & Test (PostgreSQL ${{ matrix.postgres.version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres:
+          - version: "18"
+            image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          - version: "19"
+            image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
 
     services:
       postgres:
-        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        image: ${{ matrix.postgres.image }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -94,13 +102,21 @@ jobs:
   # when it asks for one, ClickHouse database. A separate job so a red
   # check says which suite broke.
   integration:
-    name: Integration Tests
+    name: Integration Tests (PostgreSQL ${{ matrix.postgres.version }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres:
+          - version: "18"
+            image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          - version: "19"
+            image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
 
     services:
       postgres:
-        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        image: ${{ matrix.postgres.image }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres

@@ -108,6 +108,10 @@ services:
     restart: unless-stopped
 
   postgres:
+    # PostgreSQL major upgrades are offline and must use
+    # deploy/postgres-upgrade/; do not change this tag in place against an
+    # existing data directory. Keep the old data directory until PG19 is
+    # validated and the rollback window has expired.
     image: postgres:18-alpine
     # Docker's default /dev/shm is 64MB. Production runs with
     # shared_buffers=512MB and parallel workers, both of which spill
