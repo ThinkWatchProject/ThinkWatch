@@ -768,6 +768,7 @@
       "bedrock": "AWS 託管模型",
       "azure": "Azure 託管的 OpenAI 模型",
       "openrouter": "多家模型的聚合平台",
+      "trustedrouter": "多家模型的聚合平台",
       "thinkwatch": "ThinkWatch 企業閘道",
       "relay": "API 中繼平台",
       "custom": "任何相容介面的服務"

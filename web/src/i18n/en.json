@@ -768,6 +768,7 @@
       "bedrock": "Models hosted on AWS",
       "azure": "OpenAI models on Azure",
       "openrouter": "Multi-vendor model gateway",
+      "trustedrouter": "Multi-vendor model gateway",
       "thinkwatch": "Enterprise AI gateway",
       "relay": "API relay platform",
       "custom": "Any compatible API"

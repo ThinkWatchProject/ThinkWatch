@@ -109,7 +109,7 @@ describe('CreateProviderDialog', () => {
     renderCreate()
 
     expect(within(screen.getByRole('group', { name: 'Model Vendors' })).getAllByRole('button')).toHaveLength(5)
-    expect(within(screen.getByRole('group', { name: 'Platforms and Relays' })).getAllByRole('button')).toHaveLength(6)
+    expect(within(screen.getByRole('group', { name: 'Platforms and Relays' })).getAllByRole('button')).toHaveLength(7)
     expect(within(screen.getByRole('group', { name: 'Custom' })).getAllByRole('button')).toHaveLength(1)
     expect(screen.queryByRole('button', { name: 'Ollama' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Create Provider' })).not.toBeInTheDocument()
@@ -242,6 +242,44 @@ describe('CreateProviderDialog', () => {
     await user.keyboard('{Enter}')
     expect(screen.queryByRole('searchbox')).not.toBeInTheDocument()
     expect(screen.getByLabelText('Azure Endpoint')).toBeInTheDocument()
+  })
+
+  it('starts TrustedRouter with its address and an app title that can be removed', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await chooseProvider(user, 'TrustedRouter')
+    await user.type(screen.getByLabelText('API Key'), 'test-key')
+    expect(screen.getByDisplayValue('X-Title')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Test Connection' }))
+    expect(apiPost).toHaveBeenCalledWith('/api/admin/providers/test', expect.objectContaining({
+      provider_type: 'openai',
+      base_url: 'https://api.trustedrouter.com',
+      headers: [
+        { key: 'Authorization', value: 'Bearer test-key' },
+        { key: 'X-Title', value: 'ThinkWatch' },
+      ],
+      config: { preset: 'trustedrouter' },
+    }))
+
+    await user.clear(screen.getByDisplayValue('X-Title'))
+    await user.click(screen.getByRole('button', { name: 'Create Provider' }))
+    expect(apiPost).toHaveBeenLastCalledWith('/api/admin/providers', expect.objectContaining({
+      name: 'trustedrouter',
+      headers: [{ key: 'Authorization', value: 'Bearer test-key' }],
+    }))
+  })
+
+  it('keeps the TrustedRouter title out of other providers', async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await chooseProvider(user, 'TrustedRouter')
+    await user.type(screen.getByLabelText('API Key'), 'test-key')
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+    await chooseProvider(user, 'OpenRouter')
+    expect(screen.getByLabelText('API Key')).toHaveValue('')
+    expect(screen.queryByDisplayValue('X-Title')).not.toBeInTheDocument()
   })
 
   it('switches the Z.ai preset to the BigModel endpoint', async () => {

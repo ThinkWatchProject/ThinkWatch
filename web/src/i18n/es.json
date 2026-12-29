@@ -768,6 +768,7 @@
       "bedrock": "Modelos alojados en AWS",
       "azure": "Modelos OpenAI en Azure",
       "openrouter": "Pasarela de modelos multiproveedor",
+      "trustedrouter": "Pasarela de modelos multiproveedor",
       "thinkwatch": "Pasarela IA empresarial",
       "relay": "Plataforma de retransmisión API",
       "custom": "Cualquier API compatible"

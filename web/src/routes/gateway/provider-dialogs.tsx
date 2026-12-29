@@ -27,7 +27,7 @@ import { ProviderAccountLogin, type AccountKind } from './provider-account-login
 import type { OAuthMeta, Provider, TestResult } from './provider-types';
 import { NetworkOptions, RequestOptions, SubscriptionQuotaPreview } from './provider-options';
 import { hasCustomOptions, optionsDraft, providerOptions, type ProviderOptions, type ProviderProxy } from './provider-options-draft';
-import { PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
+import { PRESET_HEADERS, PROVIDER_PRESETS, nameFromAddress, protocolsFor, providerTypeFor, type ProviderPreset, type ProviderProtocol } from './provider-presets';
 import { DEFAULT_MIN_SPEED_WINDOW_SECS, minSpeedFields } from './provider-min-speed';
 import { ProviderPicker, ProviderPresetMark } from './provider-picker';
 
@@ -544,7 +544,7 @@ export function CreateProviderDialog({ open, onOpenChange, onSuccess }: CreatePr
     setProtocol(next.protocol);
     setZaiSite('zai');
     setBaseUrl('');
-    setHeaders(defaultHeadersForType(providerTypeFor(next, next.protocol)));
+    setHeaders([...defaultHeadersForType(providerTypeFor(next, next.protocol)), ...(PRESET_HEADERS[next.id] ?? [])]);
     setBedrockAuthMode('aksk');
     setAwsAccessKeyId('');
     setAwsSecretKey('');

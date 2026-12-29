@@ -2,6 +2,10 @@ import { CORE_PROVIDER_PRESETS } from './core-provider-presets';
 
 export const PROVIDER_PRESETS = CORE_PROVIDER_PRESETS.filter((preset) => preset.id !== 'ollama');
 export type ProviderPreset = (typeof PROVIDER_PRESETS)[number];
+/** Headers a preset starts with besides its credential. The form shows them, and they can be changed or removed there. */
+export const PRESET_HEADERS: Partial<Record<ProviderPreset['id'], [string, string][]>> = {
+  trustedrouter: [['X-Title', 'ThinkWatch']],
+};
 export const PROTOCOLS = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'] as const;
 export type ProviderProtocol = typeof PROTOCOLS[number] | 'bedrock' | '';
 

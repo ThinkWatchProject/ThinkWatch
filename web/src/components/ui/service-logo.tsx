@@ -58,6 +58,7 @@ function resolve(key: string): { letter: string; className: string } | null {
   // the "Dev tooling" block so e.g. "openrouter" doesn't accidentally
   // share a prefix with a future rule.
   if (has('openrouter')) return { letter: 'OR', className: 'bg-rose-500/15 text-rose-500' };
+  if (has('trustedrouter')) return { letter: 'TR', className: 'bg-emerald-600/15 text-emerald-600' };
   if (has('deepseek')) return { letter: 'DS', className: 'bg-blue-600/15 text-blue-600' };
   if (has('moonshot', 'kimi')) return { letter: 'K', className: 'bg-violet-500/15 text-violet-500' };
   if (has('mistral')) return { letter: 'Mi', className: 'bg-orange-500/15 text-orange-500' };

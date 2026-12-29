@@ -18,6 +18,7 @@ const descriptionKeys: Record<ProviderPreset['id'], string> = {
   bedrock: 'providers.presetDescriptions.bedrock',
   azure: 'providers.presetDescriptions.azure',
   openrouter: 'providers.presetDescriptions.openrouter',
+  trustedrouter: 'providers.presetDescriptions.trustedrouter',
   thinkwatch: 'providers.presetDescriptions.thinkwatch',
   sub2api: 'providers.presetDescriptions.relay',
   newapi: 'providers.presetDescriptions.relay',

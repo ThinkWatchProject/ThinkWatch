@@ -768,6 +768,7 @@
       "bedrock": "AWS 호스팅 모델",
       "azure": "Azure의 OpenAI 모델",
       "openrouter": "멀티 벤더 모델 게이트웨이",
+      "trustedrouter": "멀티 벤더 모델 게이트웨이",
       "thinkwatch": "엔터프라이즈 AI 게이트웨이",
       "relay": "API 중계 플랫폼",
       "custom": "모든 호환 API"

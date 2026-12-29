@@ -768,6 +768,7 @@
       "bedrock": "AWS 上でホストされるモデル",
       "azure": "Azure 上の OpenAI モデル",
       "openrouter": "マルチベンダーモデルゲートウェイ",
+      "trustedrouter": "マルチベンダーモデルゲートウェイ",
       "thinkwatch": "エンタープライズ AI ゲートウェイ",
       "relay": "API リレープラットフォーム",
       "custom": "互換性のある任意の API"
