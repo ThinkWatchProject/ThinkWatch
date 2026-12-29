@@ -40,11 +40,9 @@ const CACHE_COL_LABEL: Record<CacheWeight, string> = {
   cache_write_1h_weight: 'models.col.cacheWrite1h',
 };
 
-/// Right-side drawer with one model's basics (weights, cost preview,
-/// edit/delete actions) and routes list (per-route health,
-/// latency, bulk-enable, weight rebalance). Open state is parent-
-/// controlled; we just receive `model` (null when closed) and the
-/// callbacks for every interaction.
+/// 右侧抽屉展示模型基础信息（权重、成本预览、编辑和删除操作）以及
+/// 路由列表（每条路由的健康状态、延迟、批量启用和权重重分配）。
+/// 打开状态由父组件控制；这里接收 `model`（关闭时为 null）及各项交互回调。
 export function ModelDetailSheet({
   model,
   routes,
@@ -66,24 +64,21 @@ export function ModelDetailSheet({
   onEditAlias,
   onAddToAlias,
 }: {
-  /// Currently-open model. `null` ⇒ sheet is closed.
+  /// 当前打开的模型；为 `null` 时抽屉关闭。
   model: ModelRow | null;
-  /// Routes for the open model — `undefined` while the parent's
-  /// lazy fetch hasn't landed yet.
+  /// 当前模型的路由；父组件的延迟请求完成前为 `undefined`。
   routes: RouteRow[] | undefined;
   routesLoading: boolean;
-  /// Live-polled per-route health, keyed by route_id. Stays at
-  /// the parent so it can be shared with the route editor dialog;
-  /// re-renders happen as the polling state changes.
+  /// 按 route_id 索引的路由实时健康状态。状态保留在父组件中，
+  /// 以便与路由编辑对话框共享；轮询状态变化时会触发重新渲染。
   routeHealth: Record<string, RouteHealthEntry>;
-  /// Global default routing strategy — used by RoutingModeSection
-  /// to show admins whether the model is diverging from fleet
-  /// policy.
+  /// 全局默认路由策略，由 RoutingModeSection 用于提示管理员当前模型
+  /// 是否偏离整体策略。
   globalStrategy: RoutingStrategy;
   pricing: PlatformPricing | null;
   discovery: ModelDiscoveryConfig;
-  /// Maps provider_id → display name. Lifted up since the route
-  /// table needs it and the parent already has the providers list.
+  /// 将 provider_id 映射为显示名称。父组件已有供应商列表，因此在父组件
+  /// 完成映射后传入，路由表和流量条可以共用。
   providerLabel: (id: string) => string;
   onClose: () => void;
   onEditModel: (m: ModelRow) => void;
@@ -132,7 +127,7 @@ export function ModelDetailSheet({
                   </SheetDescription>
                 </SheetHeader>
                 <div className="px-4 pb-4 space-y-6">
-                  {/* Basics */}
+                  {/* 基础信息 */}
                   <section className="space-y-2">
                     <div className="flex items-center justify-between">
                       <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -266,11 +261,10 @@ export function ModelDetailSheet({
                     )}
                   </section>
 
-                  {/* Routes */}
+                  {/* 路由 */}
                   <section className="space-y-3">
-                    {/* Strategy picker is meaningless when there's only one
-                        enabled upstream — nothing to balance. The bar
-                        inside the manual card uses the same gate. */}
+                    {/* 只有一条已启用上游时无需选择策略，也没有需要平衡的权重。
+                        手动模式卡片中的流量条使用相同的显示条件。 */}
                     {(routes ?? []).filter((r) => r.enabled).length > 1 && (
                       <RoutingModeSection
                         modelStrategy={(model.routing_strategy as RoutingStrategy | null) ?? null}
@@ -284,9 +278,9 @@ export function ModelDetailSheet({
                             <TrafficBar
                               segments={enabled.map((r) => ({
                                 id: r.id,
-                                label:
-                                  r.label ??
-                                  (r.upstream_model.split('/').pop() ?? r.upstream_model),
+                                providerLabel: providerLabel(r.provider_id),
+                                routeLabel: r.label,
+                                upstreamModel: r.upstream_model,
                                 weight: r.weight,
                               }))}
                               disabled={!hasPermission('models:write')}
@@ -303,10 +297,8 @@ export function ModelDetailSheet({
                         {t('models.routes')} ({routes?.length ?? model.route_count})
                       </Label>
                       <div className="flex items-center gap-1">
-                        {/* Bulk enable/disable — most common post-import
-                            action since batch-import creates routes
-                            disabled by default. Shown only when there's
-                            something in the opposite state to flip. */}
+                        {/* 批量启用/禁用是导入后最常用的操作，因此仅在存在相反状态的
+                            路由时显示，方便一次性切换。 */}
                         {routes && routes.some((r) => !r.enabled) && (
                           <Button
                             variant="outline"

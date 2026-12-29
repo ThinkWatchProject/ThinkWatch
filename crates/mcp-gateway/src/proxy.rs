@@ -732,7 +732,7 @@ impl McpProxy {
         // from the SessionManager (backed by Redis in production).
         let upstream_sid = self
             .sessions
-            .get_upstream_session(client_session_id, server.id)
+            .get_upstream_session(client_session_id, ctx.user_id, server.id)
             .await;
 
         // The trace id was resolved at the transport layer — either
@@ -953,7 +953,7 @@ impl McpProxy {
                     // flight.
                     if let Some(sid) = new_upstream_sid {
                         self.sessions
-                            .set_upstream_session(client_session_id, server_id, sid)
+                            .set_upstream_session(client_session_id, ctx.user_id, server_id, sid)
                             .await;
                     }
                     if is_sse {
@@ -1021,7 +1021,7 @@ impl McpProxy {
                 Ok((resp, new_upstream_sid, stream_body)) => {
                     if let Some(sid) = new_upstream_sid {
                         self.sessions
-                            .set_upstream_session(client_session_id, server_id, sid)
+                            .set_upstream_session(client_session_id, ctx.user_id, server_id, sid)
                             .await;
                     }
                     // The pool captured an upstream SSE timeline when

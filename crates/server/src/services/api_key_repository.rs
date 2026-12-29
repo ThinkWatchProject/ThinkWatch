@@ -333,6 +333,18 @@ pub async fn list_expiring_for_user(
 }
 
 /// Distinct cost-center tags on live keys, alphabetical.
+pub async fn cost_centers_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<String>, AppError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT cost_center FROM api_keys
+          WHERE user_id = $1 AND cost_center IS NOT NULL AND deleted_at IS NULL
+          ORDER BY cost_center ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(s,)| s).collect())
+}
+
 pub async fn cost_centers(pool: &PgPool) -> Result<Vec<String>, AppError> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT cost_center FROM api_keys \

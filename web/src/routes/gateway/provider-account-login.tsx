@@ -1,3 +1,4 @@
+import { safeExternalHref } from '@/lib/utils';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -242,7 +243,7 @@ export function ProviderAccountLogin({
             </>
           )}
           <Button variant="secondary" asChild>
-            <a href={challenge.verification_url ?? challenge.authorize_url} target="_blank" rel="noreferrer">
+            <a href={safeExternalHref(challenge.verification_url ?? challenge.authorize_url) ?? '#'} target="_blank" rel="noopener noreferrer">
               {t('providers.openAuthorization')}
             </a>
           </Button>

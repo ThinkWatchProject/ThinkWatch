@@ -6,29 +6,39 @@ import { Button } from '@/components/ui/button';
 
 interface Segment {
   id: string;
-  /// Display label (provider + label or upstream model). Tooltip + visible.
-  label: string;
-  /// Stored weight (integer). Caller pre-filters to enabled-only routes.
+  /// 上游供应商名称，作为路由的主要标识。
+  providerLabel: string;
+  /// 管理员设置的自定义标签，可为空。
+  routeLabel?: string | null;
+  /// 上游模型名称，作为路由的次要标识。
+  upstreamModel: string;
+  /// 已保存的权重（整数）。调用方只传入已启用的路由。
   weight: number;
 }
 
 interface Props {
   segments: Segment[];
-  /// Disable drag handles when admin lacks write permission.
+  /// 管理员没有写权限时禁用拖拽手柄。
   disabled?: boolean;
-  /// Fired on pointer release with the new weight set. Caller persists
-  /// via `PATCH /api/admin/model-routes/batch-weights`.
+  /// 指针释放时回传新的权重集合，由调用方持久化到
+  /// `PATCH /api/admin/model-routes/batch-weights`。
   onCommit: (updates: { id: string; weight: number }[]) => void;
 }
 
-/// One row per route, each row a Radix slider. Dragging one slider
-/// grows (or shrinks) that route; the delta is redistributed across
-/// **all other** routes proportionally to their weights at drag-start.
-/// Snapshotting at drag-start means motion stays linear even when
-/// neighbours approach zero.
+function getSegmentDetails(segment: Segment) {
+  return [segment.routeLabel, segment.upstreamModel].filter(Boolean).join(' · ');
+}
+
+function getSegmentIdentifier(segment: Segment) {
+  return [segment.providerLabel, getSegmentDetails(segment)].filter(Boolean).join(' · ');
+}
+
+/// 每条路由对应一个 Radix 滑块。拖动某条滑块时，增减的权重会按照
+/// 拖动开始时其他路由的权重比例，在所有其他路由之间重新分配。
+/// 在拖动开始时保存快照，可以让滑块移动保持线性，即使相邻路由的权重接近零。
 ///
-/// Smooth at 60fps via local draft state; commits to the parent on
-/// pointer release so we don't spam PATCH requests during drag.
+/// 使用本地草稿状态保证拖动过程流畅，只在指针释放时提交，避免拖动期间
+/// 频繁发送 PATCH 请求。
 export function TrafficBar({ segments, disabled, onCommit }: Props) {
   const { t } = useTranslation();
 
@@ -102,13 +112,18 @@ export function TrafficBar({ segments, disabled, onCommit }: Props) {
         const w = draft[i] ?? s.weight;
         const pct = (w / total) * 100;
         const single = segments.length === 1;
+        const details = getSegmentDetails(s);
+        const identifier = getSegmentIdentifier(s);
         return (
           <div key={s.id} className="flex items-center gap-3">
             <div
-              className="text-[11px] font-mono truncate w-32 shrink-0"
-              title={s.label}
+              className="w-40 min-w-0 shrink-0 leading-tight"
+              title={identifier}
             >
-              {s.label}
+              <div className="truncate text-[11px] font-medium">{s.providerLabel}</div>
+              <div className="truncate font-mono text-[10px] text-muted-foreground">
+                {details}
+              </div>
             </div>
             <SliderPrimitive.Root
               value={[Math.round(pct)]}
@@ -119,12 +134,17 @@ export function TrafficBar({ segments, disabled, onCommit }: Props) {
               onValueChange={(v) => handleValueChange(i, v)}
               onValueCommit={handleValueCommit}
               className="relative flex flex-1 items-center select-none touch-none data-[disabled]:opacity-50"
-              aria-label={s.label}
+              aria-label={identifier}
+              title={identifier}
             >
               <SliderPrimitive.Track className="bg-muted relative grow overflow-hidden rounded-full h-1.5">
                 <SliderPrimitive.Range className="bg-foreground absolute h-full" />
               </SliderPrimitive.Track>
-              <SliderPrimitive.Thumb className="border-foreground/30 bg-background block size-4 shrink-0 rounded-full border shadow-sm hover:ring-2 hover:ring-foreground/20 focus-visible:ring-2 focus-visible:ring-foreground/40 focus-visible:outline-hidden disabled:pointer-events-none" />
+              <SliderPrimitive.Thumb
+                className="border-foreground/30 bg-background block size-4 shrink-0 rounded-full border shadow-sm hover:ring-2 hover:ring-foreground/20 focus-visible:ring-2 focus-visible:ring-foreground/40 focus-visible:outline-hidden disabled:pointer-events-none"
+                aria-label={identifier}
+                title={identifier}
+              />
             </SliderPrimitive.Root>
             <div className="text-xs font-mono tabular-nums w-10 text-right shrink-0">
               {pct.toFixed(0)}%

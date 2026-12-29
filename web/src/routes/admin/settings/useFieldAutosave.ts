@@ -47,6 +47,7 @@ export function useFieldAutosave<T>({
   // load so the hook doesn't interpret "page just populated" as a change.
   const lastSavedRef = useRef<T | null>(null);
   const seededRef = useRef(false);
+  const saveRevisionRef = useRef(0);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -64,10 +65,12 @@ export function useFieldAutosave<T>({
     }
 
     const id = setTimeout(async () => {
+      const revision = ++saveRevisionRef.current;
       setState('saving');
       setError(null);
       try {
         await persistRef.current(value);
+        if (revision !== saveRevisionRef.current) return;
         lastSavedRef.current = value;
         setState('saved');
         // Clear the ✓ after a beat so the row settles back to calm.
@@ -75,6 +78,7 @@ export function useFieldAutosave<T>({
           setState((s) => (s === 'saved' ? 'idle' : s));
         }, 1500);
       } catch (err) {
+        if (revision !== saveRevisionRef.current) return;
         setState('error');
         setError(err instanceof Error ? err.message : i18n.t('common.error'));
       }

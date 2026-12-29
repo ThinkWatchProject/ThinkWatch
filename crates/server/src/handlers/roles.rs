@@ -8,7 +8,9 @@ use think_watch_common::errors::AppError;
 
 use super::serde_util::deserialize_some;
 use crate::app::AppState;
-use crate::middleware::auth_guard::{AuthUser, invalidate_role_perms};
+use crate::middleware::auth_guard::{
+    AuthUser, invalidate_role_perms, invalidate_users_perms, users_affected_by_role,
+};
 use crate::services::role_repository::{self as repo, RoleRow};
 
 /// Validate any Constraints blocks inside a policy_document's statements.
@@ -676,6 +678,7 @@ pub async fn delete_role(
         return Err(AppError::BadRequest("Cannot delete system roles".into()));
     }
     let role_name = existing.1;
+    let affected_users = users_affected_by_role(&state.db, id).await;
 
     let assigned = repo::assignment_count(&state.db, id).await.unwrap_or(0);
 
@@ -708,6 +711,7 @@ pub async fn delete_role(
     repo::delete_custom(&mut tx, id).await?;
 
     tx.commit().await?;
+    invalidate_users_perms(&state.redis, affected_users).await;
 
     state.audit.log(
         auth_user

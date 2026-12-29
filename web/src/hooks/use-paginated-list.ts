@@ -76,6 +76,7 @@ export function usePaginatedList<T>(
   // being stringified into the query URL; reading them into a ref
   // avoids churn when the effect closure captures them.
   const extraParamsRef = useRef(extraParams);
+  const extraParamsKey = JSON.stringify(extraParams ?? {});
   useEffect(() => {
     extraParamsRef.current = extraParams;
   }, [extraParams]);
@@ -112,7 +113,7 @@ export function usePaginatedList<T>(
     };
     load();
     return () => controller.abort();
-  }, [path, page, pageSize, debouncedSearch, refetchTrigger]);
+  }, [path, page, pageSize, debouncedSearch, extraParamsKey, refetchTrigger]);
 
   return {
     items,

@@ -1,42 +1,6 @@
-//! Sending a request again after the upstream failed for the moment.
-//!
-//! When every candidate route has been tried and the last one failed for
-//! the moment, and none of the answer has reached the client, the request
-//! waits and goes again to the routes that failed that way, instead of
-//! handing the failure to the client. A model with one route — and a
-//! stream, which is sent to the one route it picked — sends to it again.
-//!
-//! **For the moment** ([`transient`]): overloaded (503, 529, and the same
-//! errors reported inside a stream), a server error (500, 502, 504), a
-//! connection that could not be made or broke before the answer's head, a
-//! stream that broke off before any of the answer. **Not** sent again: an
-//! upstream's rate limit or spent quota (429), a refused credential (401,
-//! 403), any other 4xx (a bad request, a model the upstream does not
-//! have), a timeout, the gateway's own limits, budgets and policies, and a
-//! client that left. Neither is anything after part of the answer went
-//! out: the client would get its beginning twice.
-//!
-//! **How long it waits** ([`Budget`]): 2, 4, 8, then 16 seconds each
-//! time, give or take a fifth so that many requests failing together do
-//! not come back together; or as long as the upstream said to wait
-//! (`retry-after-ms`, `Retry-After`) — but never less than
-//! [`MIN_SAID_WAIT`]: an upstream that says "now" would otherwise be
-//! asked again at once, hundreds of times over. It stops when the wait
-//! would end past the request's deadline, `gateway.retry_wait_secs` after
-//! the request arrived (0: never sent again). There is no count of its
-//! own. An attempt already under way is not cut short by that deadline:
-//! it only decides whether another one starts.
-//!
-//! A whole (non-streamed) answer has a second, hard deadline: the
-//! gateway's request timeout (`super::REQUEST_TIMEOUT`), after which the
-//! client gets an empty 408 and the request no log row. Each attempt is
-//! cut at it, and a retry starts only when the wait and another attempt
-//! as long as the last one fit before it (see [`Budget::within`]).
-//!
-//! Each attempt is a pick like any other: the strategy, the breaker, the
-//! route caps, the session affinity and the provider holding a
-//! conversation's encrypted history (`super::sealed`) all apply, and the
-//! failed attempt counts against its route as before.
+//! 普通暂时性错误按请求退避，短窗口 429 按提供商排队探路（见 `cooldown`）。
+//! 两者共用从请求到达起算的等待预算，已交付回答内容后都不再重发。
+//! 整包回答还受网关硬截止时间约束；已经发出的流不受等待预算限制。
 
 use std::time::{Duration, Instant};
 
@@ -66,7 +30,12 @@ pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub(crate) fn transient(error_tag: &str, status: i64) -> bool {
     match error_tag {
         "ProviderHttpError" => matches!(status, 500 | 502 | 503 | 504 | 529),
-        "NetworkError" | "transport" => true,
+        // A transport failure may happen after the upstream accepted a POST.
+        // Without an end-to-end idempotency key, replaying it can duplicate
+        // generation, billing, or side effects. Treat it as non-retryable;
+        // explicit provider HTTP 5xx responses remain retryable.
+        "NetworkError" => false,
+        "transport" => false,
         _ => false,
     }
 }
@@ -107,6 +76,20 @@ fn backoff(n: u32) -> Duration {
     Duration::from_secs(2u64 << n.clamp(1, 4).saturating_sub(1))
 }
 
+/// 选路等待和响应体共用心跳时钟，切换到流式转发时不重新等待一个周期。
+#[derive(Debug, Default)]
+pub(super) struct SelectionWait {
+    pub(super) queued: tokio::sync::Notify,
+    last_tick: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl SelectionWait {
+    pub(super) fn tick(&self) {
+        *self.last_tick.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(tokio::time::Instant::now());
+    }
+}
+
 /// A request's allowance for sending again: its deadline, and how many
 /// retries went out.
 #[derive(Debug, Clone)]
@@ -118,6 +101,8 @@ pub(crate) struct Budget {
     /// bound by it.
     hard: Option<Instant>,
     retries: u32,
+    /// 仅首轮选路需要通知 HTTP 层接管保活，重发由流式泵自行保活。
+    pub(super) selection: Option<std::sync::Arc<SelectionWait>>,
 }
 
 impl Budget {
@@ -130,7 +115,15 @@ impl Budget {
                 .flatten(),
             hard: None,
             retries: 0,
+            selection: None,
         }
+    }
+
+    pub(crate) fn start_pump(&mut self) -> tokio::time::Instant {
+        self.selection
+            .take()
+            .and_then(|s| *s.last_tick.lock().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or_else(tokio::time::Instant::now)
     }
 
     /// The same allowance for a request that must be answered by `hard`:
@@ -149,7 +142,17 @@ impl Budget {
 
     /// Whether a failure now could still be followed by another attempt.
     pub(crate) fn open(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() < d)
+        self.remaining().is_some()
+    }
+
+    /// 排队和重试共用最早的截止时间，不为每一跳重置预算。
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        let deadline = self.deadline?;
+        let left = self
+            .hard
+            .map_or(deadline, |h| h.min(deadline))
+            .saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
     }
 
     /// How long to wait before sending again after `err`. `None`: `err`
@@ -250,13 +253,13 @@ mod tests {
         for status in [400, 404, 408, 413, 422, 501] {
             assert!(!is_transient(&http(status, None)), "{status}");
         }
-        assert!(is_transient(&GatewayError::NetworkError("reset".into())));
+        assert!(!is_transient(&GatewayError::NetworkError("reset".into())));
         // A stream broken off before any of the answer.
-        assert!(transient("transport", 502));
+        assert!(!transient("transport", 502));
 
         for e in [
             GatewayError::UpstreamRateLimited {
-                retry_after_secs: Some(1),
+                retry_after: Some(std::time::Duration::from_secs(1)),
             },
             GatewayError::UpstreamAuthError {
                 status: 401,
@@ -419,12 +422,10 @@ mod tests {
         assert!(budget.wait_after(&http(503, None)).is_some());
         assert_eq!(budget.wait_after(&http(400, None)), None);
         assert_eq!(
-            budget.wait_after(&GatewayError::UpstreamRateLimited {
-                retry_after_secs: None
-            }),
+            budget.wait_after(&GatewayError::UpstreamRateLimited { retry_after: None }),
             None
         );
-        assert!(budget.wait_after_outcome("transport", 502).is_some());
+        assert_eq!(budget.wait_after_outcome("transport", 502), None);
         assert_eq!(budget.wait_after_outcome("ProviderHttpError", 400), None);
     }
 }

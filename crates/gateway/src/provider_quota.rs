@@ -164,9 +164,16 @@ impl QuotaBlock {
         headers: &reqwest::header::HeaderMap,
         body: &[u8],
     ) -> Option<Self> {
-        use tw_gateway::failure::{Cause, Verdict, classify};
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let reset = match classify(status, headers, body, now) {
+        Self::from_verdict(
+            tw_gateway::failure::classify(status, headers, body, now),
+            now,
+        )
+    }
+
+    pub(crate) fn from_verdict(verdict: tw_gateway::failure::Verdict, now: u64) -> Option<Self> {
+        use tw_gateway::failure::{Cause, Verdict};
+        let reset = match verdict {
             Verdict::Failed(Cause::QuotaUsedUp { resets_at_ms }) => resets_at_ms,
             Verdict::Failed(Cause::NoBalance) => None,
             _ => return None,
@@ -175,6 +182,17 @@ impl QuotaBlock {
             reset
                 .filter(|at| *at > now)
                 .map_or(Self::UntilRefresh, Self::Until),
+        )
+    }
+
+    /// 额度耗尽和余额不足都由共享配额门拦截，不能进入短窗口重试。
+    pub(crate) async fn rejection(self, gate: Option<&Gate>) -> GatewayError {
+        if let Some(gate) = gate {
+            self.record(&gate.redis, gate.id).await;
+        }
+        GatewayError::budget_exhausted(
+            LABEL,
+            self.retry_after(tw_gateway::history_memory::now_ms()),
         )
     }
 

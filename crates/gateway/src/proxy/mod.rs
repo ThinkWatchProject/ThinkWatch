@@ -22,6 +22,7 @@ mod accounting;
 mod background;
 mod body_capture;
 pub(crate) mod cache_marks;
+mod cooldown;
 mod early_cancel;
 pub mod effort;
 pub(crate) mod generate;
@@ -53,6 +54,7 @@ pub(crate) use routing::{
 
 // pub re-exports — `server::app` mounts these as route handlers.
 pub use background::{cancel_response, retrieve_response};
+pub use cooldown::new_throttles;
 pub use early_cancel::{EarlyCancel, EarlyCancelSlot};
 pub use generate::{
     proxy_anthropic_messages, proxy_chat_completion, proxy_gemini, proxy_responses,
@@ -92,6 +94,8 @@ pub async fn stamp_arrival(
 /// Shared application state for the gateway proxy handlers.
 #[derive(Clone)]
 pub struct GatewayState {
+    /// 以提供商 UUID 为键，跨路由、模型和配置热重载共享本副本的冷却队列。
+    pub throttles: Arc<tw_gateway::throttle::Throttles>,
     pub response_key: Arc<[u8; 32]>,
     pub hosted_web: Arc<HostedWebRuntime>,
     pub router: Arc<ArcSwap<ModelRouter>>,
@@ -308,15 +312,10 @@ mod helper_tests {
             (GatewayError::ProviderInvalidResponse("x".into()), 502),
             (GatewayError::TransformError("x".into()), 400),
             (GatewayError::NetworkError("x".into()), 502),
+            (GatewayError::UpstreamRateLimited { retry_after: None }, 429),
             (
                 GatewayError::UpstreamRateLimited {
-                    retry_after_secs: None,
-                },
-                429,
-            ),
-            (
-                GatewayError::UpstreamRateLimited {
-                    retry_after_secs: Some(45),
+                    retry_after: Some(std::time::Duration::from_secs(45)),
                 },
                 429,
             ),
@@ -360,7 +359,7 @@ mod helper_tests {
         use crate::lifecycle::StreamOutcome;
         for err in [
             GatewayError::UpstreamRateLimited {
-                retry_after_secs: Some(12),
+                retry_after: Some(std::time::Duration::from_secs(12)),
             },
             GatewayError::UpstreamAuthError {
                 status: 401,
@@ -402,17 +401,12 @@ mod helper_tests {
         );
     }
 
-    /// 429 responses MUST carry a `Retry-After` header. Without one,
-    /// naive SDKs (the field-observed case that triggered this fix)
-    /// retry tightly and re-burn quota that was about to refill —
-    /// turning a brief throttle into sustained pain. The upstream's
-    /// own value wins; we fall back to a conservative default for
-    /// local-limited responses.
+    /// 有等待提示时返回 Retry-After；未提供提示的上游拒绝不凭空添加该头。
     #[test]
     fn rate_limit_responses_carry_retry_after_header() {
         // Upstream provided a hint — echo it.
         let resp = GatewayErrorResponse::from(GatewayError::UpstreamRateLimited {
-            retry_after_secs: Some(45),
+            retry_after: Some(std::time::Duration::from_secs(45)),
         })
         .into_response();
         assert_eq!(resp.status().as_u16(), 429);
@@ -423,13 +417,9 @@ mod helper_tests {
             Some("45")
         );
 
-        // Upstream silent — we still echo nothing, because we don't
-        // know when the quota window opens. (The local-default only
-        // applies to OUR own rate limiter, where we DO know.)
-        let resp = GatewayErrorResponse::from(GatewayError::UpstreamRateLimited {
-            retry_after_secs: None,
-        })
-        .into_response();
+        let resp =
+            GatewayErrorResponse::from(GatewayError::UpstreamRateLimited { retry_after: None })
+                .into_response();
         assert!(
             resp.headers()
                 .get(axum::http::header::RETRY_AFTER)
@@ -530,7 +520,7 @@ mod helper_tests {
         // gave up estimating" — capping at one hour keeps the header
         // useful for retries while not promising to come back in 24h.
         let err = GatewayError::UpstreamRateLimited {
-            retry_after_secs: Some(7200),
+            retry_after: Some(std::time::Duration::from_secs(7200)),
         };
         assert_eq!(err.retry_after_secs(), Some(3600));
     }

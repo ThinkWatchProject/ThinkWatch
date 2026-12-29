@@ -11,6 +11,50 @@ target.
 
 ## [Unreleased]
 
+## [4.11.9] — 2026-12-28
+
+### Added
+
+- Enabled `zstd` request body compression (`Content-Encoding: zstd`) when forwarding requests to the ChatGPT Codex upstream (`send_chatgpt`), reducing upload payload size for long conversations.
+- Added provider-level short-window HTTP 429 cooldown and FIFO probe queuing (aligned with ThinkWatch-Core `Throttles`) so transient upstream rate limits pause, fail over to non-cooling routes, or wait transparently within the request retry budget (with SSE keep-alive heartbeats before the first content chunk) instead of immediately surfacing 429 errors or tripping circuit breakers.
+- Logged upstream HTTP 429 response bodies, parsed `retry-after-ms`/`Retry-After` hints, and failure classification (`RateLimited` vs `QuotaUsedUp`/`NoBalance`) via `tracing::warn!` while keeping exhausted-quota accounts on Redis `provider_quota` without waiting.
+
+## [4.11.8] — 2026-12-28
+
+### Fixed
+
+- Displayed the upstream provider name alongside the optional route label and upstream model in the manual traffic-weight slider (`TrafficBar`) inside the model detail drawer, with full identifiers in tooltips and `aria-label` attributes so multiple upstreams sharing the same model name are clearly distinguishable.
+
+## [4.11.7] — 2026-12-26
+
+### Fixed
+
+- Reworked the gateway upstream client from a 300-second total timeout to layered timeouts: a 10-second `connect_timeout`, a 300-second `read_timeout`, and a 3,600-second streaming wall-clock limit. Active long-lived streams are no longer cut off at 300 seconds, while stalled connections and slow heartbeats still cannot occupy a slot indefinitely.
+- Classified low-level streaming read timeouts explicitly as `504 ProviderTimeout` and emitted structured warning logs carrying the `provider` field.
+
+### Changed
+
+- Tuned the default ClickHouse configuration for small-memory containers by reducing `mark_cache_size`, MergeTree background concurrency, and the per-merge size limit, and disabling unnecessary system tables to prevent `MEMORY_LIMIT_EXCEEDED`.
+
+## [4.11.6] — 2026-12-26
+
+### Security
+
+- Hardened team role assignment and API-key administration so team-scoped permissions cannot escalate to platform-wide privileges or manage other tenants' credentials.
+- Bound MCP sessions to their authenticated user, bounded local session retention, and removed raw MCP tool arguments from audit metadata outside the configured body-capture pipeline.
+- Added connection-time DNS filtering for Provider and MCP outbound clients to reject private, loopback, link-local and metadata addresses.
+- Prevented unsafe retry of network-failed POST generations, removed OAuth secrets from browser session storage, validated external authorization URLs, and disabled production source-map publication.
+
+### Fixed
+
+- Fixed permission-cache invalidation after role and team deletion.
+- Fixed stale settings autosaves, cross-tab refresh conflict recovery, and paginated-list refreshes when extra filters change.
+- Fixed Helm-generated `ENCRYPTION_KEY` values so new installs receive valid 64-character hexadecimal keys.
+
+### Upgrade
+
+- No database migration is required. Upgrade the server and web console together to enable the security and session changes.
+
 ## [4.11.5] — 2026-12-25
 
 - **Hardened usage accounting**: gateway usage writes now use ClickHouse deduplication tokens and a `ReplacingMergeTree` table, analytics query deduplicated rows, and ClickHouse outages park usage events in a durable PostgreSQL outbox for retry.

@@ -117,11 +117,18 @@ pub async fn handle_post(
         .and_then(|v| v.to_str().ok())
     {
         // Validate the existing session.
-        if sessions.get_session(sid).await.is_none() {
+        if sessions
+            .get_session_for_user(sid, identity.user_id)
+            .await
+            .is_none()
+        {
             let resp = err_response(request.id.clone(), INVALID_REQUEST, "Unknown session");
             return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
         }
-        sessions.update_activity(sid).await;
+        if !sessions.update_activity(sid, identity.user_id).await {
+            let resp = err_response(request.id.clone(), INVALID_REQUEST, "Unknown session");
+            return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
+        }
         sid.to_owned()
     } else {
         // First request — create a new session.
@@ -237,7 +244,7 @@ pub async fn handle_post(
 pub async fn handle_delete(
     State(state): State<Arc<McpGatewayState>>,
     headers: HeaderMap,
-    axum::Extension(_identity): axum::Extension<McpRequestIdentity>,
+    axum::Extension(identity): axum::Extension<McpRequestIdentity>,
 ) -> impl IntoResponse {
     // --- Session teardown --------------------------------------------------
     let session_id = match headers
@@ -248,7 +255,15 @@ pub async fn handle_delete(
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    state.proxy.sessions.remove_session(session_id).await;
+    if state
+        .proxy
+        .sessions
+        .remove_session(session_id, identity.user_id)
+        .await
+        .is_none()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     StatusCode::NO_CONTENT.into_response()
 }
