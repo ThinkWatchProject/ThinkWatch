@@ -51,21 +51,27 @@ impl Policy {
     }
 }
 
+fn effective_memory(physical: u64, limit: Option<u64>) -> u64 {
+    let physical = if physical == 0 { 1 << 30 } else { physical };
+    limit
+        .filter(|&n| n > 0)
+        .map_or(physical, |n| n.min(physical))
+}
+
 pub fn policy() -> &'static Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     POLICY.get_or_init(|| {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        let physical = match system.total_memory() {
-            0 => 1 << 30,
-            memory => memory,
-        };
-        let limit = system.cgroup_limits().map(|l| l.total_memory);
+        // Even if sysinfo cannot initialize, honor the process's cgroup cap.
+        let (physical, limit) = sysinfo::System::new().map_or((0, None), |mut system| {
+            system.refresh_memory();
+            (
+                system.total_memory(),
+                system.cgroup_limits().map(|l| l.total_memory),
+            )
+        });
         #[cfg(target_os = "linux")]
         let limit = cgroup::memory_limit().or(limit);
-        let memory = limit
-            .filter(|&n| n > 0)
-            .map_or(physical, |n| n.min(physical));
+        let memory = effective_memory(physical, limit);
         Policy::for_machine(
             std::thread::available_parallelism().map_or(1, usize::from),
             memory,
@@ -492,6 +498,14 @@ pub async fn cached_body(redis: &fred::clients::Client, key: &str) -> Option<Byt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_fallback_respects_smaller_container_limits() {
+        assert_eq!(effective_memory(0, None), 1 << 30);
+        assert_eq!(effective_memory(0, Some(256 << 20)), 256 << 20);
+        assert_eq!(effective_memory(2 << 30, Some(4 << 30)), 2 << 30);
+        assert_eq!(effective_memory(2 << 30, Some(0)), 2 << 30);
+    }
 
     #[test]
     fn memory_limits_allocation_without_capping_a_well_provisioned_eighty_core_server() {

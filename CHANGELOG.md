@@ -11,6 +11,24 @@ target.
 
 ## [Unreleased]
 
+## [4.11.10] — 2026-12-29
+
+### Added
+
+- Added a guarded PostgreSQL 18 → 19 `pg_upgrade` workflow for Docker and Kubernetes. The migration uses a dedicated upgrade image/Job, requires the old database to be stopped, preserves the PostgreSQL 18 data directory, and never performs an implicit in-place upgrade during a normal image update.
+
+### Fixed
+
+- Allowed ClickHouse mutations and optimized concurrency settings to avoid unnecessary contention in the background maintenance path.
+
+### Changed
+
+- Refreshed Rust, npm, Docker base-image, GitHub Actions, pnpm, and Zitadel dependencies, including the corrected exact ECDSA lock entry.
+
+### Upgrade
+
+- PostgreSQL 18 data directories are not upgraded automatically. Operators who need PostgreSQL 19 must follow the documented `pg_upgrade` procedure in `deploy/postgres-upgrade/` for Docker or Kubernetes before switching the application to the PostgreSQL 19 data directory.
+
 ## [4.11.9] — 2026-12-28
 
 ### Added

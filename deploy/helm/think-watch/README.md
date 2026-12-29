@@ -85,6 +85,16 @@ instance is done with it, and every later start waits for it for good.
 The server runs its schema setup on the connections of `DATABASE_URL`;
 there is no separate URL for it.
 
+### PostgreSQL major-version upgrades
+
+Changing `postgres.image` from PostgreSQL 18 to 19 is not a data migration.
+For a bundled PostgreSQL instance, stop all ThinkWatch writers, keep the old
+StatefulSet/PVC, create an empty target PVC, and run the shared offline
+`pg_upgrade` procedure in [`deploy/postgres-upgrade/README.md`](../../postgres-upgrade/README.md).
+The example Kubernetes Job mounts both PVCs and uses the same migration image
+as Docker Compose. Do not reuse the old PVC or rely on `helm upgrade` to
+convert the data directory.
+
 ### Several replicas starting together
 
 Instances set up the schema one at a time, so with several replicas
