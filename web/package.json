@@ -1,7 +1,7 @@
 {
   "name": "web",
   "private": true,
-  "version": "4.11.9",
+  "version": "4.11.10",
   "type": "module",
   "packageManager": "pnpm@12.31.0",
   "scripts": {
