@@ -41,10 +41,6 @@
         <parts_to_throw_insert>600</parts_to_throw_insert>
         <parts_to_delay_insert>450</parts_to_delay_insert>
         <max_bytes_to_merge_at_max_space_in_pool>1073741824</max_bytes_to_merge_at_max_space_in_pool>
-        <!-- 与收敛后的 background_pool_size(4) * concurrency_ratio(2) = 8 对齐，确保 mutation 与合并正常执行 -->
-        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>3</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
-        <number_of_free_entries_in_pool_to_execute_mutation>4</number_of_free_entries_in_pool_to_execute_mutation>
-        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>4</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
         <!-- 超过 512 行启用 Wide 格式，适配多列日志表 -->
         <min_rows_for_wide_part>512</min_rows_for_wide_part>
         <min_bytes_for_wide_part>0</min_bytes_for_wide_part>
@@ -54,10 +50,10 @@
         <vertical_merge_algorithm_min_columns_to_activate>5</vertical_merge_algorithm_min_columns_to_activate>
     </merge_tree>
 
-    <!-- 后台线程池：适配小内存容器，避免多任务并发 Merge 叠加打爆内存 -->
-    <background_pool_size>4</background_pool_size>
+    <!-- 后台线程池：7 * 4 = 28 >= 25，兼容 ClickHouse 默认表级 mutation/optimize 校验，同时配合 1GiB 单次合并上限控内存 -->
+    <background_pool_size>7</background_pool_size>
     <background_schedule_pool_size>4</background_schedule_pool_size>
-    <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
+    <background_merges_mutations_concurrency_ratio>4</background_merges_mutations_concurrency_ratio>
     <background_move_pool_size>1</background_move_pool_size>
 
     <!-- 缓存配额：按中小内存容器收敛，日志场景无需大 mark/uncompressed 缓存 -->
