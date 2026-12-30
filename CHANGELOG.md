@@ -11,6 +11,14 @@ target.
 
 ## [Unreleased]
 
+## [4.12.1] — 2026-12-30
+
+### Changed
+
+- Updated Rust and web dependencies to the latest compatible versions, including the `jsonwebtoken` 12 API migration and the Node 26 web build image.
+- Refreshed dependency lockfiles and adapted i18next types without moving TypeScript to an unsupported major version.
+
+
 ## [4.12.0] — 2026-12-30
 
 ### Changed
