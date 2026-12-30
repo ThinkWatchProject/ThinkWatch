@@ -18,6 +18,7 @@
 //   - value / onChange: the parsed surface_constraints object.
 // ============================================================================
 
+import type { TFunction } from 'i18next';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -81,7 +82,7 @@ const WINDOW_OPTIONS: { secs: number; key: string; labelKey: string }[] = [
   { secs: 604800, key: '1w', labelKey: 'limits.window_604800' },
 ];
 
-type TFn = (key: string, opts?: Record<string, unknown>) => string;
+type TFn = TFunction;
 
 function windowKeyToLabel(key: string, t: TFn): string {
   const opt = WINDOW_OPTIONS.find((w) => w.key === key);

@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -84,7 +85,7 @@ const DIALECT_LABELS: Record<ClientDialect, string> = {
 };
 
 function formatByteSize(
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
   bytes: number | null | undefined,
 ): string | null {
   if (bytes == null || !Number.isFinite(bytes)) return null;

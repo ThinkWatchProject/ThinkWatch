@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -443,7 +444,7 @@ function ServerCard({
   onAdd: () => void;
   onSetDefault: (label: string) => void;
   onRevoke: (label: string) => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: TFunction;
 }) {
   const empty = server.accounts.length === 0;
   // Test state is per-account_label and lives inside the card — the

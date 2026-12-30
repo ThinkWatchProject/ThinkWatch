@@ -76,8 +76,10 @@ impl JwtManager {
     /// the conservative 10s default without recompiling.
     pub fn with_leeway(secret: &str, leeway_secs: u64) -> Self {
         Self {
-            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())
+                .expect("JWT secret must not be empty"),
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())
+                .expect("JWT secret must not be empty"),
             leeway_secs: leeway_secs.min(MAX_JWT_LEEWAY_SECS),
         }
     }
@@ -311,7 +313,8 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests"),
+            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests")
+                .expect("test JWT secret must not be empty"),
         )
         .unwrap();
 
@@ -338,7 +341,8 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests"),
+            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests")
+                .expect("test JWT secret must not be empty"),
         )
         .unwrap();
         assert!(
@@ -366,7 +370,8 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests"),
+            &EncodingKey::from_secret(b"test-secret-key-for-unit-tests")
+                .expect("test JWT secret must not be empty"),
         )
         .unwrap();
         assert!(

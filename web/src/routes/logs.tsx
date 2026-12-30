@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearch } from '@tanstack/react-router';
@@ -177,7 +178,7 @@ function levelBadge(level: unknown) {
   return <Badge variant="outline">{l}</Badge>;
 }
 
-function getColumns(cat: LogCategory, t: (key: string) => string): ColDef[] {
+function getColumns(cat: LogCategory, t: TFunction): ColDef[] {
   // Column labels go through `logs.col.*` keys so the unified Logs
   // page is i18n-clean (zh translations were silently ignored when
   // the labels were hardcoded English strings).
