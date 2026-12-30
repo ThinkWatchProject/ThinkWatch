@@ -30,7 +30,7 @@ $(DEV_RUN_DIR):
 # a one-shot — without the flag, every subsequent `make infra` would
 # warn about the exited container even though it's the design.
 infra: .env
-	docker compose -f deploy/docker-compose.dev.yml --env-file .env up -d --remove-orphans
+	deploy/compose.sh dev up -d --remove-orphans
 
 infra-down:
 	docker compose -f deploy/docker-compose.dev.yml --env-file .env down
@@ -234,7 +234,7 @@ docker-build:
 
 # Production deploy — auto-generates .env.production on first run
 deploy: .env.production
-	docker compose -f deploy/docker-compose.yml --env-file .env.production up -d
+	deploy/compose.sh prod up -d
 
 deploy-down:
 	docker compose -f deploy/docker-compose.yml --env-file .env.production down

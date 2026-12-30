@@ -76,7 +76,11 @@ metrics:
 
 postgres:
   bundled: true
-  image: postgres:18-alpine
+  # Empty: postgres:19-alpine on install; keep the live image on upgrade.
+  # Offline renderers must pin this explicitly for an existing PG18 release.
+  image: ""
+  # Optional validated migration PVC (PGDATA in pgdata/). Keep this in values.
+  existingClaim: ""
   user: thinkwatch
   database: think_watch
   # Used only when bundled=false; e.g. postgres://user:pass@host:5432/db.

@@ -255,6 +255,13 @@ jobs:
           context: deploy/postgres-upgrade
           file: deploy/postgres-upgrade/Dockerfile
           push: false
+          load: true
+          tags: thinkwatch-pg-upgrade:test
+      - name: Exercise Compose selection, pg_upgrade, and Zitadel
+        run: deploy/postgres-upgrade/test.sh
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Verify bundled and external Helm database selection
+        run: deploy/postgres-upgrade/test-helm.sh
 
   # ---------------------------------------------------------------------------
   # Docker Server: build each arch natively in parallel, then merge manifest

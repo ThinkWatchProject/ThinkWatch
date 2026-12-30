@@ -11,6 +11,13 @@ target.
 
 ## [Unreleased]
 
+### Changed
+
+- New bundled Compose and Helm databases default to PostgreSQL 19. `make deploy`,
+  `make infra` and live Helm upgrades retain existing PostgreSQL 18 clusters.
+  Direct Compose and offline Helm users must pin the installed major version.
+  See `deploy/postgres-upgrade/` for an opt-in offline migration and PVC cutover.
+
 ## [4.11.9] — 2026-12-28
 
 ### Added
