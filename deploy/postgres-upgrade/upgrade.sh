@@ -48,6 +48,8 @@ fi
 printf '%s\n' 'postgres-upgrade: initializing the PostgreSQL 19 cluster'
 "$NEW_BIN/initdb" "${initdb_args[@]}" -D "$NEW_DATA" >/dev/null
 
+# A failed check leaves an initialized but empty cluster. Never serve it.
+touch "$NEW_DATA/.tw-upgrade-incomplete"
 printf '%s\n' 'postgres-upgrade: running pg_upgrade --check'
 "$NEW_BIN/pg_upgrade" \
   --check \
@@ -71,9 +73,15 @@ printf '%s\n' 'postgres-upgrade: running pg_upgrade'
   --retain \
   2>&1 | tee "$UPGRADE_WORKDIR/pg_upgrade.log"
 
+# initdb does not include the Docker image's network authentication rule.
+# Preserve the source cluster's policy before allowing application traffic.
+cp "$OLD_DATA/pg_hba.conf" "$NEW_DATA/pg_hba.conf"
+cp "$OLD_DATA/pg_ident.conf" "$NEW_DATA/pg_ident.conf"
+unlink "$NEW_DATA/.tw-upgrade-incomplete"
+
 printf '\n%s\n' 'postgres-upgrade: upgrade complete'
 printf '%s\n' "postgres-upgrade: old cluster retained at $OLD_DATA"
 printf '%s\n' "postgres-upgrade: new cluster is at $NEW_DATA"
 printf '%s\n' "postgres-upgrade: logs are in $UPGRADE_WORKDIR"
-printf '%s\n' 'postgres-upgrade: start PostgreSQL 19, then run analyze_new_cluster.sh from the pg_upgrade working directory'
+printf '%s\n' 'postgres-upgrade: start PostgreSQL 19, then run vacuumdb --all --analyze-in-stages'
 printf '%s\n' 'postgres-upgrade: do not run delete_old_cluster.sh until rollback is no longer required'

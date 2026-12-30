@@ -87,13 +87,19 @@ there is no separate URL for it.
 
 ### PostgreSQL major-version upgrades
 
-Changing `postgres.image` from PostgreSQL 18 to 19 is not a data migration.
-For a bundled PostgreSQL instance, stop all ThinkWatch writers, keep the old
-StatefulSet/PVC, create an empty target PVC, and run the shared offline
-`pg_upgrade` procedure in [`deploy/postgres-upgrade/README.md`](../../postgres-upgrade/README.md).
-The example Kubernetes Job mounts both PVCs and uses the same migration image
-as Docker Compose. Do not reuse the old PVC or rely on `helm upgrade` to
-convert the data directory.
+New bundled installs use PostgreSQL 19. With `postgres.image` left empty,
+`helm upgrade` reads the live StatefulSet and keeps its image. For offline
+rendering, pin `postgres.image` to the installed image (e.g. `postgres:18-alpine`)
+or use `--dry-run=server` for a cluster-aware preview. If reinstalling over a
+retained PG18 PVC, explicitly pin 18 too. External databases are unaffected.
+
+To switch versions, follow the [offline pg_upgrade procedure](../../postgres-upgrade/README.md).
+After validation, set **both** `postgres.image: postgres:19-alpine` and
+`postgres.existingClaim: <new-pvc>` in your persistent values file. The
+original claim template is unchanged. Keep the new claim configured on all
+future upgrades; dropping it would point back to the old database and is
+rejected on live upgrades. On upgrades and migrated PVCs, an init container
+checks the data directory before the database can start.
 
 ### Several replicas starting together
 
