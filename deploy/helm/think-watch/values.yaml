@@ -76,7 +76,9 @@ metrics:
 
 postgres:
   bundled: true
-  image: postgres:18-alpine
+  # New installs use PostgreSQL 19. Existing PG18 PVCs must set this to
+  # postgres:18-alpine until deploy/postgres-upgrade/ has produced a PG19 PVC.
+  image: postgres:19-alpine
   user: thinkwatch
   database: think_watch
   # Used only when bundled=false; e.g. postgres://user:pass@host:5432/db.

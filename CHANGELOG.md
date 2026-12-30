@@ -11,6 +11,12 @@ target.
 
 ## [Unreleased]
 
+### Changed
+
+- New bundled Docker Compose and Helm installs now default to PostgreSQL 19;
+  existing PostgreSQL 18 deployments must stay pinned to 18 until the
+  documented offline `pg_upgrade` migration completes.
+
 ## [4.11.9] — 2026-12-28
 
 ### Added

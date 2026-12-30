@@ -1,5 +1,9 @@
 # PostgreSQL 18 → 19 migration
 
+New Docker Compose and Helm installs use PostgreSQL 19. Existing deployments
+must keep using PostgreSQL 18 until this procedure has completed; a major
+version image change alone cannot migrate a data directory.
+
 ThinkWatch uses one offline `pg_upgrade` procedure for Docker Compose and
 Kubernetes. It requires a maintenance window, an empty PostgreSQL 19 data
 directory, and an image containing both PostgreSQL 18 and 19 binaries.

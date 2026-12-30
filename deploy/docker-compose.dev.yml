@@ -6,7 +6,10 @@ name: thinkwatch-dev
 
 services:
   postgres:
-    image: postgres:18-alpine
+    # New dev databases use PostgreSQL 19. Pin POSTGRES_IMAGE to
+    # postgres:18-alpine while an existing data-dev/postgres directory still
+    # contains a PostgreSQL 18 cluster; migrate it before switching.
+    image: ${POSTGRES_IMAGE:-postgres:19-alpine}
     # Docker's default /dev/shm of 64MB is too small for parallel
     # workers + auto-ANALYZE under the integration suite (one
     # ephemeral DB per test, dozens of concurrent stat targets).
@@ -143,6 +146,8 @@ services:
         condition: service_healthy
 
   zitadel_db:
+    # Zitadel has its own database and is not part of the ThinkWatch
+    # PostgreSQL 18 → 19 migration.
     image: postgres:18-alpine
     command:
       - postgres
