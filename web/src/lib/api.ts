@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import type { ZodType } from 'zod';
 import type { BrowserSessionInfo } from './crypto-store';
 
@@ -417,7 +418,7 @@ export class ApiError extends Error {
  */
 export function describeApiError(
   err: unknown,
-  t: (key: string, fallback?: { defaultValue?: string }) => string,
+  t: TFunction,
 ): string {
   if (err instanceof ApiError) {
     if (err.type) {

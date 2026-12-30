@@ -11,7 +11,7 @@ name = "think-watch-server"
 path = "src/main.rs"
 
 [dependencies]
-mimalloc = { version = "0.1.52", features = ["no_thp"] }
+mimalloc = { version = "3.7.3", features = ["no_thp"] }
 libc = "0.2.192"
 tw-breaker = { workspace = true }
 think-watch-common = { workspace = true }
