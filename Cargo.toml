@@ -109,9 +109,9 @@ rustls-platform-verifier = "0.7.1"
 # Crypto-critical crates are pinned with `=` so a silent minor-release
 # change (e.g. a JWT lib's validation-default flip) can't sneak in via
 # `cargo update`. Bumps are deliberate and reviewed.
-jsonwebtoken = { version = "=11.1.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "=12.0.0", features = ["rust_crypto"] }
 argon2 = "=0.6.0"
-openidconnect = { version = "4.1.0", features = ["reqwest"] }
+openidconnect = { version = "4.1.1", features = ["reqwest"] }
 totp-rs = { version = "6", default-features = false, features = ["std", "gen_secret", "otpauth"] }
 data-encoding = "2.12.0"
 
@@ -120,9 +120,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 # HTTP client (upstream proxy)
-reqwest = { version = "0.13.5", features = ["stream", "json", "rustls"] }
+reqwest = { version = "0.13.6", features = ["stream", "json", "rustls"] }
 hyper = { version = "1.13.1", features = ["full"] }
-hyper-util = "0.1.22"
+hyper-util = "0.1.23"
 http-body-util = "0.1.5"
 bytes = "1.12.2"
 
@@ -131,7 +131,7 @@ futures = "0.3.34"
 tokio-stream = "0.1.19"
 async-stream = "0.3.6"
 
-sha2 = "=0.11.0"
+sha2 = "=0.11.3"
 sha1 = "=0.11.0"
 hmac = "=0.13.0"
 p256 = { version = "=0.14.0", features = ["ecdsa"] }
@@ -163,7 +163,7 @@ utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 # Credentials from explicit access_key/secret_key values (as opposed to the
 # default credential chain). This does NOT embed credentials in the binary —
 # they are loaded at runtime from encrypted configuration.
-aws-sigv4 = "1.7.2"
+aws-sigv4 = "1.8.0"
 aws-credential-types = { version = "1.4.0", features = ["hardcoded-credentials"] }
 
 # Utils

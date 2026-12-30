@@ -15,9 +15,8 @@ target.
 
 ### Changed
 
-- Updated Rust and web dependencies to the latest compatible versions, including the `jsonwebtoken` 12 API migration and the Node 26 web build image.
-- Refreshed dependency lockfiles and adapted i18next types without moving TypeScript to an unsupported major version.
-
+- Updated the authentication stack to `jsonwebtoken` 12 and `openidconnect` 4.1.1. The Rust lockfile now resolves `rsa` to 0.10.0.
+- Refreshed the HTTP client and memory allocator, upgraded the console to i18next 27 and react-i18next 18, and switched the web build image to Node 26.
 
 ## [4.12.0] — 2026-12-30
 
