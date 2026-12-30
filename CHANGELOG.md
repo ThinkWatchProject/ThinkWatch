@@ -11,12 +11,35 @@ target.
 
 ## [Unreleased]
 
+## [4.12.0] — 2026-12-30
+
 ### Changed
 
-- New bundled Compose and Helm databases default to PostgreSQL 19. `make deploy`,
-  `make infra` and live Helm upgrades retain existing PostgreSQL 18 clusters.
-  Direct Compose and offline Helm users must pin the installed major version.
-  See `deploy/postgres-upgrade/` for an opt-in offline migration and PVC cutover.
+- Fresh Docker Compose and Helm installs use PostgreSQL 19, including the separate development Zitadel database. External databases are unchanged.
+- `make deploy` and `make infra` select the image for each data directory before replacing containers. Live Helm upgrades retain the installed image. No automatic major-version migration runs during application updates.
+
+### Upgrade
+
+- Existing PostgreSQL 18 deployments can remain on 18. If bypassing Make, pin `POSTGRES_IMAGE=postgres:18-alpine` (and `ZITADEL_POSTGRES_IMAGE` independently for dev). Offline Helm renderers must set `postgres.image` to the installed version.
+- To move to 19, follow the [offline migration guide](https://github.com/ThinkWatchProject/ThinkWatch/blob/v4.12.0/deploy/postgres-upgrade/README.md). The migration preserves database authentication rules. For Kubernetes use the corrected Alpine Job and set `postgres.existingClaim` to the validated new PVC along with `postgres.image`. Keep the old volume for rollback before new writes.
+
+## [4.11.10] — 2026-12-29
+
+### Added
+
+- Added a guarded PostgreSQL 18 → 19 `pg_upgrade` workflow for Docker and Kubernetes. The migration uses a dedicated upgrade image/Job, requires the old database to be stopped, preserves the PostgreSQL 18 data directory, and never performs an implicit in-place upgrade during a normal image update.
+
+### Fixed
+
+- Allowed ClickHouse mutations and optimized concurrency settings to avoid unnecessary contention in the background maintenance path.
+
+### Changed
+
+- Refreshed Rust, npm, Docker base-image, GitHub Actions, pnpm, and Zitadel dependencies, including the corrected exact ECDSA lock entry.
+
+### Upgrade
+
+- PostgreSQL 18 data directories are not upgraded automatically. Operators who need PostgreSQL 19 must follow the documented `pg_upgrade` procedure in `deploy/postgres-upgrade/` for Docker or Kubernetes before switching the application to the PostgreSQL 19 data directory.
 
 ## [4.11.9] — 2026-12-28
 
