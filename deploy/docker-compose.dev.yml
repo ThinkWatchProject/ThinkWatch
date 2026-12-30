@@ -6,10 +6,9 @@ name: thinkwatch-dev
 
 services:
   postgres:
-    # New dev databases use PostgreSQL 19. Pin POSTGRES_IMAGE to
-    # postgres:18-alpine while an existing data-dev/postgres directory still
-    # contains a PostgreSQL 18 cluster; migrate it before switching.
+    # deploy/compose.sh selects PG18 for pre-existing clusters.
     image: ${POSTGRES_IMAGE:-postgres:19-alpine}
+    entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     # Docker's default /dev/shm of 64MB is too small for parallel
     # workers + auto-ANALYZE under the integration suite (one
     # ephemeral DB per test, dozens of concurrent stat targets).
@@ -63,8 +62,10 @@ services:
       - "5432:5432"
     volumes:
       - ./data-dev/postgres:/var/lib/postgresql
+      - ./postgres-upgrade/compose-entrypoint.sh:/tw-postgres.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-thinkwatch}"]
+      start_period: 45s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DB_USER:-thinkwatch} -d ${DB_NAME:-think_watch}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -146,9 +147,9 @@ services:
         condition: service_healthy
 
   zitadel_db:
-    # Zitadel has its own database and is not part of the ThinkWatch
-    # PostgreSQL 18 → 19 migration.
-    image: postgres:18-alpine
+    # Independent cluster: never inherit the ThinkWatch database version.
+    image: ${ZITADEL_POSTGRES_IMAGE:-postgres:19-alpine}
+    entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     command:
       - postgres
       - -c
@@ -165,8 +166,10 @@ services:
       POSTGRES_DB: zitadel
     volumes:
       - ./data-dev/zitadel_db:/var/lib/postgresql
+      - ./postgres-upgrade/compose-entrypoint.sh:/tw-postgres.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      start_period: 45s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d zitadel"]
       interval: 5s
       timeout: 3s
       retries: 10

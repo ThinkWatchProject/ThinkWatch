@@ -1,5 +1,5 @@
 ## Production Docker Compose
-## Usage: docker compose -f deploy/docker-compose.yml up -d
+## Usage: make deploy (selects the image for the mounted cluster)
 ##
 ## Required: create .env.production with real secrets before deploying.
 
@@ -108,10 +108,9 @@ services:
     restart: unless-stopped
 
   postgres:
-    # New installs use PostgreSQL 19. Existing PostgreSQL 18 data must stay
-    # pinned with POSTGRES_IMAGE=postgres:18-alpine until the offline
-    # deploy/postgres-upgrade/ procedure has completed.
+    # deploy/compose.sh selects PG18 for pre-existing clusters.
     image: ${POSTGRES_IMAGE:-postgres:19-alpine}
+    entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     # Docker's default /dev/shm is 64MB. Production runs with
     # shared_buffers=512MB and parallel workers, both of which spill
     # into shm — the default is undersized and crashes show up as
@@ -180,8 +179,10 @@ services:
       POSTGRES_DB: ${DB_NAME:-think_watch}
     volumes:
       - ./data/postgres:/var/lib/postgresql
+      - ./postgres-upgrade/compose-entrypoint.sh:/tw-postgres.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-thinkwatch}"]
+      start_period: 45s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DB_USER:-thinkwatch} -d ${DB_NAME:-think_watch}"]
       interval: 5s
       timeout: 5s
       retries: 5

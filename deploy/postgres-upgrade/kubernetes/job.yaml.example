@@ -12,18 +12,22 @@ spec:
     spec:
       restartPolicy: Never
       securityContext:
-        runAsUser: 999
-        runAsGroup: 999
-        fsGroup: 999
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
       containers:
         - name: postgres-upgrade
           image: ghcr.io/thinkwatchproject/postgres-upgrade:18-to-19
           imagePullPolicy: IfNotPresent
+          # Kubernetes fsGroup can add group write bits to PGDATA. PostgreSQL
+          # rejects that mode; restore owner-only access before pg_upgrade.
+          command: ["/bin/sh", "-ec"]
+          args: ['chmod 0700 "$OLD_DATA" && exec /usr/local/bin/postgres-upgrade']
           env:
             - name: OLD_DATA
-              value: /data/pg18
+              value: /data/pg18/pgdata
             - name: NEW_DATA
-              value: /data/pg19
+              value: /data/pg19/pgdata
             - name: PGUSER
               value: thinkwatch
             # Set these to the old cluster's locale/encoding if they are not

@@ -1,4 +1,24 @@
 {{- if .Values.postgres.bundled -}}
+{{- $live := lookup "apps/v1" "StatefulSet" .Release.Namespace (include "tw.postgres.name" .) -}}
+{{- $image := .Values.postgres.image -}}
+{{- $claim := default "" .Values.postgres.existingClaim -}}
+{{- $volume := ternary "migrated-data" "data" (ne $claim "") -}}
+{{- if $live -}}
+  {{- range $live.spec.template.spec.containers -}}
+    {{- if and (eq .name "postgres") (not $image) -}}
+      {{- $image = .image -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $live.spec.template.spec.volumes -}}
+    {{- if and (eq .name "migrated-data") (not $claim) -}}
+      {{- fail "Keep postgres.existingClaim set to the migrated PVC; refusing to revert to the original volume" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (or $live .Release.IsUpgrade) (not $image) -}}
+  {{- fail "Cannot determine the installed PostgreSQL image; set postgres.image explicitly or use --dry-run=server" -}}
+{{- end -}}
+{{- $image = default "postgres:19-alpine" $image -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -40,9 +60,33 @@ spec:
     spec:
       securityContext:
         fsGroup: 999
+      {{- if $claim }}
+      # Leave volumeClaimTemplates unchanged (immutable on upgrade).
+      volumes:
+        - name: migrated-data
+          persistentVolumeClaim:
+            claimName: {{ $claim | quote }}
+      {{- end }}
+      {{- if or $claim $live .Release.IsUpgrade }}
+      initContainers:
+        - name: check-postgres-data
+          image: {{ $image | quote }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              dir=/mnt/pgdata
+              if [ -e "$dir/.tw-upgrade-incomplete" ] || [ ! -s "$dir/global/pg_control" ] || [ "$(cat "$dir/PG_VERSION")" != "$PG_MAJOR" ]; then
+                echo 'Missing or incompatible PostgreSQL cluster. Check the PVC and postgres.image before starting.' >&2
+                exit 1
+              fi
+          volumeMounts:
+            - name: {{ $volume }}
+              mountPath: /mnt
+              readOnly: true
+      {{- end }}
       containers:
         - name: postgres
-          image: {{ .Values.postgres.image | quote }}
+          image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
           args:
             - postgres
@@ -96,16 +140,16 @@ spec:
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           volumeMounts:
-            - name: data
+            - name: {{ $volume }}
               mountPath: /var/lib/postgresql/data
           readinessProbe:
             exec:
-              command: ['pg_isready', '-U', '{{ .Values.postgres.user }}']
+              command: ['pg_isready', '-h', '127.0.0.1', '-U', '{{ .Values.postgres.user }}', '-d', '{{ .Values.postgres.database }}']
             initialDelaySeconds: 5
             periodSeconds: 5
           livenessProbe:
             exec:
-              command: ['pg_isready', '-U', '{{ .Values.postgres.user }}']
+              command: ['pg_isready', '-h', '127.0.0.1', '-U', '{{ .Values.postgres.user }}', '-d', '{{ .Values.postgres.database }}']
             initialDelaySeconds: 30
             periodSeconds: 15
           resources:
