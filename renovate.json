@@ -48,6 +48,15 @@
 
   "packageRules": [
     {
+      "description": "pg_upgrade needs the old PostgreSQL 18 binaries alongside 19. Keep minor and digest updates for the source stage.",
+      "matchManagers": ["dockerfile"],
+      "matchFileNames": ["deploy/postgres-upgrade/Dockerfile"],
+      "matchPackageNames": ["postgres"],
+      "matchCurrentValue": "18-alpine",
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
       "description": "The thinkwatch-core crates are pinned to a core release tag by hand, together with the code that follows the new core. Renovate leaves them alone.",
       "matchManagers": ["cargo"],
       "matchDepNames": ["tw-bedrock", "tw-breaker", "tw-dialect", "tw-guard"],

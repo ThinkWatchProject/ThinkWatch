@@ -6,16 +6,10 @@
 # `pnpm install` and `pnpm build` under QEMU: the build alone took 260s
 # against 23s natively, and when Node crashed there with SIGILL the step
 # never exited — the CI job sat idle until GitHub's six-hour limit.
-FROM --platform=$BUILDPLATFORM node:26.15.0-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine AS builder
 
-# Pin pnpm to a known-good 12.x, matching `packageManager` in
-# web/package.json. The workspace YAML's `allowBuilds` field requires
-# pnpm 11+ (see web/pnpm-workspace.yaml top comment). Pinning the build
-# avoids `latest` flipping under us on a future image bake and producing
-# a non-reproducible dist/. pnpm 12 is a native binary: Corepack fetches
-# the `pnpm` wrapper, whose first run downloads the musl build from the
-# npm registry and checks it against npm's signature before running it.
-RUN corepack enable && corepack prepare pnpm@12.31.0 --activate
+# Node 26 no longer bundles Corepack. Match web/package.json and CI.
+RUN npm install --global pnpm@12.31.0
 
 WORKDIR /app
 # pnpm-workspace.yaml carries the install-script allowlist (see its
