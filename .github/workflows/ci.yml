@@ -80,7 +80,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest
 
@@ -142,7 +142,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       clickhouse:
-        image: clickhouse/clickhouse-server:26.8-alpine@sha256:d78383d3a9a8daa8330c1becc1d975298deb32e5d3ad02a638380e450476c540
+        image: clickhouse/clickhouse-server:26.8-alpine@sha256:fafcca516bcb58be40b57d948e80b0e2cffa8d0dad3b8e1caa08043dc19ff5aa
         env:
           CLICKHOUSE_USER: default
           CLICKHOUSE_PASSWORD: chtest
@@ -189,7 +189,7 @@ jobs:
         with:
           # See the `rust` job.
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest
 
@@ -198,6 +198,18 @@ jobs:
 
       - name: Integration tests
         run: cargo nextest run -p think-watch-test-support --run-ignored only --profile ci
+
+  # Keep the required branch-protection check stable across PostgreSQL versions.
+  rust-check:
+    name: Rust Check & Test
+    needs: [rust, integration]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both PostgreSQL matrices to pass
+        run: |
+          test "${{ needs.rust.result }}" = success
+          test "${{ needs.integration.result }}" = success
 
   frontend:
     name: Frontend Build
@@ -214,7 +226,7 @@ jobs:
           version: 12.31.0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26.15.1
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
@@ -282,7 +294,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set image prefix
-        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Docker meta
         id: meta
@@ -336,7 +348,7 @@ jobs:
       packages: write
     steps:
       - name: Set image prefix
-        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -372,9 +384,11 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         run: |
           IMAGE="${IMAGE_PREFIX}/think-watch-server"
-          docker buildx imagetools create \
-            -t "${IMAGE}:${{ github.sha }}" \
-            $(printf "${IMAGE}@sha256:%s " *)
+          refs=()
+          for digest in *; do
+            refs+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create -t "${IMAGE}:${{ github.sha }}" "${refs[@]}"
 
   # ---------------------------------------------------------------------------
   # Docker Web: static files are arch-independent. Dockerfile.web builds them
@@ -398,7 +412,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set image prefix
-        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
