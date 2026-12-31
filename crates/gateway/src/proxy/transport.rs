@@ -45,6 +45,31 @@ pub fn client() -> reqwest::Client {
         .expect("reqwest client builder cannot fail on stable inputs")
 }
 
+fn chatgpt_builder() -> reqwest::ClientBuilder {
+    client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(15))
+        .http2_keep_alive_while_idle(true)
+}
+
+pub fn chatgpt_proxy_client(
+    proxy: &str,
+    config: &tw_config::Config,
+) -> Result<reqwest::Client, GatewayError> {
+    let provider = tw_config::Provider {
+        proxy: proxy.into(),
+        ..Default::default()
+    };
+    tw_gateway::with_provider_proxy(chatgpt_builder(), config, &provider)
+        .map_err(|_| GatewayError::ProviderError("The ChatGPT proxy is unavailable".into()))?
+        .build()
+        .map_err(transport_error)
+}
+
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .dns_resolver(think_watch_common::validation::safe_dns_resolver())
@@ -142,7 +167,11 @@ pub(super) const PERSISTENT_TIMEOUT: Duration = Duration::from_secs(24 * 3600 + 
 impl Upstream {
     pub fn new(base_url: &str, headers: Vec<(String, String)>, shape: Shape, label: &str) -> Self {
         Self {
-            client: client(),
+            client: if matches!(&shape, Shape::Chatgpt(_)) {
+                chatgpt_builder().build().expect("static client settings")
+            } else {
+                client()
+            },
             direct_client: None,
             base_url: base_url.trim_end_matches('/').to_string(),
             headers,
@@ -536,9 +565,16 @@ impl Upstream {
                 request = request.timeout(PERSISTENT_TIMEOUT);
             }
             for (name, value) in &ctx.client_headers {
-                if tw_gateway::egress::takes_from_client(&hop, name.as_str()) {
+                if name.as_str() != tw_gateway::turn_state::HEADER
+                    && tw_gateway::egress::takes_from_client(&hop, name.as_str())
+                {
                     request = request.header(name, value);
                 }
+            }
+            if let Some(t) = &ctx.turn
+                && let Some(value) = t.resume(account.provider_id(), &headers, &ctx.client_headers)
+            {
+                request = request.header(tw_gateway::turn_state::HEADER, value);
             }
             for (name, value) in headers.into_iter().chain(identity) {
                 request = request.header(name, value);
@@ -570,7 +606,7 @@ impl Upstream {
                 Err(error) => Err(transport_error(error)),
             }
         };
-        let headers = account.headers(&self.client, None).await?;
+        let mut headers = account.headers(&self.client, None).await?;
         let sent_at = std::time::Instant::now();
         let mut response = send(headers.clone()).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -579,8 +615,17 @@ impl Upstream {
                 .await?;
             if fresh != headers {
                 drop(response);
-                response = send(fresh).await?;
+                headers = fresh;
+                response = send(headers.clone()).await?;
             }
+        }
+        response = tw_gateway::inflate::inflated(response);
+        if let Some(t) = &ctx.turn {
+            response = t.observe(account.provider_id(), &headers, response).await;
+        } else {
+            response
+                .headers_mut()
+                .remove(tw_gateway::turn_state::HEADER);
         }
         // Quota headers are also useful on throttled responses.
         let exhausted = account

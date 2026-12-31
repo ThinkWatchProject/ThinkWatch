@@ -196,6 +196,10 @@ pub struct QuotaReading {
 }
 
 impl Account {
+    pub(crate) fn provider_id(&self) -> Uuid {
+        self.provider_id
+    }
+
     /// One latest reading per account. Slow cache writes never block streaming
     /// or create an unbounded queue of requests.
     pub fn subscribe_quota(&self) -> tokio::sync::watch::Receiver<Option<QuotaReading>> {

@@ -206,13 +206,26 @@ pub(crate) fn build_upstream(
         redis: state.redis.clone(),
         id,
     });
+    let outbound = |proxy: &str| {
+        if m.provider_type == chatgpt_account::PROVIDER_TYPE {
+            let config = tw_config::Config {
+                proxies: egress.core_proxies(),
+                ..Default::default()
+            };
+            return think_watch_gateway::proxy::transport::chatgpt_proxy_client(proxy, &config)
+                .map_err(|_| {
+                    think_watch_common::errors::AppError::BadRequest("Invalid ChatGPT proxy".into())
+                });
+        }
+        egress.client(proxy)
+    };
     if let Some(proxy) = m.options.proxy.as_deref() {
-        upstream.client = egress.client(proxy)?;
+        upstream.client = outbound(proxy)?;
     }
     if m.options.on_proxy_fail == tw_config::OnProxyFail::Direct
         && m.options.proxy.as_deref() != Some(tw_config::DIRECT)
     {
-        upstream.direct_client = Some(egress.client(tw_config::DIRECT)?);
+        upstream.direct_client = Some(outbound(tw_config::DIRECT)?);
     }
     upstream.oauth = m.oauth.clone();
     upstream.forward_client_identity = m.options.forward_client_identity;
