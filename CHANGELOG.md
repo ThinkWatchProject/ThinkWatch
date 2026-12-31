@@ -11,6 +11,18 @@ target.
 
 ## [Unreleased]
 
+## [4.13.0] — 2027-01-01
+
+### Added
+
+- The ChatGPT gateway can continue a Codex HTTP turn across replicas. It accepts a turn only from the original caller, session, model and account. Existing encrypted-history routing constraints take priority.
+- Claude Code can resume a turn after returning a complete batch of tool results, including parallel calls. The upstream turn header stays private to the gateway.
+
+### Changed
+
+- Adopted ThinkWatch Core 0.107.0 and aligned ChatGPT response decompression and HTTP/2 keep-alives with Core, including proxied connections.
+- Turn bindings are encrypted in Redis and expire after ten minutes. If Redis is unavailable or the gateway has already sent a stream heartbeat, requests can proceed without a turn hint. No database migration is needed.
+
 ## [4.12.1] — 2026-12-30
 
 ### Changed
