@@ -2074,6 +2074,37 @@ async fn run_inner(
             .as_ref()
             .map(|h| super::sealed::Pin::First(h.provider_id)),
     };
+    let mut route_pin = pin;
+    if routes.iter().any(|r| r.upstream.is_chatgpt())
+        && let (Some(uid), Some(session)) = (identity.user_id.as_deref(), affinity_scope.as_deref())
+    {
+        let principal = serde_json::to_string(&(
+            uid,
+            identity
+                .api_key_lineage_id
+                .as_ref()
+                .or(identity.api_key_id.as_ref()),
+        ))
+        .expect("string tuple");
+        if let Some(turn) = tw_gateway::turn_state::Turn::new(
+            surface.dialect,
+            &principal,
+            session,
+            &headers,
+            &outbound_body,
+        ) {
+            let context = super::turn::Context::prepare(&state, turn).await;
+            if route_pin.is_none()
+                && let Some(provider) = context.provider()
+                && routes
+                    .iter()
+                    .any(|r| r.provider_id == provider && r.upstream.is_chatgpt())
+            {
+                route_pin = Some(super::sealed::Pin::First(provider));
+            }
+            call_ctx.turn = Some(context);
+        }
+    }
     let collect_persistent = persistent && !background && !is_stream;
     let mut outbound_body = outbound_body;
     let mut outbound_raw = Some(outbound_raw);
@@ -2159,7 +2190,7 @@ async fn run_inner(
             &mapped_model,
             identity.user_id.as_deref(),
             affinity_scope.as_deref(),
-            pin,
+            route_pin,
             rule_prefer_providers,
             rule_exclude_providers,
         )
@@ -2218,6 +2249,17 @@ async fn run_inner(
             && super::response_resources::standard(entry))
         .then(|| super::responses_ws::Steering::new(&state, &guards, caller.clone()));
         call_ctx.steering = steering.as_ref().map(|s| s.channel.clone());
+        let reply = call_ctx
+            .turn
+            .as_ref()
+            .filter(|_| {
+                is_stream
+                    && !background
+                    && arrived.is_some()
+                    && surface.dialect == Dialect::Responses
+                    && entry.upstream.is_chatgpt()
+            })
+            .map(|t| t.reply.clone());
         let hide_usage = outbound.hides_usage();
         // Started on the stream's first poll — see `build_chat_pump` for
         // why it must not be awaited here — and again for each retry.
@@ -2240,9 +2282,12 @@ async fn run_inner(
                     redis.clone(),
                     model.clone(),
                 );
-                Box::pin(
-                    async move { send(&entry, &outbound, &call_ctx, &db, &redis, &model).await },
-                )
+                Box::pin(async move {
+                    if let Some(t) = &call_ctx.turn {
+                        t.reply.record(None);
+                    }
+                    send(&entry, &outbound, &call_ctx, &db, &redis, &model).await
+                })
             })
         };
 
@@ -2271,6 +2316,9 @@ async fn run_inner(
             client_sse,
             in_flight_guard,
         );
+        if let Some(reply) = reply {
+            response = reply.attach(response).await;
+        }
         if let Some(steering) = steering {
             response.extensions_mut().insert(steering);
         }
@@ -2306,7 +2354,7 @@ async fn run_inner(
         &mapped_model,
         identity.user_id.as_deref(),
         affinity_scope.as_deref(),
-        pin,
+        route_pin,
         rule_prefer_providers,
         rule_exclude_providers,
     )
@@ -2381,6 +2429,12 @@ async fn run_inner(
     );
 
     let mut response = json_response(result);
+    if surface.dialect == Dialect::Responses
+        && entry.upstream.is_chatgpt()
+        && let Some(turn) = &call_ctx.turn
+    {
+        turn.reply.apply(response.headers_mut());
+    }
     response
         .headers_mut()
         .insert("X-Cache", HeaderValue::from_static("MISS"));

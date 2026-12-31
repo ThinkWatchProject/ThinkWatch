@@ -90,6 +90,11 @@ jobs:
       - name: Test
         run: cargo nextest run --workspace --lib --bins --tests
 
+      - name: Check encrypted ChatGPT turn bindings across replicas
+        env:
+          THINKWATCH_TEST_REDIS_URL: redis://127.0.0.1:6379/2
+        run: cargo nextest run -p think-watch-gateway --lib --run-ignored only replicas_share_only_encrypted_scoped_turns
+
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
