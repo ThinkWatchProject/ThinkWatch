@@ -11,6 +11,18 @@ target.
 
 ## [Unreleased]
 
+## [4.14.0] — 2027-01-01
+
+### Added
+
+- Codex can retrieve native instructions and tool definitions through the gateway. When an upstream only lists model IDs, compatible GPT Responses routes can use the public OpenAI Codex profile for the client version.
+- Added single-model lookups at `GET /v1/models/{id}` and `GET /v1beta/models/{id}`. These use the same key permissions and alias visibility as the model list.
+
+### Changed
+
+- Adopted ThinkWatch Core 0.108.0. The gateway now uses agent-specific metadata for context limits, output limits, image support and reasoning levels. Shared aliases advertise capabilities available across their authorized routes.
+- Bundled offline model definitions and added periodic refreshes from public sources on GitHub and models.dev. Existing manual overrides and explicit upstream opt-outs take priority. No database migration is required.
+
 ## [4.13.0] — 2027-01-01
 
 ### Added
@@ -3294,7 +3306,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.14.0...HEAD
+[4.14.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.13.0...v4.14.0
 [4.11.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...v4.11.1
 [4.11.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...v4.11.0
 [4.10.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.9.0...v4.10.0
