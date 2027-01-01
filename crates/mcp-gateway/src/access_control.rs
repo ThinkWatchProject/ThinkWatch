@@ -88,6 +88,7 @@ mod tests {
         let pats = vec!["mysql__query".into()];
         assert!(is_tool_allowed(Some(&pats), "mysql__query"));
         assert!(!is_tool_allowed(Some(&pats), "mysql__execute"));
+        assert!(!is_tool_allowed(Some(&pats), "other__query"));
     }
 
     #[test]

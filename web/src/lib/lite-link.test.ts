@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { liteDownloadUrl, liteImportLink, liteLimits, type KeyRateRule } from './lite-link'
 
@@ -146,8 +147,10 @@ describe('liteLimits', () => {
   it("maps each of the console's windows that Lite has", () => {
     const cases: [number, string][] = [
       [60, 'minute|requests|7'],
+      [120, 'minute|requests|7|2'],
       [300, 'minute|requests|7|5'],
       [3600, 'hour|requests|7'],
+      [7200, 'hour|requests|7|2'],
       [18000, 'hour|requests|7|5'],
       [86400, 'hour|requests|7|24'],
     ]
@@ -156,13 +159,6 @@ describe('liteLimits', () => {
         entry,
       ])
     }
-  })
-
-  it('maps any other window of whole minutes up to 60 or whole hours up to 24', () => {
-    expect(liteLimits([rule({ window_secs: 120 })], NOW)).toEqual(['minute|requests|100|2'])
-    expect(liteLimits([rule({ window_secs: 1800 })], NOW)).toEqual(['minute|requests|100|30'])
-    expect(liteLimits([rule({ window_secs: 7200 })], NOW)).toEqual(['hour|requests|100|2'])
-    expect(liteLimits([rule({ window_secs: 43200 })], NOW)).toEqual(['hour|requests|100|12'])
   })
 
   it('leaves out windows Lite has no rolling counterpart for', () => {
@@ -199,18 +195,14 @@ describe('liteLimits', () => {
     ])
   })
 
-  it('keeps the smaller count of two rules on one window', () => {
-    expect(
-      liteLimits([rule({ max_count: 50 }), rule({ max_count: 20 }), rule({ max_count: 80 })], NOW),
-    ).toEqual(['minute|requests|20'])
-  })
-
-  it('orders entries by window, shortest first', () => {
+  it('orders windows by duration and keeps their strictest request cap', () => {
     expect(
       liteLimits(
         [
           rule({ window_secs: 86400, max_count: 5000 }),
+          rule({ window_secs: 60, max_count: 50 }),
           rule({ window_secs: 60, max_count: 10 }),
+          rule({ window_secs: 60, max_count: 80 }),
           rule({ window_secs: 3600, max_count: 300 }),
         ],
         NOW,

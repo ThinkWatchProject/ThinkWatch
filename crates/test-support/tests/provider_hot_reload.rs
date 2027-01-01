@@ -1,15 +1,13 @@
-//! Provider hot-reload — admin PATCHes a provider's `base_url`
-//! (or `is_active` / `config_json`) and the gateway router picks up
-//! the change without a server restart. The test pins that contract
-//! so a regression in `rebuild_gateway_router` doesn't silently
-//! continue routing to the old URL.
+//! Rebuilding the gateway router picks up changes in the provider table
+//! without restarting the server. The admin endpoint rejects loopback
+//! URLs, so these tests write the mock addresses directly.
 
 use serde_json::Value;
 use think_watch_test_support::prelude::*;
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
-async fn patch_provider_base_url_swaps_upstream_for_subsequent_requests() {
+async fn rebuilding_after_a_change_to_the_base_url_swaps_upstream_for_subsequent_requests() {
     let app = TestApp::spawn().await;
 
     // Stand up two upstreams. The first 500s (so we can detect when
@@ -18,8 +16,6 @@ async fn patch_provider_base_url_swaps_upstream_for_subsequent_requests() {
     let good = MockProvider::openai_chat_ok("hot-swap").await;
     let bad_uri = bad.uri();
     let good_uri = good.uri();
-    Box::leak(Box::new(bad));
-    Box::leak(Box::new(good));
 
     // Seed provider pointing at the bad upstream + matching key.
     let admin = fixtures::create_admin_user(&app.db).await.unwrap();
@@ -45,7 +41,7 @@ async fn patch_provider_base_url_swaps_upstream_for_subsequent_requests() {
     let gw = app.gateway_client();
     gw.set_bearer(&key.plaintext);
 
-    // Pre-PATCH — bad upstream is in play, request must fail.
+    // Before rebuilding, only the original upstream receives traffic.
     let r = gw
         .post(
             "/v1/chat/completions",
@@ -53,29 +49,10 @@ async fn patch_provider_base_url_swaps_upstream_for_subsequent_requests() {
         )
         .await
         .unwrap();
-    assert!(
-        !r.status.is_success(),
-        "expected non-2xx while bad upstream active, got {}",
-        r.status
-    );
+    r.assert_status(500);
+    assert_eq!(bad.received_requests().await.len(), 1);
+    assert!(good.received_requests().await.is_empty());
 
-    // PATCH the provider's base_url through the public admin path.
-    // Admin login + signed mutating request — same path the web UI
-    // takes.
-    let con = app.console_client();
-    con.post(
-        "/api/auth/login",
-        json!({"email": admin.user.email, "password": admin.plaintext_password}),
-    )
-    .await
-    .unwrap()
-    .assert_ok();
-
-    // The admin handler runs `validate_url` which blocks loopback.
-    // Bypass it by writing the new URL directly + manually calling
-    // rebuild — same end state as the production path. (A future
-    // test running against a non-loopback wiremock could hit the
-    // PATCH endpoint instead.)
     sqlx::query("UPDATE providers SET base_url = $1 WHERE id = $2")
         .bind(&good_uri)
         .bind(provider.id)
@@ -93,6 +70,8 @@ async fn patch_provider_base_url_swaps_upstream_for_subsequent_requests() {
         .await
         .unwrap();
     r.assert_ok();
+    assert_eq!(bad.received_requests().await.len(), 1);
+    assert_eq!(good.received_requests().await.len(), 1);
     let body: Value = r.json().unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "hello world");
 }
@@ -103,7 +82,6 @@ async fn deactivating_provider_removes_route_immediately() {
     let app = TestApp::spawn().await;
     let upstream = MockProvider::openai_chat_ok("deactivate-me").await;
     let upstream_uri = upstream.uri();
-    Box::leak(Box::new(upstream));
 
     let admin = fixtures::create_admin_user(&app.db).await.unwrap();
     let provider =
@@ -158,10 +136,6 @@ async fn deactivating_provider_removes_route_immediately() {
         )
         .await
         .unwrap();
-    assert!(
-        !r.status.is_success(),
-        "deactivated provider should drop out of the router, got {}: {}",
-        r.status,
-        r.text()
-    );
+    r.assert_status(502);
+    assert_eq!(upstream.received_requests().await.len(), 1);
 }

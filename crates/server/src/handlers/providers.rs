@@ -216,6 +216,7 @@ pub(crate) use balance::{
     refresh_provider_status, spawn_provider_status_loop, status_revision, use_subscription_reset,
     watch_account_quota,
 };
+pub mod model_data;
 mod probe;
 pub(crate) use probe::{probe_l1, probe_l3, probe_l3_estimate};
 

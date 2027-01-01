@@ -1,42 +1,63 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+
+# Supersede stale PRs without cancelling publication on main.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  rust:
-    name: Rust Check & Test (PostgreSQL ${{ matrix.postgres.version }})
+  plan:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres:
-          - version: "18"
-            image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
-          - version: "19"
-            image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
-
-    services:
-      postgres:
-        image: ${{ matrix.postgres.image }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      tree: ${{ steps.source.outputs.tree }}
+      reuse: ${{ steps.source.outputs.reuse }}
+      migration: ${{ steps.changes.outputs.migration }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # Compare the tested merge to its base. A missing base (e.g. a
+      # multi-commit push) or manual run must exercise the migration.
+      # Chart.yaml gets a version bump on every release, unrelated to storage.
+      - id: changes
         env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: think_watch_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          migration=true
+          if [[ -n "$BASE" ]] && git diff --quiet "$BASE" HEAD -- \
+              deploy/postgres-upgrade deploy/compose.sh 'deploy/docker-compose*.yml' \
+              deploy/helm/think-watch/templates deploy/helm/think-watch/values.yaml \
+              .github/workflows/ci.yml; then
+            migration=false
+          fi
+          echo "migration=$migration" >> "$GITHUB_OUTPUT"
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/ci_reuse.py
+
+  rust:
+    needs: plan
+    if: "!cancelled() && needs.plan.outputs.reuse != 'true'"
+    name: Rust unit tests and lint
+    runs-on: ubuntu-latest
+    services:
       redis:
         image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
         ports:
@@ -47,20 +68,10 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/think_watch_test
-      REDIS_URL: redis://localhost:6379
-      JWT_SECRET: ci-test-jwt-secret-not-for-production-use-00
-      ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The default ubuntu-latest runner ships with ~14GB free, which
-      # the workspace compile + 40+ test-binary link step regularly
-      # exhausts ("rustc-LLVM ERROR: No space left on device" during
-      # test-support linking). Drop preinstalled toolchains we don't
-      # use to reclaim ~30GB before cargo touches the disk.
+      # Leave room for the workspace build on GitHub-hosted runners.
       - name: Reclaim runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -73,13 +84,13 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Install Core WebAssembly build tools
         run: sudo apt-get update && sudo apt-get install -y clang llvm
-      # Save only on pushes (dev, main). A PR can read its own caches, its
+      # Save only on trusted branches (dev, main). A PR can read its own caches, its
       # base branch's and the default branch's, never another PR's, so a cache
       # saved on a PR serves only a later push to that same PR, while taking as
       # much of the repository's 10 GB cache quota as dev's and evicting it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest
@@ -88,7 +99,7 @@ jobs:
       # as a strict superset, so a separate check pass would just
       # rebuild the same artifacts twice.
       - name: Test
-        run: cargo nextest run --workspace --lib --bins --tests
+        run: cargo nextest run --workspace --exclude think-watch-test-support --lib --bins --tests
 
       - name: Check encrypted ChatGPT turn bindings across replicas
         env:
@@ -98,30 +109,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
+      - name: CI reuse and image selection
+        run: python3 -B .github/ci_reuse_test.py
+
       - name: Format check
         run: cargo fmt --all -- --check
 
-  # The ~260 tests in crates/test-support/tests/ are `#[ignore]`d so the
-  # unit job (and a plain `cargo test`) skips them: each one boots the
-  # whole server against its own Postgres database, Redis logical DB and,
-  # when it asks for one, ClickHouse database. A separate job so a red
-  # check says which suite broke.
+  # Link the integration binaries once and run the entire package on PostgreSQL 19.
   integration:
-    name: Integration Tests (PostgreSQL ${{ matrix.postgres.version }})
+    needs: plan
+    if: "!cancelled() && needs.plan.outputs.reuse != 'true'"
+    name: Integration Tests (PostgreSQL 19)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres:
-          - version: "18"
-            image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
-          - version: "19"
-            image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
-
     services:
       postgres:
-        image: ${{ matrix.postgres.image }}
+        image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -193,30 +196,35 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # See the `rust` job.
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest
 
-      - name: Build tests
-        run: cargo nextest run -p think-watch-test-support --run-ignored only --no-run
+      # Successful full runs record the tested tree even when migration CI is skipped.
+      - name: Integration tests · ${{ needs.plan.outputs.tree }}
+        run: cargo nextest run -p think-watch-test-support --run-ignored all --profile ci
 
-      - name: Integration tests
-        run: cargo nextest run -p think-watch-test-support --run-ignored only --profile ci
-
-  # Keep the required branch-protection check stable across PostgreSQL versions.
+  # Keep the required branch-protection check stable.
   rust-check:
     name: Rust Check & Test
-    needs: [rust, integration]
+    needs: [plan, rust, integration]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require both PostgreSQL matrices to pass
+      - name: Require unit and PostgreSQL 19 tests or verified PR results
         run: |
+          test "${{ needs.plan.result }}" = success
+          if [ "${{ needs.plan.outputs.reuse }}" = true ]; then
+            test "${{ needs.rust.result }}/${{ needs.integration.result }}" = skipped/skipped
+            exit 0
+          fi
           test "${{ needs.rust.result }}" = success
           test "${{ needs.integration.result }}" = success
 
   frontend:
+    needs: plan
+    if: "!cancelled() && needs.plan.outputs.reuse != 'true'"
     name: Frontend Build
     runs-on: ubuntu-latest
     defaults:
@@ -238,9 +246,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: i18n parity
-        run: pnpm check:i18n
-
       # Added once the tree was clean. It had never been gated, and 127
       # findings — 90 of them errors — had accumulated behind that: a check
       # nobody runs only moves one direction.
@@ -250,17 +255,17 @@ jobs:
       - name: Test
         run: pnpm test
 
-      # `pnpm build` runs `tsc -b && vite build`. `tsc -b` (project
+      # `pnpm build` runs i18n parity, then `tsc -b && vite build`. `tsc -b` (project
       # references) is stricter than `tsc --noEmit` — it catches
       # unused imports (TS6133) that --noEmit silently accepts — so
       # we rely on the build step for type checking.
       - name: Build
         run: pnpm build
 
-  # Build the offline PostgreSQL migration image on every PR. It is not
-  # published by this workflow; this catches broken multi-stage image changes
-  # before an operator needs the image during a maintenance window.
+  # PostgreSQL 18 is only a source for the offline migration.
   postgres-upgrade-image:
+    needs: plan
+    if: "!cancelled() && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.migration != 'false'"
     name: PostgreSQL upgrade image
     runs-on: ubuntu-latest
     steps:
@@ -274,11 +279,60 @@ jobs:
           push: false
           load: true
           tags: thinkwatch-pg-upgrade:test
-      - name: Exercise Compose selection, pg_upgrade, and Zitadel
+      - name: Exercise old-volume refusal, pg_upgrade, and Zitadel
         run: deploy/postgres-upgrade/test.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
-      - name: Verify bundled and external Helm database selection
+      - name: Verify Helm upgrade safeguards
         run: deploy/postgres-upgrade/test-helm.sh
+
+  # Main owns the SHA tag. Use the exact same per-arch digests as a successful
+  # concurrent release. A missing tag, failed release or rerun uses native builds.
+  images:
+    runs-on: ubuntu-latest
+    needs: [plan, rust-check, frontend]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.rust-check.result == 'success' &&
+      (needs.frontend.result == 'success' ||
+       (needs.plan.outputs.reuse == 'true' && needs.frontend.result == 'skipped'))
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    outputs:
+      published: ${{ steps.tag.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: release
+        if: github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/release_images.py
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.release.outputs.ready == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: tag
+        if: steps.release.outputs.ready == 'true'
+        env:
+          SERVER_AMD64: ${{ steps.release.outputs.server_amd64 }}
+          SERVER_ARM64: ${{ steps.release.outputs.server_arm64 }}
+          WEB_AMD64: ${{ steps.release.outputs.web_amd64 }}
+          WEB_ARM64: ${{ steps.release.outputs.web_arm64 }}
+        run: |
+          set -eu
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          tag() {
+            local image="ghcr.io/$owner/think-watch-$1"
+            docker buildx imagetools create -t "$image:$GITHUB_SHA" "$image@sha256:$2" "$image@sha256:$3"
+          }
+          tag server "$SERVER_AMD64" "$SERVER_ARM64"
+          tag web "$WEB_AMD64" "$WEB_ARM64"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # Docker Server: build each arch natively in parallel, then merge manifest
@@ -286,8 +340,8 @@ jobs:
   docker-server-build:
     name: Server Build (${{ matrix.platform }})
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    needs: [rust, integration, frontend]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: images
+    if: "!cancelled() && needs.images.result == 'success' && needs.images.outputs.published != 'true'"
     permissions:
       contents: read
       packages: write
@@ -347,7 +401,7 @@ jobs:
     name: Server Merge Manifest
     runs-on: ubuntu-latest
     needs: docker-server-build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: "!cancelled() && needs.docker-server-build.result == 'success'"
     permissions:
       contents: read
       packages: write
@@ -403,8 +457,8 @@ jobs:
   docker-web:
     name: Web Build & Push
     runs-on: ubuntu-latest
-    needs: [rust, integration, frontend]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: images
+    if: "!cancelled() && needs.images.result == 'success' && needs.images.outputs.published != 'true'"
     # A healthy run takes minutes. With no limit, a hung build holds the
     # runner for GitHub's six-hour maximum — which is what happened when
     # Node crashed under QEMU in the old per-arch build and the step never

@@ -87,19 +87,20 @@ there is no separate URL for it.
 
 ### PostgreSQL major-version upgrades
 
-New bundled installs use PostgreSQL 19. With `postgres.image` left empty,
-`helm upgrade` reads the live StatefulSet and keeps its image. For offline
-rendering, pin `postgres.image` to the installed image (e.g. `postgres:18-alpine`)
-or use `--dry-run=server` for a cluster-aware preview. If reinstalling over a
-retained PG18 PVC, explicitly pin 18 too. External databases are unaffected.
+ThinkWatch supports PostgreSQL 19 only, including external databases.
+The bundled image defaults to `postgres:19-alpine`. Live upgrades retain
+an existing 19 image unless you override it. Keep a 19 tag when
+using a mirror or pinning a patch release. The chart checks the image
+and mounted data before starting PostgreSQL. Only fresh installations
+may initialize an empty volume.
 
-To switch versions, follow the [offline pg_upgrade procedure](../../postgres-upgrade/README.md).
-After validation, set **both** `postgres.image: postgres:19-alpine` and
-`postgres.existingClaim: <new-pvc>` in your persistent values file. The
-original claim template is unchanged. Keep the new claim configured on all
-future upgrades; dropping it would point back to the old database and is
-rejected on live upgrades. On upgrades and migrated PVCs, an init container
-checks the data directory before the database can start.
+Before upgrading an older installation, follow the
+[offline pg_upgrade procedure](../../postgres-upgrade/README.md).
+After validation, set `postgres.existingClaim: <new-pvc>` in your
+persistent values file and remove any old image override. The original
+claim template stays unchanged. Keep the migrated claim on future
+upgrades to avoid reverting to the original volume. Upgrade external
+databases separately.
 
 ### Several replicas starting together
 

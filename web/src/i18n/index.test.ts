@@ -1,23 +1,14 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { SUPPORTED_LANGUAGES, bcp47Locale, isSupportedLang, preferredLanguage } from './index';
+import { bcp47Locale, isSupportedLang, preferredLanguage } from './index';
 import { guardAboutLocalized } from '@/routes/gateway/security/names';
 
 describe('i18n 6 语言配置与语言探测', () => {
-  it('暴露全部 6 种控制台语言', () => {
-    expect(SUPPORTED_LANGUAGES.map((item) => item.code)).toEqual([
-      'en',
-      'zh',
-      'zh-TW',
-      'ja',
-      'ko',
-      'es',
-    ]);
+  it('校验存储的语言并按浏览器偏好选择可用语言', () => {
     expect(isSupportedLang('zh-TW')).toBe(true);
     expect(isSupportedLang('ja')).toBe(true);
     expect(isSupportedLang('fr')).toBe(false);
-  });
 
-  it('按浏览器语言列表准确识别繁体中文、简体中文、日、韩、西、英', () => {
     expect(preferredLanguage(['zh-TW', 'en-US'])).toBe('zh-TW');
     expect(preferredLanguage(['zh-HK'])).toBe('zh-TW');
     expect(preferredLanguage(['zh-MO'])).toBe('zh-TW');

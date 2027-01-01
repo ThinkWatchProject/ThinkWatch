@@ -1,16 +1,15 @@
 # PostgreSQL 18 → 19 migration
 
-New bundled installations use PostgreSQL 19. **No migration is required to
-upgrade the application.** `make deploy` and `make infra` inspect each mounted
-cluster before Compose replaces any service. They select 18 for existing PG18
-data, 19 for PG19 or empty directories, and stop on ambiguous or incomplete
-data. Use `deploy/compose.sh prod …` or `deploy/compose.sh dev …` for individual
-Compose commands. Raw `docker compose up` cannot select an image dynamically:
-set `POSTGRES_IMAGE=postgres:18-alpine` (and `ZITADEL_POSTGRES_IMAGE` separately
-if needed) for old volumes or the startup guard refuses the mismatch.
+ThinkWatch supports PostgreSQL 19 only. Migrate any 18 cluster before
+deploying the new application. `make deploy` and `make infra` check the
+mounted volumes before Compose replaces services. They stop on older,
+ambiguous or incomplete data. The bundled database also checks the image
+and volume on startup. Remove any old `POSTGRES_IMAGE` or
+`ZITADEL_POSTGRES_IMAGE` override before starting PostgreSQL 19.
 
 [Helm upgrades](../helm/think-watch/README.md#postgresql-major-version-upgrades)
-keep the live PostgreSQL image. External databases are not modified.
+require a verified PostgreSQL 19 volume. For an external database, use
+your provider's migration tools before updating ThinkWatch.
 
 ThinkWatch uses one offline `pg_upgrade` procedure for Docker Compose and
 Kubernetes. It requires a maintenance window, an empty PostgreSQL 19 data
@@ -114,7 +113,7 @@ reuse the old PVC as the target PVC.
 ## Rollback
 
 Before PostgreSQL 19 receives application writes, stop the PG19 instance and
-point ThinkWatch back to PG18. Once PG19 has accepted writes, do not switch
+restore the previous application release and its PostgreSQL 18 deployment configuration with the original volume. Once PG19 has accepted writes, do not switch
 back blindly: freeze writes and reconcile the data first.
 
 Run `delete_old_cluster.sh` only after the rollback window and backup

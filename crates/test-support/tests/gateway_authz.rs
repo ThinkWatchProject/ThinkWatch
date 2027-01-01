@@ -109,11 +109,11 @@ async fn chat(gw: &TestClient, model: &str) -> TestResponse {
 }
 
 fn assert_refused(resp: &TestResponse, what: &str) {
-    assert!(
-        !resp.status.is_success(),
-        "{what} must be refused, got {}: {}",
-        resp.status,
-        resp.text()
+    let body: Value = resp.json().unwrap();
+    assert_eq!(resp.status.as_u16(), 400, "{what}: {body}");
+    assert_eq!(
+        body["error"]["type"], "invalid_request_error",
+        "{what}: {body}"
     );
 }
 
@@ -334,7 +334,7 @@ async fn an_action_wildcard_grants_gateway_use() {
 #[tokio::test]
 async fn key_allow_list_still_narrows_a_developer() {
     let app = TestApp::spawn().await;
-    let _upstream = two_models(&app).await;
+    let upstream = two_models(&app).await;
     let user = bare_user(&app).await;
     fixtures::assign_role_global(&app.db, user.user.id, "developer")
         .await
@@ -342,7 +342,11 @@ async fn key_allow_list_still_narrows_a_developer() {
     let gw = gateway_for(&app, user.user.id, Some(&[MODEL_A])).await;
 
     chat(&gw, MODEL_A).await.assert_ok();
-    assert_refused(&chat(&gw, MODEL_B).await, "model-b outside the key list");
+    let denied = chat(&gw, MODEL_B).await;
+    assert_refused(&denied, "model-b outside the key list");
+    let calls = upstream.received_requests().await;
+    assert_eq!(calls.len(), 1, "denied model reached the provider");
+    assert_eq!(calls[0].body_json::<Value>().unwrap()["model"], MODEL_A);
 }
 
 #[ignore = "integration test — run via `make test-it`"]
