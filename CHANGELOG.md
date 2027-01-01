@@ -11,6 +11,19 @@ target.
 
 ## [Unreleased]
 
+## [4.15.0] — 2027-01-01
+
+### Added
+
+- Open **Providers → Model data** to see what each vendor catalog supplies, how many models are available and when each source was checked. The page includes LiteLLM pricing and the Dubias reference set. Readers can inspect the data. Refreshing it also requires provider update permission.
+- Copy numeric challenges into separate conversations, then paste one to three replies to compare their behavior against the local reference set. The three closest matches show relative similarity, not proof of model identity. Analysis does not call an inference provider or send replies to the reference publisher.
+- Thanks to [Ikaleio and the Dubias contributors](https://github.com/Ikaleio/dubias) for the public data and methodology. ThinkWatch implements its own scoring in Rust.
+
+### Changed
+
+- Updated to ThinkWatch Core 0.109.0. The gateway checks public model data at startup and every six hours. A failed update retains the previous data and retries after 30 minutes. No schema migration is required.
+- Streamlined CI to reuse verified builds and run integration tests on PostgreSQL 19.
+
 ## [4.14.0] — 2027-01-01
 
 ### Added
@@ -3306,7 +3319,8 @@ unreleased builds should: stop the gateway, run `db/schema.sql`
 against PostgreSQL, restart against this tag. The schema is
 idempotent end-to-end, so the apply is safe to repeat.
 
-[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.14.0...HEAD
+[Unreleased]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.15.0...HEAD
+[4.15.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.14.0...v4.15.0
 [4.14.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.13.0...v4.14.0
 [4.11.1]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.11.0...v4.11.1
 [4.11.0]: https://github.com/ThinkWatchProject/ThinkWatch/compare/v4.10.0...v4.11.0
