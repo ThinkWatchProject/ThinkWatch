@@ -76,14 +76,13 @@ metrics:
 
 postgres:
   bundled: true
-  # Empty: postgres:19-alpine on install; keep the live image on upgrade.
-  # Offline renderers must pin this explicitly for an existing PG18 release.
+  # Defaults to postgres:19-alpine. Keep an existing 19 pin on live upgrades.
   image: ""
   # Optional validated migration PVC (PGDATA in pgdata/). Keep this in values.
   existingClaim: ""
   user: thinkwatch
   database: think_watch
-  # Used only when bundled=false; e.g. postgres://user:pass@host:5432/db.
+  # External PostgreSQL 19 when bundled=false; e.g. postgres://user:pass@host:5432/db.
   # Postgres itself or a pooler in session mode, never transaction mode
   # (see README.md, "PostgreSQL behind a connection pooler").
   externalUrl: ""

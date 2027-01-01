@@ -61,7 +61,7 @@ pub use generate::{
     proxy_anthropic_messages, proxy_chat_completion, proxy_gemini, proxy_responses,
 };
 pub use identity::limits_for_ai_gateway;
-pub use model_discovery::{ModelDiscovery, spawn_pricing_refresh};
+pub use model_discovery::{ModelDiscovery, model_data, refresh_model_data, spawn_pricing_refresh};
 pub use models::{get_model_handler, list_codex_models_handler, list_models_handler};
 pub use response_resources::{delete_file, upload_file};
 pub use responses_ws::proxy_responses_ws;

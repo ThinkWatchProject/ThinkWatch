@@ -42,6 +42,7 @@ import { chatgptPlanLabel, type Provider, type ProviderStatusSummary } from './p
 import { CreateProviderDialog } from './provider-dialogs';
 import { EditProviderDialog } from './provider-dialogs';
 import { ProviderProbeDialog } from './provider-probe-dialog';
+import { ModelDataPanel } from './model-data';
 import { ProviderProxies } from './provider-proxies';
 
 const liveStatusKey = ['admin', 'providers', 'status-summary', 'live'] as const;
@@ -526,7 +527,7 @@ export function ProvidersPage() {
               <Plus className="h-4 w-4" />
               {t('providers.addProvider')}
             </Button>
-          ) : hasPermission('settings:write') ? (
+          ) : tab === 'proxies' && hasPermission('settings:write') ? (
             <Button onClick={() => setCreateProxyOpen(true)}>
               <Plus className="h-4 w-4" />
               {t('providers.proxies.add')}
@@ -537,7 +538,13 @@ export function ProvidersPage() {
       <TabsList>
         <TabsTrigger value="providers">{t('providers.title')}</TabsTrigger>
         <TabsTrigger value="proxies">{t('providers.outboundProxy')}</TabsTrigger>
+        {hasPermission('providers:read') && !demoMode && (
+          <TabsTrigger value="model-data">{t('modelData.title')}</TabsTrigger>
+        )}
       </TabsList>
+      <TabsContent value="model-data" className="min-h-0 overflow-auto">
+        {tab === 'model-data' && hasPermission('providers:read') && !demoMode && <ModelDataPanel />}
+      </TabsContent>
       <TabsContent value="providers" className="data-[state=active]:flex flex-col min-h-0">
         {providerPanel}
       </TabsContent>

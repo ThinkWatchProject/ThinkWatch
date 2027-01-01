@@ -8,14 +8,11 @@
 use think_watch_test_support::prelude::*;
 
 /// Boots the stack, seeds an OpenAI mock + an active key, and
-/// returns `(api_key_plaintext, user_id)`. Reused across the suite.
-async fn seed_runtime(app: &TestApp) -> (String, uuid::Uuid) {
+/// returns the key, user ID and mock to keep alive until the test ends.
+async fn seed_runtime(app: &TestApp) -> (String, uuid::Uuid, MockProvider) {
     let user = fixtures::create_random_user(&app.db).await.unwrap();
     let mock = MockProvider::openai_chat_ok("gpt-test").await;
     let uri = mock.uri();
-    // Leak the mock so wiremock keeps serving for the lifetime of
-    // the test. wiremock shuts down on Drop; the leak is per-test.
-    Box::leak(Box::new(mock));
 
     let provider =
         fixtures::create_provider(&app.db, &unique_name("limit-prov"), "openai", &uri, None)
@@ -36,14 +33,14 @@ async fn seed_runtime(app: &TestApp) -> (String, uuid::Uuid) {
     )
     .await
     .unwrap();
-    (key.plaintext, user.user.id)
+    (key.plaintext, user.user.id, mock)
 }
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
 async fn user_rate_limit_caps_requests_per_minute() {
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
 
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 60, 2)
         .await
@@ -53,30 +50,14 @@ async fn user_rate_limit_caps_requests_per_minute() {
     gw.set_bearer(&api_key);
 
     for _ in 0..2 {
-        let r = gw
-            .post(
-                "/v1/chat/completions",
-                json!({
-                    "model": "gpt-test",
-                    "messages": [{"role": "user", "content": "x"}]
-                }),
-            )
+        gw.post("/v1/chat/completions", chat())
             .await
-            .unwrap();
-        r.assert_ok();
+            .unwrap()
+            .assert_ok();
     }
-    let r = gw
-        .post(
-            "/v1/chat/completions",
-            json!({"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !r.status.is_success(),
-        "third request should be rate-limited, got {}",
-        r.status
-    );
+    let r = gw.post("/v1/chat/completions", chat()).await.unwrap();
+    r.assert_status(429);
+    assert!((1..=60).contains(&retry_after(&r)));
 }
 
 #[ignore = "integration test — run via `make test-it`"]
@@ -91,7 +72,7 @@ async fn user_budget_cap_increments_redis_counter_post_flight() {
     // this test pins the INCR-on-success contract that drives the
     // counter that the pre-call peek reads.
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
 
     fixtures::create_budget_cap(&app.db, "user", user_id, "daily", 1_000)
         .await
@@ -154,7 +135,7 @@ async fn user_budget_cap_pre_call_rejects_when_already_exhausted() {
     use think_watch_common::limits::budget;
 
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
 
     // Small cap, then seed Redis well past it. Daily period so the
     // key TTL doesn't expire during the test.
@@ -246,90 +227,6 @@ async fn rate_limit_window_validation_rejects_off_grid_seconds() {
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
-async fn api_key_scope_rate_limit_isolates_from_other_keys() {
-    // Per-key rate-limit rules MUST fire on the gateway hot path —
-    // schema supports `subject_kind='api_key_lineage'` and the auth
-    // middleware loads the key lineage's rules through
-    // `compute_key_surface_constraints`. Two keys for the same user: one
-    // carries a max_count=1 rule keyed on its lineage_id, the other
-    // carries nothing. Each key must behave independently.
-    let app = TestApp::spawn().await;
-    let (key_a_plain, user_id) = seed_runtime(&app).await;
-
-    // Locate key_a's lineage_id (created by `seed_runtime`).
-    let key_a_lineage: uuid::Uuid =
-        sqlx::query_scalar::<_, uuid::Uuid>("SELECT lineage_id FROM api_keys WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-
-    // Mint a second key for the same user, no rule attached.
-    let key_b = fixtures::create_api_key(
-        &app.db,
-        user_id,
-        &unique_name("free-key"),
-        &["ai_gateway"],
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    fixtures::create_rate_limit_rule(
-        &app.db,
-        "api_key_lineage",
-        key_a_lineage,
-        "ai_gateway",
-        "requests",
-        60,
-        1,
-    )
-    .await
-    .unwrap();
-
-    let gw = app.gateway_client();
-    gw.set_bearer(&key_a_plain);
-    gw.post(
-        "/v1/chat/completions",
-        json!({"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]}),
-    )
-    .await
-    .unwrap()
-    .assert_ok();
-    let r = gw
-        .post(
-            "/v1/chat/completions",
-            json!({"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !r.status.is_success(),
-        "key_a's max_count=1 api_key-scope rule must fire on the second call, got {}",
-        r.status
-    );
-
-    // key_b shares the user_id but has no api_key-scope rule.
-    gw.set_bearer(&key_b.plaintext);
-    gw.post(
-        "/v1/chat/completions",
-        json!({"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]}),
-    )
-    .await
-    .unwrap()
-    .assert_ok();
-    gw.post(
-        "/v1/chat/completions",
-        json!({"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]}),
-    )
-    .await
-    .unwrap()
-    .assert_ok();
-}
-
-#[ignore = "integration test — run via `make test-it`"]
-#[tokio::test]
 async fn api_key_rate_limit_survives_rotation_via_lineage_id() {
     // The whole point of `subject_kind = 'api_key_lineage'`: a rule
     // attached to the key's lineage must keep biting after rotation
@@ -344,7 +241,6 @@ async fn api_key_rate_limit_survives_rotation_via_lineage_id() {
 
     let mock = MockProvider::openai_chat_ok("gpt-test").await;
     let uri = mock.uri();
-    Box::leak(Box::new(mock));
     let provider =
         fixtures::create_provider(&app.db, &unique_name("rot-prov"), "openai", &uri, None)
             .await
@@ -438,11 +334,8 @@ async fn api_key_rate_limit_survives_rotation_via_lineage_id() {
         )
         .await
         .unwrap();
-    assert!(
-        !r.status.is_success(),
-        "gen-2 must inherit gen-1's exhausted lineage counter; got {}",
-        r.status
-    );
+    r.assert_status(429);
+    assert_eq!(mock.received_requests().await.len(), 1);
 }
 
 // ----------------------------------------------------------------------------
@@ -489,7 +382,7 @@ async fn a_token_limit_refuses_once_the_window_is_used_up() {
     // lets the first request through (nothing was used yet), records all
     // of what it used even though that overshoots, and refuses the next.
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "tokens", 60, 5)
         .await
         .unwrap();
@@ -523,7 +416,7 @@ async fn a_token_limit_refuses_once_the_window_is_used_up() {
 #[tokio::test]
 async fn every_request_limit_applies_when_there_are_several() {
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 60, 2)
         .await
         .unwrap();
@@ -561,7 +454,7 @@ async fn second_key(app: &TestApp, user_id: Uuid) -> fixtures::SeededApiKey {
 #[tokio::test]
 async fn a_keys_limits_count_on_the_key_not_on_its_owner() {
     let app = TestApp::spawn().await;
-    let (_, user_id) = seed_runtime(&app).await;
+    let (unlimited, user_id, _mock) = seed_runtime(&app).await;
     let key_a = second_key(&app, user_id).await;
     let key_b = second_key(&app, user_id).await;
     for key in [&key_a, &key_b] {
@@ -595,6 +488,16 @@ async fn a_keys_limits_count_on_the_key_not_on_its_owner() {
     let r = gw.post("/v1/chat/completions", chat()).await.unwrap();
     assert_eq!(r.status.as_u16(), 429, "body={}", r.text());
 
+    // The owner's original key has no rule. It can exceed A's and B's limit
+    // even after both keys have exhausted their own windows.
+    gw.set_bearer(&unlimited);
+    for _ in 0..2 {
+        gw.post("/v1/chat/completions", chat())
+            .await
+            .unwrap()
+            .assert_ok();
+    }
+
     // The console reads the counter the gateway writes.
     assert_eq!(usage(&con, "api_key", key_a.row.id).await.0, vec![1]);
     assert_eq!(usage(&con, "api_key", key_b.row.id).await.0, vec![1]);
@@ -606,7 +509,7 @@ async fn a_key_limit_does_not_lift_its_owners() {
     // The owner may make one request a minute; the key's own limit of
     // five does not raise that.
     let app = TestApp::spawn().await;
-    let (_, user_id) = seed_runtime(&app).await;
+    let (_, user_id, _mock) = seed_runtime(&app).await;
     let key = second_key(&app, user_id).await;
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 60, 1)
         .await
@@ -637,7 +540,7 @@ async fn a_key_limit_does_not_lift_its_owners() {
 #[tokio::test]
 async fn a_key_budget_counts_on_the_key() {
     let app = TestApp::spawn().await;
-    let (_, user_id) = seed_runtime(&app).await;
+    let (_, user_id, _mock) = seed_runtime(&app).await;
     let key = second_key(&app, user_id).await;
     fixtures::create_budget_cap(
         &app.db,
@@ -670,7 +573,7 @@ async fn a_request_refused_by_a_budget_charges_no_request_limit() {
     use think_watch_common::limits::budget;
 
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 60, 2)
         .await
         .unwrap();
@@ -708,7 +611,7 @@ async fn a_request_refused_by_a_budget_charges_no_request_limit() {
 #[tokio::test]
 async fn a_request_refused_by_a_token_limit_charges_no_request_limit() {
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     let requests =
         fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 60, 5)
             .await
@@ -748,7 +651,7 @@ async fn a_request_refused_by_a_token_limit_charges_no_request_limit() {
 #[tokio::test]
 async fn a_rate_limit_says_when_its_window_frees() {
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     fixtures::create_rate_limit_rule(&app.db, "user", user_id, "ai_gateway", "requests", 300, 1)
         .await
         .unwrap();
@@ -779,7 +682,7 @@ async fn a_spent_budget_says_when_its_period_ends_and_not_to_retry() {
     use think_watch_common::limits::budget;
 
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     fixtures::create_budget_cap(&app.db, "user", user_id, "monthly", 100)
         .await
         .unwrap();
@@ -1046,7 +949,7 @@ async fn v1_usage_of_a_key_with_limits_answers_for_the_key_alone() {
     // used as well. The answer is the key's limits on the key's counters
     // and the key's own usage, nothing of the owner's.
     let app = TestApp::spawn().await;
-    let (other_key, user_id) = seed_runtime(&app).await;
+    let (other_key, user_id, _mock) = seed_runtime(&app).await;
     let key = fixtures::create_api_key(
         &app.db,
         user_id,
@@ -1155,7 +1058,7 @@ async fn v1_usage_of_a_key_without_limits_answers_for_its_owner() {
     // answer with them, counted over everything the owner does, and with
     // the owner's usage over both keys.
     let app = TestApp::spawn().await;
-    let (key_a, user_id) = seed_runtime(&app).await;
+    let (key_a, user_id, _mock) = seed_runtime(&app).await;
     let key_b = second_key(&app, user_id).await;
     role_with_constraints(
         &app,
@@ -1234,7 +1137,7 @@ async fn v1_usage_of_a_key_without_limits_answers_for_its_owner() {
 #[tokio::test]
 async fn v1_usage_with_no_limits_anywhere_answers_for_the_owner() {
     let app = TestApp::spawn().await;
-    let (api_key, user_id) = seed_runtime(&app).await;
+    let (api_key, user_id, _mock) = seed_runtime(&app).await;
     let other = second_key(&app, user_id).await;
 
     // Anthropic's SDKs send the key in x-api-key.
@@ -1280,7 +1183,7 @@ async fn v1_usage_with_no_limits_anywhere_answers_for_the_owner() {
 #[tokio::test]
 async fn v1_usage_refuses_a_key_a_model_request_refuses() {
     let app = TestApp::spawn().await;
-    let (_, user_id) = seed_runtime(&app).await;
+    let (_, user_id, _mock) = seed_runtime(&app).await;
     let expired = fixtures::create_api_key(
         &app.db,
         user_id,
@@ -1327,7 +1230,7 @@ async fn v1_usage_refuses_a_key_a_model_request_refuses() {
 #[tokio::test]
 async fn calling_v1_usage_moves_no_counter() {
     let app = TestApp::spawn().await;
-    let (_, user_id) = seed_runtime(&app).await;
+    let (_, user_id, _mock) = seed_runtime(&app).await;
     let key = second_key(&app, user_id).await;
     let lineage = key.row.lineage_id;
     for (metric, max) in [("requests", 2), ("tokens", 1_000_000)] {
@@ -1414,7 +1317,7 @@ async fn v1_usage_counts_the_tokens_of_an_answer_from_the_cache() {
     // key, without one, for the owner. An answer from the response cache
     // counts as a request and its tokens on both.
     let app = TestApp::spawn().await;
-    let (other_key, user_id) = seed_runtime(&app).await;
+    let (other_key, user_id, _mock) = seed_runtime(&app).await;
     let key = second_key(&app, user_id).await;
     fixtures::create_rate_limit_rule(
         &app.db,

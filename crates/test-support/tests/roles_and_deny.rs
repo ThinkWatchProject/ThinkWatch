@@ -381,11 +381,7 @@ async fn reset_role_restores_seeded_policy() {
         .post_empty(&format!("/api/admin/roles/{custom_id}/reset"))
         .await
         .unwrap();
-    assert!(
-        !resp.status.is_success(),
-        "reset on a custom role must fail, got {}",
-        resp.status
-    );
+    resp.assert_status(400);
 
     // 2. Mutate the seeded `viewer` role and reset — final state
     //    matches the original seed.

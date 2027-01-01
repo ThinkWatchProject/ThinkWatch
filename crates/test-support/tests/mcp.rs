@@ -249,11 +249,7 @@ async fn mcp_servers_reject_duplicate_namespace_prefix() {
         )
         .await
         .unwrap();
-    assert!(
-        !dup.status.is_success(),
-        "duplicate namespace_prefix must be rejected, got {}",
-        dup.status
-    );
+    dup.assert_status(409);
 }
 
 #[ignore = "integration test — run via `make test-it`"]

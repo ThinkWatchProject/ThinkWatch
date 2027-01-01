@@ -425,11 +425,7 @@ async fn team_scoped_role_grants_no_gateway_model_access() {
         .post("/v1/chat/completions", call(GW_MODEL_B))
         .await
         .unwrap();
-    assert!(
-        !denied.status.is_success(),
-        "model-b must stay refused: team-scoped grants carry no gateway access: {}",
-        denied.text()
-    );
+    denied.assert_status(400);
     gw.post("/v1/chat/completions", call(GW_MODEL_A))
         .await
         .unwrap()
@@ -608,12 +604,7 @@ async fn a_role_granted_at_team_scope_neither_grants_nor_limits() {
         .post("/v1/chat/completions", call(GW_MODEL_A))
         .await
         .unwrap();
-    assert!(
-        !refused.status.is_success() && refused.status.as_u16() != 429,
-        "model-a is not granted by a team-scoped role: {} {}",
-        refused.status,
-        refused.text()
-    );
+    refused.assert_status(400);
     for _ in 0..3 {
         gw.post("/v1/chat/completions", call(GW_MODEL_B))
             .await

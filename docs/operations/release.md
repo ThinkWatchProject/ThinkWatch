@@ -116,9 +116,18 @@ gh pr create --base main --head release/X.Y.Z \
   --body "See CHANGELOG.md [X.Y.Z] for the full notes."
 ```
 
+A release PR always runs the full suite. On a branch push or a sync
+back to `dev`, CI may reuse a successful same-repository PR from the
+last 24 hours. It compares the Git tree checked out on the PR runner
+with the current tree. Missing evidence or conflicts trigger fresh
+checks. Run CI manually on the branch for a full check and cache refresh.
+
 Wait for CI to go green (`Rust Check & Test` + `Frontend Build`, plus
-`Integration Tests`, which runs the full `#[ignore]` suite against
-Postgres, Redis and ClickHouse service containers).
+`Integration Tests (PostgreSQL 19)`, which runs the entire integration
+suite with Redis and ClickHouse). PostgreSQL 19 is the only supported
+runtime. CI rehearses the offline 18 → 19 migration when the migration
+tools, Compose files, Helm templates or values, or the CI workflow change.
+Manual runs and missing base commits also trigger the rehearsal.
 The PR description is internal — the user-facing release notes
 live in CHANGELOG.md and are extracted into the GitHub Release
 body automatically. Don't duplicate them.
@@ -204,6 +213,12 @@ Total wall-clock: ~13 min for a typical release.
 | `:X.Y.Z` | `release.yml` (tag push) | That release, exactly |
 | `:latest` | `release.yml`, stable releases only | The newest stable release |
 | `:<commit sha>` | `ci.yml` (push to `main`) | That commit on `main`, released or not |
+
+The main push looks for a release of the same commit for 30 seconds.
+If found, one runner waits up to 30 minutes for it to succeed, then
+uses its four image digests to create the SHA tags. A missing or failed
+release, missing digests, or a rerun of main CI uses native builds.
+Publishing the release never waits for the SHA tags.
 
 **`ci.yml` must never push `:latest`.** Both workflows used to, with no
 concurrency group between them, so cutting a release raced the `main`

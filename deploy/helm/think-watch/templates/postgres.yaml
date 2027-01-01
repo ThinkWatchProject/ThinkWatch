@@ -1,12 +1,19 @@
 {{- if .Values.postgres.bundled -}}
 {{- $live := lookup "apps/v1" "StatefulSet" .Release.Namespace (include "tw.postgres.name" .) -}}
 {{- $image := .Values.postgres.image -}}
+{{- if and $image (not (regexMatch ":19([.@-]|$)" $image)) -}}
+  {{- fail "postgres.image must specify PostgreSQL 19. Migrate older clusters offline first." -}}
+{{- end -}}
 {{- $claim := default "" .Values.postgres.existingClaim -}}
 {{- $volume := ternary "migrated-data" "data" (ne $claim "") -}}
 {{- if $live -}}
   {{- range $live.spec.template.spec.containers -}}
-    {{- if and (eq .name "postgres") (not $image) -}}
-      {{- $image = .image -}}
+    {{- if eq .name "postgres" -}}
+      {{- if regexMatch ":19([.@-]|$)" .image -}}
+        {{- $image = default .image $image -}}
+      {{- else if not $claim -}}
+        {{- fail "Verify the installed PostgreSQL version and migrate older data to a separate PostgreSQL 19 PVC before upgrading" -}}
+      {{- end -}}
     {{- end -}}
   {{- end -}}
   {{- range $live.spec.template.spec.volumes -}}
@@ -14,9 +21,6 @@
       {{- fail "Keep postgres.existingClaim set to the migrated PVC; refusing to revert to the original volume" -}}
     {{- end -}}
   {{- end -}}
-{{- end -}}
-{{- if and (or $live .Release.IsUpgrade) (not $image) -}}
-  {{- fail "Cannot determine the installed PostgreSQL image; set postgres.image explicitly or use --dry-run=server" -}}
 {{- end -}}
 {{- $image = default "postgres:19-alpine" $image -}}
 apiVersion: v1
@@ -67,15 +71,19 @@ spec:
           persistentVolumeClaim:
             claimName: {{ $claim | quote }}
       {{- end }}
-      {{- if or $claim $live .Release.IsUpgrade }}
       initContainers:
         - name: check-postgres-data
           image: {{ $image | quote }}
           command: ["/bin/sh", "-ec"]
           args:
             - |
+              [ "$PG_MAJOR" = 19 ] || { echo "PostgreSQL 19 is required" >&2; exit 1; }
               dir=/mnt/pgdata
-              if [ -e "$dir/.tw-upgrade-incomplete" ] || [ ! -s "$dir/global/pg_control" ] || [ "$(cat "$dir/PG_VERSION")" != "$PG_MAJOR" ]; then
+              {{- if not (or $claim $live .Release.IsUpgrade) }}
+              # Only a fresh installation may initialize an empty data directory.
+              [ -e "$dir" ] || exit 0
+              {{- end }}
+              if [ -e "$dir/.tw-upgrade-incomplete" ] || [ ! -s "$dir/global/pg_control" ] || [ "$(cat "$dir/PG_VERSION")" != 19 ]; then
                 echo 'Missing or incompatible PostgreSQL cluster. Check the PVC and postgres.image before starting.' >&2
                 exit 1
               fi
@@ -83,7 +91,6 @@ spec:
             - name: {{ $volume }}
               mountPath: /mnt
               readOnly: true
-      {{- end }}
       containers:
         - name: postgres
           image: {{ $image | quote }}

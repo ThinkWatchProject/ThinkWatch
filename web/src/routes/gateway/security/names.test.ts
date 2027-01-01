@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { GuardDetail, SecurityRuleView } from '@/lib/security-types'
 import { kindName, loadGuardCatalog, ruleAbout, ruleName, ruleWhy, viewName } from './names'
