@@ -79,7 +79,7 @@ async fn an_anthropic_client_gets_an_anthropic_error_body() {
 #[tokio::test]
 async fn a_refusal_before_routing_is_in_the_callers_format_too() {
     let app = TestApp::spawn().await;
-    let (_upstream, key) = failing_route(&app, "err-shape-known").await;
+    let (upstream, key) = failing_route(&app, "err-shape-known").await;
     let gw = app.gateway_client();
     gw.set_bearer(&key);
 
@@ -92,17 +92,18 @@ async fn a_refusal_before_routing_is_in_the_callers_format_too() {
         )
         .await
         .unwrap();
-    assert!(!resp.status.is_success());
+    assert!(upstream.received_requests().await.is_empty());
+    resp.assert_status(502);
     let body: Value = resp.json().unwrap();
     assert_eq!(body["type"], "error", "{body}");
-    assert!(body["error"]["type"].is_string(), "{body}");
+    assert_eq!(body["error"]["type"], "api_error", "{body}");
 }
 
 #[ignore = "integration test — run via `make test-it`"]
 #[tokio::test]
 async fn a_chat_client_gets_openais_error_types() {
     let app = TestApp::spawn().await;
-    let (_upstream, key) = failing_route(&app, "err-shape-c").await;
+    let (upstream, key) = failing_route(&app, "err-shape-c").await;
     let gw = app.gateway_client();
     gw.set_bearer(&key);
 
@@ -113,6 +114,7 @@ async fn a_chat_client_gets_openais_error_types() {
         )
         .await
         .unwrap();
+    assert_eq!(upstream.received_requests().await.len(), 1);
     resp.assert_status(500);
     let body: Value = resp.json().unwrap();
     assert_eq!(body["error"]["type"], "server_error", "{body}");

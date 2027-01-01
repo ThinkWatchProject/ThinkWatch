@@ -1,27 +1,21 @@
 #!/bin/sh
-# Used both before Compose replaces a container and inside the actual container.
-# Read as container root: the host user may not be able to traverse PGDATA.
+# Check the volume before Compose replaces a container and again at startup.
 set -eu
 fail() { echo "postgres: $*; see deploy/postgres-upgrade/README.md" >&2; exit 1; }
+[ "${PG_MAJOR:-}" = 19 ] || fail 'PostgreSQL 19 is required'
+[ "$PGDATA" = /var/lib/postgresql/19/docker ] || fail "unexpected PGDATA: $PGDATA"
 cd /var/lib/postgresql
-major=
 for item in * .[!.]* ..?*; do
     [ -e "$item" ] || [ -L "$item" ] || continue
     case "$item" in
-        18|19) ;;
+        18) fail 'PostgreSQL 18 data found; migrate to a separate PostgreSQL 19 volume first' ;;
+        19) ;;
         *) fail "unexpected volume entry: $item" ;;
     esac
-    [ -z "$major" ] || fail 'multiple clusters; mount only the active volume'
-    dir=$item/docker
+    dir=19/docker
     [ ! -e "$dir/.tw-upgrade-incomplete" ] || fail "incomplete pg_upgrade in $dir"
     [ ! -L "$item" ] && [ ! -L "$dir" ] && [ -s "$dir/global/pg_control" ] &&
-        [ "$(cat "$dir/PG_VERSION")" = "$item" ] || fail "invalid or incomplete cluster in $dir"
-    major=$item
+        [ "$(cat "$dir/PG_VERSION")" = 19 ] || fail "invalid or incomplete cluster in $dir"
 done
-if [ "${1:-}" = --detect ]; then
-    echo "${major:-19}"
-    exit 0
-fi
-[ "$PGDATA" = "/var/lib/postgresql/$PG_MAJOR/docker" ] || fail "unexpected PGDATA: $PGDATA"
-[ -z "$major" ] || [ "$major" = "$PG_MAJOR" ] || fail "PG$major data with PG$PG_MAJOR image; use make deploy or make infra"
+[ "${1:-}" != --check-volume ] || exit 0
 exec docker-entrypoint.sh "$@"

@@ -108,7 +108,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    # deploy/compose.sh selects PG18 for pre-existing clusters.
+    # The entrypoint requires PostgreSQL 19 and checks the mounted cluster.
     image: ${POSTGRES_IMAGE:-postgres:19-alpine}
     entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     # Docker's default /dev/shm is 64MB. Production runs with

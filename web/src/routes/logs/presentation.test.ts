@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { logSearch } from '../analytics/statistics';
 import { parseQuery, removeFilterToken } from './query-parser';

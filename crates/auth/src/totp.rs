@@ -206,10 +206,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_accept_window_spans_the_skew() {
-        assert_eq!(ACCEPT_WINDOW_SECS, 90);
-    }
+    // A 30-second step plus one neighbouring step on each side.
+    const _: () = assert!(ACCEPT_WINDOW_SECS == 90);
 
     #[test]
     fn otpauth_uri_format() {

@@ -6,7 +6,7 @@ name: thinkwatch-dev
 
 services:
   postgres:
-    # deploy/compose.sh selects PG18 for pre-existing clusters.
+    # The entrypoint requires PostgreSQL 19 and checks the mounted cluster.
     image: ${POSTGRES_IMAGE:-postgres:19-alpine}
     entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     # Docker's default /dev/shm of 64MB is too small for parallel
@@ -147,7 +147,7 @@ services:
         condition: service_healthy
 
   zitadel_db:
-    # Independent cluster: never inherit the ThinkWatch database version.
+    # Separate PostgreSQL 19 cluster for Zitadel.
     image: ${ZITADEL_POSTGRES_IMAGE:-postgres:19-alpine}
     entrypoint: ["/bin/sh", "/tw-postgres.sh"]
     command:

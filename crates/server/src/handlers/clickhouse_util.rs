@@ -300,13 +300,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ch_available_returns_false_when_no_client() {
-        // We can't easily construct AppState in a unit test, but we verify
-        // the function signature compiles correctly. Integration tests
-        // would cover the full path.
-    }
-
-    #[test]
     fn push_time_range_defaults_to_seven_days_back_when_no_from() {
         let mut conds = Vec::new();
         let mut binds = Vec::new();

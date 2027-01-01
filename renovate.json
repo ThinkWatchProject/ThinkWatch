@@ -48,11 +48,9 @@
 
   "packageRules": [
     {
-      "description": "pg_upgrade needs the old PostgreSQL 18 binaries alongside 19. Keep minor and digest updates for the source stage.",
-      "matchManagers": ["dockerfile"],
-      "matchFileNames": ["deploy/postgres-upgrade/Dockerfile"],
+      "description": "Keep PostgreSQL 19 for ThinkWatch and retain the 18 source stage for offline pg_upgrade. Allow patch and digest updates.",
+      "matchDatasources": ["docker"],
       "matchPackageNames": ["postgres"],
-      "matchCurrentValue": "18-alpine",
       "matchUpdateTypes": ["major"],
       "enabled": false
     },

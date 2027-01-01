@@ -32,9 +32,17 @@ cleanup() {
 trap cleanup EXIT
 sql() { prod exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U thinkwatch -d think_watch -c "$1"; }
 # Simulate a previous release, including real data.
-POSTGRES_IMAGE=postgres:18-alpine prod up -d --wait --wait-timeout 90 postgres
+cat > legacy.yml <<'YAML'
+services:
+  postgres:
+    image: postgres:18-alpine
+    entrypoint: ["docker-entrypoint.sh"]
+YAML
+prod -f legacy.yml up -d --wait --wait-timeout 90 postgres
 sql 'create table marker(id int); insert into marker values (42)'
-deploy/compose.sh prod up -d --wait --wait-timeout 90 postgres
+if deploy/compose.sh prod up -d --wait --wait-timeout 90 postgres; then
+  echo 'Deployment should refuse the old cluster before replacement' >&2; exit 1
+fi
 [[ $(sql "select current_setting('server_version_num')::int / 10000, id from marker") == '18|42' ]]
 prod stop postgres
 if prod run --rm --no-deps -T postgres postgres --version; then
@@ -58,10 +66,15 @@ deploy/compose.sh prod up -d --wait --wait-timeout 90 postgres
 [[ $(prod run --rm --no-deps -T --entrypoint psql -e PGPASSWORD=fixture postgres -h postgres -U thinkwatch -d think_watch -Atc 'select id from marker') == 42 ]]
 prod down
 mv deploy/retained deploy/data-dev/postgres
-# One old dev cluster and one fresh cluster must stay independent.
-deploy/compose.sh dev config --images > images
-grep -Fx postgres:18-alpine images
-grep -Fx postgres:19-alpine images
+# Both development clusters must be checked independently.
+if deploy/compose.sh dev config --images; then
+  echo 'Development should refuse an old application cluster' >&2; exit 1
+fi
+mv deploy/data-dev/postgres deploy/data-dev/zitadel_db
+if deploy/compose.sh dev config --images; then
+  echo 'Development should refuse an old Zitadel cluster' >&2; exit 1
+fi
+mv deploy/data-dev/zitadel_db deploy/retained
 deploy/compose.sh dev up -d --wait --wait-timeout 90 zitadel_db
 [[ $(dev exec -T zitadel_db psql -U postgres -Atc 'show server_version_num') == 19* ]]
 zitadel=$(dev run --rm -d --no-deps zitadel)
@@ -69,7 +82,7 @@ for _ in {1..60}; do
   if docker exec -e ZITADEL_TLS_ENABLED=false "$zitadel" /app/zitadel ready >/dev/null 2>&1; then
     docker run --rm --network "container:$zitadel" postgres:19-alpine \
       wget -qO- --header='Host: localhost:8082' http://127.0.0.1:8080/.well-known/openid-configuration | grep -F '"issuer":"http://localhost:8082"' >/dev/null
-    echo 'PostgreSQL selection, migration, network login and Zitadel readiness passed'
+    echo 'PostgreSQL 19 guards, migration, network login and Zitadel readiness passed'
     exit 0
   fi
   sleep 2

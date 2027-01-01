@@ -146,6 +146,8 @@ impl McpCircuitBreakers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use think_watch_common::cb_registry::snapshot_cb_states;
 
     fn cfg() -> CircuitConfig {
         CircuitConfig {
@@ -155,14 +157,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn opens_after_threshold_failures() {
-        let cb = McpCircuitBreakers::with_config(cfg());
+    // Reach the cooldown boundary without sleeping or depending on scheduler timing.
+    fn ready_to_probe(name: &str) -> (McpCircuitBreakers, Uuid) {
+        let now = Arc::new(AtomicI64::new(0));
+        let clock = now.clone();
+        let cb = McpCircuitBreakers {
+            breakers: Arc::new(Breakers::with_clock(
+                cfg().policy(),
+                Arc::new(move || clock.load(Ordering::SeqCst)),
+            )),
+            known: Default::default(),
+        };
         let id = Uuid::new_v4();
-        for _ in 0..3 {
-            cb.record_failure(id, "srv-a");
+        for _ in 0..2 {
+            cb.record_failure(id, name);
+            assert!(cb.check(id, name).is_ok());
         }
-        assert!(cb.check(id, "srv-a").is_err());
+        cb.record_failure(id, name);
+        now.store(999, Ordering::SeqCst);
+        assert!(cb.check(id, name).is_err());
+        assert_eq!(snapshot_cb_states()[name], State::Open);
+        now.store(1000, Ordering::SeqCst);
+        (cb, id)
     }
 
     #[tokio::test]
@@ -174,41 +190,30 @@ mod tests {
         assert!(cb.check(id, "srv-a").is_ok());
     }
 
-    #[tokio::test]
-    async fn half_open_recovers_after_successes() {
-        let cb = McpCircuitBreakers::with_config(cfg());
-        let id = Uuid::new_v4();
-        for _ in 0..3 {
-            cb.record_failure(id, "srv-b");
+    #[test]
+    fn half_open_recovers_after_successes() {
+        let (cb, id) = ready_to_probe("srv-b");
+        for _ in 0..2 {
+            assert!(cb.check(id, "srv-b").is_ok());
+            assert_eq!(snapshot_cb_states()["srv-b"], State::HalfOpen);
+            cb.record_success(id, "srv-b");
         }
-        assert!(cb.check(id, "srv-b").is_err());
-
-        // Wait past the recovery window then probe.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(cb.check(id, "srv-b").is_ok()); // transitions to HalfOpen
-
-        cb.record_success(id, "srv-b");
-        cb.record_success(id, "srv-b"); // half_open_max = 2
-        // Should now be Closed again.
+        assert_eq!(snapshot_cb_states()["srv-b"], State::Closed);
         assert!(cb.check(id, "srv-b").is_ok());
     }
 
-    #[tokio::test]
-    async fn half_open_failure_reopens() {
-        let cb = McpCircuitBreakers::with_config(cfg());
-        let id = Uuid::new_v4();
-        for _ in 0..3 {
-            cb.record_failure(id, "srv-c");
-        }
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(cb.check(id, "srv-c").is_ok()); // HalfOpen
-        cb.record_failure(id, "srv-c"); // probe fails
-        assert!(cb.check(id, "srv-c").is_err()); // back to Open
+    #[test]
+    fn half_open_failure_reopens() {
+        let (cb, id) = ready_to_probe("srv-c");
+        assert!(cb.check(id, "srv-c").is_ok());
+        cb.record_failure(id, "srv-c");
+        assert!(cb.check(id, "srv-c").is_err());
+        assert_eq!(snapshot_cb_states()["srv-c"], State::Open);
     }
 
     /// Concurrent failures must not bump the breaker past Open multiple
     /// times — everything happens under one mutex.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn concurrent_failures_serialize() {
         let cb = McpCircuitBreakers::with_config(cfg());
         let id = Uuid::new_v4();
@@ -227,19 +232,10 @@ mod tests {
         assert!(cb.check(id, "srv-d").is_err());
     }
 
-    /// Concurrent half-open probes must not all be allowed through at once
-    /// — only the first transition wins, the rest see HalfOpen and pass too
-    /// (which is fine for the probe semantics).
-    #[tokio::test]
-    async fn concurrent_open_to_halfopen_one_winner() {
-        let cb = McpCircuitBreakers::with_config(cfg());
-        let id = Uuid::new_v4();
-        for _ in 0..3 {
-            cb.record_failure(id, "srv-e");
-        }
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        // Three concurrent checks — all should succeed (HalfOpen lets
-        // multiple probes through up to half_open_max).
+    // The threshold counts successful probes, not concurrent admissions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn concurrent_probes_can_all_enter_half_open() {
+        let (cb, id) = ready_to_probe("srv-e");
         let cb1 = cb.clone();
         let cb2 = cb.clone();
         let cb3 = cb.clone();
@@ -248,7 +244,7 @@ mod tests {
             tokio::spawn(async move { cb2.check(id, "srv-e").is_ok() }),
             tokio::spawn(async move { cb3.check(id, "srv-e").is_ok() }),
         );
-        // All three should be permitted as HalfOpen probes.
+        assert_eq!(snapshot_cb_states()["srv-e"], State::HalfOpen);
         assert!(r.0.unwrap() && r.1.unwrap() && r.2.unwrap());
     }
 
@@ -275,8 +271,6 @@ mod tests {
     /// at first-touch and never updated it.
     #[tokio::test]
     async fn rename_takes_effect_on_next_state_change() {
-        use think_watch_common::cb_registry::snapshot_cb_states;
-
         let cb = McpCircuitBreakers::with_config(cfg());
         let id = Uuid::new_v4();
         // Use uuid-derived names so we don't crosstalk with the
