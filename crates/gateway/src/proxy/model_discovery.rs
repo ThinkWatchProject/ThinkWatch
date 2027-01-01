@@ -6,7 +6,10 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
-use tw_config::{ModelSpec, ReasoningEffort, ReasoningLevel, ReportedSpec};
+#[cfg(test)]
+use tw_config::ReasoningEffort;
+use tw_config::{ModelSpec, ReasoningLevel, ReportedSpec};
+use tw_gateway::agent_catalog::reported;
 use uuid::Uuid;
 
 use super::transport::Shape;
@@ -16,6 +19,7 @@ use crate::health::{CircuitBreakerConfig, HealthTracker};
 use crate::model_mapping::ModelMapper;
 use crate::router::{ModelRouter, RouteEntry};
 use think_watch_common::resources;
+use tw_gateway::codex_stock::{self, Stock};
 
 #[derive(Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -219,8 +223,10 @@ impl ModelDiscovery {
     }
 }
 
-struct ModelMetadata {
-    reported: ReportedSpec,
+pub(super) struct ModelMetadata {
+    lite_disabled: bool,
+    pub(super) reported: ReportedSpec,
+    pub(super) hints: tw_gateway::agent_catalog::AgentHints,
     native: Option<Value>,
 }
 
@@ -326,6 +332,13 @@ async fn fetch_latest_price_book(client: &reqwest::Client) -> Result<usize, Stri
 
 /// 启动后台定期刷新 LiteLLM 价目表的任务：启动时立即拉取一次，之后定期更新直至收到停机信号。
 pub fn spawn_pricing_refresh(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let mut stopping = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tw_gateway::agent_catalog::refresh_loop(|| true) => {},
+            _ = stopping.wait_for(|&stop| stop) => {},
+        }
+    });
     let client = match reqwest::Client::builder()
         .timeout(PRICING_FETCH_TIMEOUT)
         .build()
@@ -368,11 +381,13 @@ pub fn spawn_pricing_refresh(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     });
 }
 
+#[cfg(test)]
+static TEST_PRICE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 测试辅助：串行临时替换全局价目表并在回调结束后恢复，避免并行测试互相污染。
 #[cfg(test)]
 pub(crate) fn with_test_price_book<R>(raw: &[u8], f: impl FnOnce() -> R) -> R {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TEST_PRICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = price_book();
     refresh_price_book_from_bytes(raw, "2026-12-09".into()).expect("测试价目表解析失败");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
@@ -384,7 +399,7 @@ pub(crate) fn with_test_price_book<R>(raw: &[u8], f: impl FnOnce() -> R) -> R {
 }
 
 /// 复用 Core 唯一的「手动能力覆盖 > 上游目录上报 > LiteLLM 价目表」三级解析逻辑。
-fn resolve_route_spec(
+pub(super) fn resolve_route_spec(
     manual: Option<&ModelSpec>,
     reported: Option<&ReportedSpec>,
     upstream_model: &str,
@@ -397,13 +412,7 @@ fn resolve_route_spec(
     }
     let book = price_book();
     let resolved = provider.model_spec_with_metadata(&book, upstream_model, reported);
-    ReportedSpec {
-        context_window: resolved.context_window(),
-        max_output_tokens: resolved.max_output_tokens(),
-        reasoning: resolved.reasoning(),
-        image_input: resolved.image_input(),
-        reasoning_effort: resolved.reasoning_effort.map(|s| s.value),
-    }
+    tw_gateway::agent_catalog::capabilities(upstream_model, resolved)
 }
 
 fn metadata_url(
@@ -413,7 +422,7 @@ fn metadata_url(
 ) -> (String, bool) {
     use tw_dialect::ir::Dialect;
     let query = version.map(|v| format!("client_version={v}"));
-    let path = if dialect == Dialect::Gemini {
+    let path = if dialect == Dialect::Gemini && !base.trim_end_matches('/').ends_with("/v1") {
         "/v1beta/models"
     } else {
         "/v1/models"
@@ -479,7 +488,9 @@ async fn read_metadata(resp: reqwest::Response) -> Option<(Metadata, Duration)> 
                     (
                         id.to_owned(),
                         ModelMetadata {
+                            lite_disabled: item["use_responses_lite"] == false,
                             reported: reported(item),
+                            hints: tw_gateway::agent_catalog::AgentHints::read(item),
                             native: native.then(|| item.clone()),
                         },
                     )
@@ -661,67 +672,68 @@ fn is_native(model: &Value) -> bool {
         && (model["base_instructions"].is_string() || model["model_messages"].is_object())
 }
 
-fn reported(model: &Value) -> ReportedSpec {
-    let effort = model["supported_reasoning_levels"]
-        .as_array()
-        .map(|levels| (levels, &model["default_reasoning_level"]))
-        .or_else(|| {
-            model
-                .pointer("/effort/supported_levels")?
-                .as_array()
-                .map(|levels| (levels, &model["effort"]["default_level"]))
-        });
-    let reasoning_effort = effort.and_then(|(levels, default)| {
-        let supported_levels: Vec<_> = levels
-            .iter()
-            .filter_map(|v| v.as_str().or_else(|| v["effort"].as_str()))
-            .filter_map(ReasoningLevel::from_slug)
-            .collect();
-        if !levels.is_empty() && supported_levels.is_empty() {
-            return None;
+pub(super) type RouteMetadata = HashMap<(Uuid, String), Arc<Metadata>>;
+
+/// A failover alias can select any authorized target. Discovery must not
+/// fetch a denied provider or promise a feature available on one route only.
+pub(super) fn catalog_routes<'a>(
+    router: &'a ModelRouter,
+    cfg: &'a ModelDiscovery,
+    name: &'a str,
+    identity: &GatewayRequestIdentity,
+) -> Vec<(&'a RouteEntry, &'a str)> {
+    let mut routes = Vec::new();
+    let mut add = |model: &'a str| {
+        if !identity.may_call(model) {
+            return;
         }
-        let default_level = default
-            .as_str()
-            .and_then(ReasoningLevel::from_slug)
-            .filter(|v| supported_levels.contains(v));
-        Some(ReasoningEffort {
-            supported_levels,
-            default_level,
-        })
-    });
-    ReportedSpec {
-        context_window: model["context_window"]
-            .as_u64()
-            .or_else(|| model["inputTokenLimit"].as_u64())
-            .filter(|n| *n > 0),
-        max_output_tokens: model["max_output_tokens"]
-            .as_u64()
-            .or_else(|| model["outputTokenLimit"].as_u64())
-            .filter(|n| *n > 0),
-        reasoning: model["supports_reasoning"]
-            .as_bool()
-            .or_else(|| model["reasoning"].as_bool())
-            .or_else(|| model["thinking"].as_bool()),
-        reasoning_effort,
-        image_input: model["input_modalities"]
-            .as_array()
-            .map(|a| a.iter().any(|v| v == "image")),
+        for route in router.route(model).into_iter().flatten() {
+            routes.push((route, route.upstream_model.as_deref().unwrap_or(model)));
+        }
+    };
+    if let Some(targets) = cfg.alias_targets(name) {
+        for target in targets {
+            add(target);
+        }
+    } else {
+        add(name);
     }
+    routes
 }
 
-pub(super) async fn codex_catalog(
+fn profiles<'a>(
+    routes: &[(&'a RouteEntry, &'a str)],
+    specs: &'a RouteMetadata,
+) -> Vec<codex_stock::Route<'a>> {
+    routes
+        .iter()
+        .map(|&(route, slug)| {
+            let dialect = route.protocol.dialect();
+            let metadata = specs
+                .get(&(route.provider_id, dialect.slug().to_owned()))
+                .and_then(|m| m.get(slug));
+            codex_stock::Route {
+                slug,
+                responses: dialect == tw_dialect::ir::Dialect::Responses,
+                native: metadata.and_then(|m| m.native.as_ref()),
+                lite_disabled: metadata.is_some_and(|m| m.lite_disabled),
+            }
+        })
+        .collect()
+}
+
+pub(super) async fn route_metadata(
     router: &ModelRouter,
     cfg: &ModelDiscovery,
     names: &[String],
     identity: &GatewayRequestIdentity,
     version: Option<&str>,
-) -> Value {
+) -> RouteMetadata {
     let ctx = CallCtx::new(None, identity.user_id.clone(), identity.user_email.clone());
     let mut routes = BTreeMap::new();
-    for route in names
+    for (route, _) in names
         .iter()
-        .filter_map(|name| router.route(&cfg.resolve(name)))
-        .flatten()
+        .flat_map(|name| catalog_routes(router, cfg, name, identity))
     {
         let key = (
             route.provider_id,
@@ -741,22 +753,42 @@ pub(super) async fn codex_catalog(
         specs.insert(key, reported);
     }
 
+    specs
+}
+
+pub(super) async fn codex_catalog(
+    router: &ModelRouter,
+    cfg: &ModelDiscovery,
+    names: &[String],
+    identity: &GatewayRequestIdentity,
+    version: Option<&str>,
+) -> Value {
+    let specs = route_metadata(router, cfg, names, identity, version).await;
+    let needed = names.iter().any(|name| {
+        codex_stock::needs_stock(&profiles(
+            &catalog_routes(router, cfg, name, identity),
+            &specs,
+        ))
+    });
+    let stock = Stock::load(version, needed, true).await;
     let models: Vec<_> = names
         .iter()
         .map(|name| {
-            let model = cfg.resolve(name);
+            let routes = catalog_routes(router, cfg, name, identity);
             let mut capabilities = Vec::new();
-            let mut native = Vec::new();
-            for route in router.route(&model).into_iter().flatten() {
-                let upstream_model = route.upstream_model.as_deref().unwrap_or(&model);
+            let (native, fallback) = stock.select(&profiles(&routes, &specs));
+            let defaults = native.filter(|_| fallback).map(reported);
+            for (route, upstream_model) in routes {
                 let dialect = route.protocol.dialect();
                 let metadata = specs
                     .get(&(route.provider_id, dialect.slug().to_owned()))
                     .and_then(|m| m.get(upstream_model));
-                native.push(metadata.and_then(|metadata| metadata.native.as_ref()));
-                let reported = metadata.map(|metadata| &metadata.reported);
+                let mut reported = metadata.map(|metadata| metadata.reported.clone());
+                if let Some(stock) = &defaults {
+                    reported = Some(codex_stock::supplement(reported.unwrap_or_default(), stock));
+                }
                 let manual = cfg.profile(route.provider_id, upstream_model);
-                let mut spec = resolve_route_spec(manual, reported, upstream_model);
+                let mut spec = resolve_route_spec(manual, reported.as_ref(), upstream_model);
                 if let Some(effort) = &mut spec.reasoning_effort
                     && dialect != tw_dialect::ir::Dialect::Responses
                 {
@@ -766,12 +798,7 @@ pub(super) async fn codex_catalog(
                 }
                 capabilities.push(spec);
             }
-            let same_native = native.first().copied().flatten().filter(|first| {
-                native
-                    .iter()
-                    .all(|candidate| candidate.is_some_and(|definition| definition == *first))
-            });
-            project(name, &capabilities, same_native)
+            project(name, &capabilities, native)
         })
         .collect();
     json!({"models": models})
@@ -937,6 +964,7 @@ mod tests {
     fn resolve_route_spec_falls_back_to_litellm_pricing_effort_and_respects_precedence() {
         use ReasoningLevel::*;
 
+        let _guard = TEST_PRICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. 无手工覆盖、无上游上报时，自动命中 LiteLLM 内置价目表的档位解析
         let from_table = resolve_route_spec(None, None, "gpt-5");
         assert_eq!(

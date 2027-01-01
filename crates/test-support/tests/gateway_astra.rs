@@ -377,3 +377,66 @@ async fn astra_native_inputs_are_never_downgraded_to_chat() {
     }
     assert!(upstream.received_requests().await.unwrap().is_empty());
 }
+
+#[ignore = "integration test — run via `make test-it`"]
+#[tokio::test]
+async fn id_only_responses_route_serves_codex_instructions_and_model_details() {
+    let app = TestApp::spawn().await;
+    let upstream = MockServer::start().await;
+    let (key, _) = setup(&app, &upstream).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"object":"list","data":[{"id":MODEL}]})),
+        )
+        .expect(1..)
+        .mount(&upstream)
+        .await;
+    let client = app.gateway_client();
+    client.set_bearer(&key);
+    let catalog: Value = client
+        .get("/codex/models?client_version=0.180.0")
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    let item = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["slug"] == MODEL)
+        .unwrap();
+    assert_eq!(item["use_responses_lite"], true);
+    assert_eq!(item["tool_mode"], "code_mode_only");
+    assert!(
+        item["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 10000
+    );
+    let model: Value = client
+        .get(&format!("/v1/models/{MODEL}"))
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    assert_eq!(model["id"], MODEL);
+    assert!(model.get("model_messages").is_none());
+    let gemini: Value = client
+        .get(&format!("/v1beta/models/{MODEL}"))
+        .await
+        .unwrap()
+        .assert_ok()
+        .json()
+        .unwrap();
+    assert_eq!(gemini["name"], format!("models/{MODEL}"));
+    client
+        .get("/v1/models/unlisted")
+        .await
+        .unwrap()
+        .assert_status(404);
+}

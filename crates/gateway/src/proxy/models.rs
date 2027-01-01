@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use super::model_discovery::{RouteMetadata, route_metadata};
+use axum::extract::{OriginalUri, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 
@@ -53,53 +54,174 @@ fn callable_models_in(
     models.into_iter().collect()
 }
 
-/// GET /v1/models
-///
-/// Returns the models the calling key may use, in OpenAI-compatible
-/// format.
+/// Public model lists only expose limits shared by every allowed route.
+/// Use only the authorized upstreams for the requested public names.
+fn listing(
+    router: &ModelRouter,
+    cfg: &ModelDiscovery,
+    id: &str,
+    gemini: bool,
+    anthropic: bool,
+    metadata: &RouteMetadata,
+    identity: &GatewayRequestIdentity,
+) -> serde_json::Value {
+    let mut row = if gemini {
+        serde_json::json!({"name":format!("models/{id}"),
+            "supportedGenerationMethods":["generateContent","streamGenerateContent"]})
+    } else {
+        serde_json::json!({"id":id,"object":"model","created":0,"owned_by":"think-watch"})
+    };
+    let routes = super::model_discovery::catalog_routes(router, cfg, id, identity);
+    if routes.is_empty() {
+        return row;
+    }
+    let specs: Vec<_> = routes
+        .iter()
+        .map(|&(route, target)| {
+            tw_gateway::agent_catalog::public_listing(
+                target,
+                super::model_discovery::resolve_route_spec(
+                    cfg.profile(route.provider_id, target),
+                    metadata
+                        .get(&(
+                            route.provider_id,
+                            route.protocol.dialect().slug().to_owned(),
+                        ))
+                        .and_then(|m| m.get(target))
+                        .map(|m| &m.reported),
+                    target,
+                ),
+            )
+        })
+        .collect();
+    let minimum = |field: fn(&tw_config::ReportedSpec) -> Option<u64>| {
+        specs
+            .iter()
+            .map(field)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|v| v.into_iter().min())
+    };
+    if let Some(limit) = minimum(|s| s.context_window) {
+        if gemini {
+            row["inputTokenLimit"] = limit.into();
+        } else {
+            for field in ["context_window", "context_length", "max_input_tokens"] {
+                row[field] = limit.into();
+            }
+        }
+    }
+    if let Some(limit) = minimum(|s| s.max_output_tokens) {
+        row[if gemini {
+            "outputTokenLimit"
+        } else {
+            "max_output_tokens"
+        }] = limit.into();
+    }
+    if let Some(value) = specs[0]
+        .reasoning
+        .filter(|v| specs.iter().all(|s| s.reasoning == Some(*v)))
+    {
+        row[if gemini {
+            "thinking"
+        } else {
+            "supports_reasoning"
+        }] = value.into();
+    }
+    if !gemini && specs.iter().all(|s| s.image_input.is_some()) {
+        row["input_modalities"] = if specs.iter().all(|s| s.image_input == Some(true)) {
+            serde_json::json!(["text", "image"])
+        } else {
+            serde_json::json!(["text"])
+        };
+    }
+    if !gemini {
+        if let Some(mut effort) = specs[0].reasoning_effort.clone()
+            && specs.iter().all(|s| s.reasoning_effort.is_some())
+        {
+            let translate = routes
+                .iter()
+                .any(|(r, _)| r.protocol.dialect() != tw_dialect::ir::Dialect::Responses);
+            effort.supported_levels.retain(|level| {
+                (!translate || tw_dialect::think::parse_openai(level.slug()).is_some())
+                    && specs.iter().all(|s| {
+                        s.reasoning_effort
+                            .as_ref()
+                            .is_some_and(|e| e.supported_levels.contains(level))
+                    })
+            });
+            row["effort"] = serde_json::json!(effort.normalized());
+        }
+        let mut targets = routes.iter().map(|(_, target)| *target);
+        let target = targets
+            .next()
+            .filter(|first| targets.all(|other| other == *first))
+            .unwrap_or("");
+        let hints = tw_gateway::agent_catalog::AgentHints::common(routes.iter().map(|&(r, id)| {
+            metadata
+                .get(&(r.provider_id, r.protocol.dialect().slug().to_owned()))
+                .and_then(|m| m.get(id))
+                .map(|m| m.hints)
+                .unwrap_or_default()
+        }));
+        tw_gateway::agent_catalog::decorate(&mut row, target, anthropic, hints);
+    }
+    row
+}
+
+fn dialect(uri: &axum::http::Uri, headers: &HeaderMap) -> (bool, bool) {
+    let gemini = uri.path().starts_with("/v1beta/") || headers.contains_key("x-goog-api-key");
+    (
+        gemini,
+        !gemini && (headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")),
+    )
+}
+
+/// List and single-model discovery have the same authorization and alias rules.
 pub async fn list_models_handler(
     State(state): State<GatewayState>,
     Extension(identity): Extension<GatewayRequestIdentity>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Json<serde_json::Value> {
     let cfg = ModelDiscovery::load(&state).await;
-    let model_objects: Vec<serde_json::Value> =
-        callable_models(&state.router.load(), &cfg, &identity)
-            .into_iter()
-            .map(|id| {
-                serde_json::json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "think-watch",
-                })
-            })
-            .collect();
-
-    Json(serde_json::json!({
-        "object": "list",
-        "data": model_objects,
-    }))
+    let router = state.router.load_full();
+    let names = callable_models(&router, &cfg, &identity);
+    let metadata = route_metadata(&router, &cfg, &names, &identity, None).await;
+    let (gemini, anthropic) = dialect(&uri, &headers);
+    let rows: Vec<_> = names
+        .iter()
+        .map(|id| listing(&router, &cfg, id, gemini, anthropic, &metadata, &identity))
+        .collect();
+    if gemini {
+        return Json(serde_json::json!({"models":rows}));
+    }
+    let mut body = serde_json::json!({"object":"list","data":rows});
+    if anthropic {
+        body["has_more"] = false.into();
+        body["first_id"] = serde_json::json!(names.first());
+        body["last_id"] = serde_json::json!(names.last());
+    }
+    Json(body)
 }
 
-/// GET /v1beta/models
-///
-/// The same list, in Gemini's shape: `name` carries the `models/` prefix
-/// its clients strip.
-pub async fn list_gemini_models_handler(
+pub async fn get_model_handler(
     State(state): State<GatewayState>,
     Extension(identity): Extension<GatewayRequestIdentity>,
-) -> Json<serde_json::Value> {
+    OriginalUri(uri): OriginalUri,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let cfg = ModelDiscovery::load(&state).await;
-    let models: Vec<serde_json::Value> = callable_models(&state.router.load(), &cfg, &identity)
-        .into_iter()
-        .map(|id| {
-            serde_json::json!({
-                "name": format!("models/{id}"),
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
-            })
-        })
-        .collect();
-    Json(serde_json::json!({ "models": models }))
+    let router = state.router.load_full();
+    if !callable_models(&router, &cfg, &identity).contains(&name) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let metadata =
+        route_metadata(&router, &cfg, std::slice::from_ref(&name), &identity, None).await;
+    let (gemini, anthropic) = dialect(&uri, &headers);
+    Ok(Json(listing(
+        &router, &cfg, &name, gemini, anthropic, &metadata, &identity,
+    )))
 }
 
 #[derive(serde::Deserialize)]
@@ -197,6 +319,102 @@ mod tests {
             allowed_models: allowed.map(|a| a.iter().map(|m| m.to_string()).collect()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn offline_catalog_and_standard_listing_use_the_route_target() {
+        let mut router = ModelRouter::new();
+        let mut route = entry();
+        route.protocol = crate::protocol::UpstreamProtocol::OpenAiResponses;
+        route.upstream_model = Some("gpt-6.3-astra".to_owned());
+        // A loopback endpoint with no catalog forces the official fallback.
+        route.upstream = Arc::new(crate::proxy::transport::Upstream::new(
+            "http://127.0.0.1:0",
+            Vec::new(),
+            crate::proxy::transport::Shape::Standard,
+            "test",
+        ));
+        router.register_route("coding", route);
+        let cfg = ModelDiscovery::default();
+        let body = super::super::model_discovery::codex_catalog(
+            &router,
+            &cfg,
+            &["coding".into()],
+            &narrowed(None),
+            Some("0.180.0"),
+        )
+        .await;
+        let item = &body["models"][0];
+        assert_eq!(item["slug"], "coding");
+        assert_eq!(item["use_responses_lite"], true);
+        assert_eq!(item["tool_mode"], "code_mode_only");
+        assert_eq!(item["context_window"], 272000);
+        assert!(
+            item["model_messages"]["instructions_template"]
+                .as_str()
+                .unwrap()
+                .len()
+                > 10000
+        );
+        let normal = listing(
+            &router,
+            &cfg,
+            "coding",
+            false,
+            false,
+            &RouteMetadata::default(),
+            &narrowed(None),
+        );
+        assert!(normal["context_window"].is_u64());
+        assert!(normal.get("model_messages").is_none());
+        assert!(
+            listing(
+                &router,
+                &cfg,
+                "coding",
+                true,
+                false,
+                &RouteMetadata::default(),
+                &narrowed(None)
+            )["inputTokenLimit"]
+                .is_u64()
+        );
+    }
+
+    #[test]
+    fn alias_uses_only_permitted_routes_and_shared_facts() {
+        let cfg = ModelDiscovery::parse(
+            serde_json::json!({"aliases":{"demo":{"targets":["grok-4.6","MiniMax-M4"]}}}),
+        )
+        .unwrap();
+        let mut router = ModelRouter::new();
+        for name in ["grok-4.6", "MiniMax-M4"] {
+            router.register_route(name, entry());
+        }
+        let get = |id: &GatewayRequestIdentity| {
+            listing(
+                &router,
+                &cfg,
+                "demo",
+                false,
+                false,
+                &RouteMetadata::default(),
+                id,
+            )
+        };
+        let limited = narrowed(Some(&["MiniMax-M4"]));
+        let routes = super::super::model_discovery::catalog_routes(&router, &cfg, "demo", &limited);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].1, "MiniMax-M4");
+        assert_eq!(get(&limited)["limit"]["context"], 400000);
+        let both = get(&narrowed(None));
+        assert_eq!(both["context_window"], 400000);
+        assert!(both.get("reasoning_efforts").is_none());
+        assert!(both.get("limit").is_none());
+        assert_eq!(
+            both["effort"]["supported_levels"],
+            serde_json::json!(["low", "medium", "high", "xhigh"])
+        );
     }
 
     #[test]
