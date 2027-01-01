@@ -62,7 +62,7 @@ pub use generate::{
 };
 pub use identity::limits_for_ai_gateway;
 pub use model_discovery::{ModelDiscovery, spawn_pricing_refresh};
-pub use models::{list_codex_models_handler, list_gemini_models_handler, list_models_handler};
+pub use models::{get_model_handler, list_codex_models_handler, list_models_handler};
 pub use response_resources::{delete_file, upload_file};
 pub use responses_ws::proxy_responses_ws;
 pub use routing::{apply_priority_tier, apply_provider_preferences};
