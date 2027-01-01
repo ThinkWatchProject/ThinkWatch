@@ -301,7 +301,54 @@ pub(crate) fn refresh_price_book_from_bytes(
     Ok(count)
 }
 
-async fn fetch_latest_price_book(client: &reqwest::Client) -> Result<usize, String> {
+static PRICE_CHECK: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+pub async fn model_data() -> Vec<tw_api::ModelDataSource> {
+    let mut data = tw_gateway::agent_catalog::status().await;
+    let book = price_book();
+    let check = PRICE_CHECK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    data.push(tw_api::ModelDataSource {
+        id: "litellm".to_string(),
+        models: book.table().len(),
+        version: Some(book.table().date.clone()),
+        stale: check.as_ref().is_some_and(|(_, ok)| !*ok),
+        checked: check.map(|(at, _)| at),
+    });
+    data
+}
+
+pub async fn refresh_model_data() {
+    let _ = tokio::join!(
+        tw_gateway::agent_catalog::refresh(),
+        fetch_latest_price_book()
+    );
+}
+
+async fn fetch_latest_price_book() -> Result<usize, String> {
+    static SINGLE: Mutex<()> = Mutex::const_new(());
+    let Ok(_lock) = SINGLE.try_lock() else {
+        let _wait = SINGLE.lock().await;
+        let check = PRICE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        return if check.as_ref().is_some_and(|(_, ok)| *ok) {
+            Ok(price_book().table().len())
+        } else {
+            Err("LiteLLM update failed".into())
+        };
+    };
+    let result = download_prices().await;
+    *PRICE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((chrono::Utc::now().to_rfc3339(), result.is_ok()));
+    result
+}
+
+async fn download_prices() -> Result<usize, String> {
+    let client = reqwest::Client::builder()
+        .timeout(PRICING_FETCH_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut resp = client
         .get(tw_pricing::UPDATE_URL)
         .send()
@@ -339,19 +386,9 @@ pub fn spawn_pricing_refresh(mut shutdown: tokio::sync::watch::Receiver<bool>) {
             _ = stopping.wait_for(|&stop| stop) => {},
         }
     });
-    let client = match reqwest::Client::builder()
-        .timeout(PRICING_FETCH_TIMEOUT)
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::warn!(error = %e, "初始化 LiteLLM 价目表刷新客户端失败，继续使用内置快照");
-            return;
-        }
-    };
     tokio::spawn(async move {
         loop {
-            let wait = match fetch_latest_price_book(&client).await {
+            let wait = match fetch_latest_price_book().await {
                 Ok(count) => {
                     tracing::info!(
                         models = count,

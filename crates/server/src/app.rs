@@ -828,6 +828,18 @@ pub fn create_console_app(config: &AppConfig, state: AppState) -> anyhow::Result
             get(handlers::providers::list_providers).post(handlers::providers::create_provider),
         )
         .route(
+            "/api/admin/providers/model-data",
+            get(handlers::providers::model_data::catalog),
+        )
+        .route(
+            "/api/admin/providers/model-data/refresh",
+            post(handlers::providers::model_data::refresh),
+        )
+        .route(
+            "/api/admin/providers/model-data/fingerprint",
+            post(handlers::providers::model_data::fingerprint),
+        )
+        .route(
             "/api/admin/providers/proxies",
             get(handlers::provider_proxies::list_names),
         )
