@@ -336,12 +336,15 @@ pub async fn create_gateway_app(_config: &AppConfig, state: AppState) -> anyhow:
         )
         // Gemini: `{model}:generateContent` / `:streamGenerateContent`.
         // Its SDKs call v1beta; some clients call v1.
+        .route("/v1beta/models", get(gateway_proxy::list_models_handler))
         .route(
-            "/v1beta/models",
-            get(gateway_proxy::list_gemini_models_handler),
+            "/v1beta/models/{target}",
+            post(gateway_proxy::proxy_gemini).get(gateway_proxy::get_model_handler),
         )
-        .route("/v1beta/models/{target}", post(gateway_proxy::proxy_gemini))
-        .route("/v1/models/{target}", post(gateway_proxy::proxy_gemini))
+        .route(
+            "/v1/models/{target}",
+            post(gateway_proxy::proxy_gemini).get(gateway_proxy::get_model_handler),
+        )
         .layer(axum::middleware::from_fn(
             think_watch_common::resources::http::admit,
         ))
